@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main, development]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: Dependency boundaries
+        run: |
+          # crate names only: drop the parenthesised source so a git URL cannot match
+          deps() { cargo tree -p "$1" -e normal | sed 's/ (.*//' | grep -oE 'porthmos-[a-z0-9]+' | sort -u; }
+          # update depends on no other Porthmos crate; release on update only; neither on a consumer or a UI crate
+          if [ "$(deps porthmos-update | grep -vx porthmos-update)" != "" ]; then
+            echo "porthmos-update must not depend on other Porthmos crates"
+            exit 1
+          fi
+          if [ "$(deps porthmos-release | grep -vxE 'porthmos-release|porthmos-update')" != "" ]; then
+            echo "porthmos-release must depend on porthmos-update only"
+            exit 1
+          fi
+          if cargo tree --workspace -e normal | sed 's/ (.*//' | grep -qE 'porthmos-(core|gui|ui|broker|term|agent|provider|common|lfs|tls|vfs|ssh)|iced'; then
+            echo "the update layer must not depend on a consumer or a UI crate"
+            exit 1
+          fi
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --no-fail-fast
