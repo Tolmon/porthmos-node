@@ -1,10 +1,7 @@
-use std::{path::PathBuf, process::ExitCode, time::Duration};
+use std::{path::PathBuf, process::ExitCode};
 
 use porthmos_audit::AuditLog;
-use porthmos_node::secrets::Secrets;
-
-/// The longest a connection may stay open.
-const CONNECTION_LIMIT: Duration = Duration::from_secs(10);
+use porthmos_node::{CONNECTION_LIMIT, bridge, secrets::Secrets};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -13,11 +10,25 @@ async fn main() -> ExitCode {
         println!("porthmos-node {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|arg| arg == "bridge").is_some() {
+        let path = args.next().map_or_else(|| PathBuf::from(bridge::SOCKET), PathBuf::from);
+        if args.next().is_some() {
+            eprintln!("usage: porthmos-node bridge [socket path]");
+            return ExitCode::from(2);
+        }
+        return match bridge::run(&path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("cannot reach the Node at {}: {error}", path.display());
+                ExitCode::FAILURE
+            }
+        };
+    }
     let (Some(path), Some(database), None) =
         (args.next().map(PathBuf::from), args.next().map(PathBuf::from), args.next())
     else {
-        eprintln!("usage: porthmos-node <socket path> <database path>");
+        eprintln!("usage: porthmos-node <socket path> <database path> | bridge [socket path]");
         return ExitCode::from(2);
     };
     if let Err(error) = porthmos_node::check_kernel() {

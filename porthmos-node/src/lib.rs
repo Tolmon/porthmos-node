@@ -3,6 +3,7 @@
 //! It opens no network port; a remote client arrives through the server's sshd. The peer is not trusted: who it
 //! is comes from the socket's peer credentials, and every message is bounded in size and time.
 
+pub mod bridge;
 pub mod bus;
 pub mod handler;
 pub mod refusals;
@@ -36,6 +37,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+/// The longest the service lets a connection stay open.
+pub const CONNECTION_LIMIT: Duration = Duration::from_secs(10);
 /// shortcut: one cap for all users, so one of them can fill it for a time limit; count per uid once there are roles.
 const MAX_CONNECTIONS: usize = 64;
 /// How long a peer that does not read may hold up our `refused`.
