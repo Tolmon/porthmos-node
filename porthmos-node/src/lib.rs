@@ -3,6 +3,8 @@
 //! It opens no network port; a remote client arrives through the server's sshd. The peer is not trusted: who it
 //! is comes from the socket's peer credentials, and every message is bounded in size and time.
 
+pub mod store;
+
 use std::{
     fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},

@@ -2,16 +2,19 @@
 Description=Porthmos Node
 
 [Service]
-ExecStart=/usr/bin/porthmos-node /run/porthmos-node/node.sock
+ExecStart=/usr/bin/porthmos-node /run/porthmos-node/node.sock /var/lib/porthmos-node/node.db
 Restart=on-failure
 # Members of the porthmos group may connect; nobody else can reach the socket.
 User=porthmos
 Group=porthmos
 RuntimeDirectory=porthmos-node
 RuntimeDirectoryMode=0750
+# The Node's database. The porthmos group may connect to the socket, not read this.
+StateDirectory=porthmos-node
+StateDirectoryMode=0700
 UMask=0077
 
-# The Node only answers on its socket: no privilege, no network, no writable files.
+# The Node only answers on its socket: and keeps its database: no privilege, no network, no other writable files.
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes

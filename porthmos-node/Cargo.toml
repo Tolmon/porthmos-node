@@ -12,6 +12,7 @@ rust-version.workspace = true
 porthmos-api.workspace = true
 porthmos-error.workspace = true
 porthmos-ops.workspace = true
+rusqlite.workspace = true
 nix.workspace = true
 tokio.workspace = true
 

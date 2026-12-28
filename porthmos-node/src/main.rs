@@ -1,20 +1,34 @@
 use std::{path::PathBuf, process::ExitCode, time::Duration};
 
+use porthmos_node::store;
+
 /// The longest a connection may stay open.
 const CONNECTION_LIMIT: Duration = Duration::from_secs(10);
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    let (Some(path), None) = (args.next().map(PathBuf::from), args.next()) else {
-        eprintln!("usage: porthmos-node <socket path>");
+    let (Some(path), Some(database), None) =
+        (args.next().map(PathBuf::from), args.next().map(PathBuf::from), args.next())
+    else {
+        eprintln!("usage: porthmos-node <socket path> <database path>");
         return ExitCode::from(2);
     };
-    match porthmos_node::bind(&path) {
-        Ok(listener) => porthmos_node::serve(listener, CONNECTION_LIMIT).await,
+    // Bound first: a second Node is refused before it can touch the database of the running one.
+    let listener = match porthmos_node::bind(&path) {
+        Ok(listener) => listener,
         Err(error) => {
             eprintln!("cannot listen on {}: {error}", path.display());
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
         }
-    }
+    };
+    // Held for as long as we run; no module reads it yet.
+    let _store = match store::open(&database, store::MIGRATIONS) {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("cannot open {}: {error}", database.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    porthmos_node::serve(listener, CONNECTION_LIMIT).await
 }
