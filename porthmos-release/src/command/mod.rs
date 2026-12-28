@@ -5,7 +5,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use porthmos_update::Product;
 use semver::Version;
 
-use crate::{GUI, build_manifest, keys, package};
+use crate::{GUI, NODE, build_manifest, keys, package};
 
 const SUBCOMMANDS: &str = "keygen, package, manifest, sign, verify";
 const DEFAULT_VALID_DAYS: &str = "365";
@@ -36,10 +36,10 @@ impl Flags {
 
     fn product(&self) -> Result<Product> {
         let id = self.required("product")?;
-        [GUI]
+        [GUI, NODE]
             .into_iter()
             .find(|product| product.id() == id)
-            .ok_or_else(|| anyhow!("--product \"{id}\" is not known; expected: gui"))
+            .ok_or_else(|| anyhow!("--product \"{id}\" is not known; expected: gui, node"))
     }
 }
 
