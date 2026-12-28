@@ -1,6 +1,7 @@
 use std::{convert::Infallible, fs, path::Path, process::Command as Std, time::Duration};
 
 use porthmos_node::{
+    bus,
     secrets::Secrets,
     supervisor::{Limits, run_module, supervise},
 };
@@ -27,7 +28,7 @@ fn module(starts: &Path, script: &str) -> Command {
 }
 
 fn start(command: Command, limits: Limits) -> JoinHandle<Infallible> {
-    tokio::spawn(async move { supervise("test", command, limits).await })
+    tokio::spawn(async move { supervise("test", command, limits, bus::new()).await })
 }
 
 fn pids(starts: &Path) -> Vec<String> {
