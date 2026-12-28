@@ -24,6 +24,7 @@ pub struct Installed {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InstallError {
     NothingStaged,
     Corrupt,

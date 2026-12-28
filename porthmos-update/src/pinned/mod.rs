@@ -7,10 +7,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{
-    fetch::{FetchError, Fetcher},
-    unpack::extract_binary_named,
-};
+use crate::{FetchError, fetch::Fetcher, unpack::extract_binary_named};
 
 const PARTIAL: &str = ".partial";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
@@ -28,16 +25,24 @@ pub struct Pinned<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PinnedError {
     Cancelled,
-    Failed(String),
+    Fetch(FetchError),
+    Unpack(String),
+    Disk(String),
+    /// A member is missing after the download was unpacked.
+    Incomplete,
 }
 
 impl fmt::Display for PinnedError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => formatter.write_str("the download was cancelled"),
-            Self::Failed(reason) => formatter.write_str(reason),
+            Self::Fetch(error) => error.fmt(formatter),
+            Self::Unpack(reason) => formatter.write_str(reason),
+            Self::Disk(reason) => write!(formatter, "couldn't write the download: {reason}"),
+            Self::Incomplete => formatter.write_str("the download is incomplete"),
         }
     }
 }
@@ -45,7 +50,7 @@ impl fmt::Display for PinnedError {
 impl std::error::Error for PinnedError {}
 
 fn disk(error: io::Error) -> PinnedError {
-    PinnedError::Failed(format!("couldn't write the download: {}", error.kind()))
+    PinnedError::Disk(error.kind().to_string())
 }
 
 fn file_name(member: &str) -> &str {
@@ -84,12 +89,11 @@ async fn install_into(
     let files = partial.join("files");
     fs::create_dir_all(&files).map_err(disk)?;
     let archive = partial.join("archive");
-    let fetcher = Fetcher::new(user_agent, DOWNLOAD_TIMEOUT, https_only)
-        .map_err(|error| PinnedError::Failed(error.to_string()))?;
+    let fetcher = Fetcher::new(user_agent, DOWNLOAD_TIMEOUT, https_only).map_err(PinnedError::Fetch)?;
     fetcher.get_to_file(pin.url, &archive, pin.bytes, pin.sha256, cancel, progress).await.map_err(
         |error| match error {
             FetchError::Cancelled => PinnedError::Cancelled,
-            other => PinnedError::Failed(other.to_string()),
+            other => PinnedError::Fetch(other),
         },
     )?;
     let members: Vec<(String, PathBuf)> =
@@ -98,10 +102,10 @@ async fn install_into(
         members
             .iter()
             .try_for_each(|(member, to)| extract_binary_named(&archive, to, MAX_MEMBER_BYTES, member))
-            .map_err(|error| PinnedError::Failed(error.to_string()))
+            .map_err(|error| PinnedError::Unpack(error.to_string()))
     })
     .await
-    .map_err(|error| PinnedError::Failed(error.to_string()))??;
+    .map_err(|error| PinnedError::Unpack(error.to_string()))??;
     let version = folder.join(pin.version);
     remove(&version).map_err(disk)?;
     fs::rename(&files, &version).map_err(disk)?;
@@ -110,7 +114,7 @@ async fn install_into(
             let _ = fs::remove_dir_all(entry.path());
         }
     }
-    installed(folder, pin).ok_or_else(|| PinnedError::Failed("the download is incomplete".to_string()))
+    installed(folder, pin).ok_or(PinnedError::Incomplete)
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
+      - run: cargo clippy -p porthmos-update --no-default-features -- -D warnings
       - name: Dependency boundaries
         run: |
           # crate names only: drop the parenthesised source so a git URL cannot match

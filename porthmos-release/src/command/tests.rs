@@ -447,7 +447,7 @@ fn manifest_with(extra: &[&str]) -> Result<Manifest> {
     ]);
     all.extend(args(extra));
     run(&all, &no_env)?;
-    Manifest::parse(&std::fs::read(directory.path().join("latest.json"))?)
+    Ok(Manifest::parse(&std::fs::read(directory.path().join("latest.json"))?)?)
 }
 
 #[test]

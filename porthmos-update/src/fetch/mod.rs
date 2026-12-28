@@ -1,48 +1,17 @@
 use std::{
-    fmt,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
-use anyhow::Result;
 use reqwest::{Url, redirect::Policy};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
+use crate::FetchError;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REDIRECTS: usize = 5;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum FetchError {
-    NotHttps,
-    Status(u16),
-    TooLarge { limit: usize },
-    SizeMismatch { expected: u64, actual: u64 },
-    HashMismatch,
-    Cancelled,
-    Disk(String),
-    Network(String),
-}
-
-impl fmt::Display for FetchError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FetchError::NotHttps => f.write_str("the address does not start with https://"),
-            FetchError::Status(code) => write!(f, "the server answered {code}"),
-            FetchError::TooLarge { limit } => write!(f, "the answer is larger than {limit} bytes"),
-            FetchError::SizeMismatch { expected, actual } => {
-                write!(f, "the download is {actual} bytes but {expected} were expected")
-            }
-            FetchError::HashMismatch => f.write_str("the download does not match its checksum"),
-            FetchError::Cancelled => f.write_str("the download was cancelled"),
-            FetchError::Disk(text) => write!(f, "couldn't write the download: {text}"),
-            FetchError::Network(text) => f.write_str(text),
-        }
-    }
-}
-
-impl std::error::Error for FetchError {}
 
 pub(crate) struct Fetcher {
     client: reqwest::Client,
@@ -71,7 +40,7 @@ fn starts_with_https(url: &str) -> bool {
 }
 
 impl Fetcher {
-    pub(crate) fn new(user_agent: &str, timeout: Duration, https_only: bool) -> Result<Fetcher> {
+    pub(crate) fn new(user_agent: &str, timeout: Duration, https_only: bool) -> Result<Fetcher, FetchError> {
         let policy = Policy::custom(move |attempt| {
             if redirect_allowed(https_only, attempt.url(), attempt.previous().len()) {
                 attempt.follow()
@@ -85,7 +54,8 @@ impl Fetcher {
             .connect_timeout(CONNECT_TIMEOUT)
             .redirect(policy)
             .referer(false)
-            .build()?;
+            .build()
+            .map_err(|error| FetchError::Network(error.to_string()))?;
         Ok(Fetcher { client, https_only })
     }
 

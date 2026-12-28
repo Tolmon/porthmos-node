@@ -4,7 +4,7 @@ use chrono::TimeZone;
 
 use super::*;
 use crate::{
-    Manifest, generate_key_pair, parse_public_key, sign,
+    FetchError, Manifest, ManifestError, generate_key_pair, parse_public_key, sign,
     testing::{Route, TestServer},
 };
 
@@ -141,7 +141,7 @@ async fn a_tampered_manifest_is_rejected() {
 async fn a_signed_but_malformed_manifest_is_a_manifest_error() {
     let release = release_of(b"{ not json".to_vec());
 
-    assert!(matches!(check(&release, "0.4.0").await, Err(CheckError::Manifest(_))));
+    assert!(matches!(check(&release, "0.4.0").await, Err(CheckError::Manifest(ManifestError::Json(_)))));
 }
 
 #[tokio::test]
@@ -169,7 +169,7 @@ async fn a_missing_signature_file_is_a_fetch_error() {
 
     let result = checker_for(&server, &release.public).check(&version("0.4.0")).await;
 
-    assert!(matches!(&result, Err(CheckError::Fetch(text)) if text.contains("404")), "{result:?}");
+    assert!(matches!(&result, Err(CheckError::Fetch(FetchError::Status(404)))), "{result:?}");
 }
 
 #[tokio::test]
@@ -180,7 +180,7 @@ async fn a_missing_manifest_is_a_fetch_error() {
 
     let result = checker_for(&server, &release.public).check(&version("0.4.0")).await;
 
-    assert!(matches!(&result, Err(CheckError::Fetch(text)) if text.contains("404")), "{result:?}");
+    assert!(matches!(&result, Err(CheckError::Fetch(FetchError::Status(404)))), "{result:?}");
 }
 
 #[tokio::test]
@@ -189,7 +189,7 @@ async fn an_oversized_manifest_is_refused() {
 
     let result = check(&release, "0.4.0").await;
 
-    assert!(matches!(&result, Err(CheckError::Fetch(text)) if text.contains("larger than")), "{result:?}");
+    assert!(matches!(&result, Err(CheckError::Fetch(FetchError::TooLarge { .. }))), "{result:?}");
 }
 
 #[tokio::test]
@@ -254,7 +254,7 @@ async fn the_production_checker_refuses_plain_http_without_connecting() {
 
     let result = checker.check(&version("0.4.0")).await;
 
-    assert!(matches!(&result, Err(CheckError::Fetch(text)) if text.contains("https")), "{result:?}");
+    assert!(matches!(&result, Err(CheckError::Fetch(FetchError::NotHttps))), "{result:?}");
     assert_eq!(server.request_count(), 0);
 }
 
@@ -287,4 +287,18 @@ async fn an_expired_manifest_is_rejected_even_when_it_offers_nothing_newer() {
 
         assert_eq!(result, Err(CheckError::Expired { expires }), "{current}");
     }
+}
+
+#[test]
+fn a_manifest_fetched_by_the_caller_is_checked_the_same_way() {
+    let release = release("0.5.0", TARGET);
+    let trusted = [parse_public_key(&release.public).unwrap()];
+    let expected = Expected { trusted: &trusted, product: "gui", channel: "stable", target: TARGET };
+
+    let outcome = expected.check(&release.manifest, &release.signature, &version("0.4.0"));
+    assert!(matches!(outcome, Ok(Outcome::Available(_))), "{outcome:?}");
+
+    let elsewhere = Expected { product: "cli", ..expected };
+    let outcome = elsewhere.check(&release.manifest, &release.signature, &version("0.4.0"));
+    assert!(matches!(outcome, Err(CheckError::WrongFeed { .. })), "{outcome:?}");
 }

@@ -11,7 +11,7 @@ use semver::Version;
 
 use super::*;
 use crate::{
-    Artifact, Product, sha256_hex,
+    Artifact, FetchError, Product, sha256_hex,
     testing::GUI,
     testing::{Route, TestServer, archive_with, stub_archive},
 };
@@ -230,7 +230,7 @@ async fn the_production_stager_refuses_plain_http_without_connecting() {
 
     let result = stager.stage(&update, &AtomicBool::new(false), &mut |_, _| {}).await;
 
-    assert!(matches!(&result, Err(StageError::Download(text)) if text.contains("https")), "{result:?}");
+    assert!(matches!(&result, Err(StageError::Download(FetchError::NotHttps))), "{result:?}");
     assert_eq!(server.request_count(), 0);
     let product_folder = setup.dir().path().join(GUI.id());
     let left_behind: Vec<_> = fs::read_dir(&product_folder).map(|read| read.collect()).unwrap_or_default();
@@ -334,4 +334,40 @@ fn a_new_stager_works_in_the_folder_of_its_product_under_the_update_root() {
 
     assert_eq!(stager.dir, UpdateDir::for_product(root.path(), GUI));
     assert_eq!(stager.dir.path(), root.path().join(GUI.id()));
+}
+
+fn downloaded(setup: &Setup, archive: &[u8]) -> (std::path::PathBuf, UpdateInfo) {
+    let file = setup.root.path().join("downloaded");
+    fs::write(&file, archive).unwrap();
+    let artifact = Artifact { url: String::new(), sha256: sha256_hex(archive), size: archive.len() as u64 };
+    let released = Utc.with_ymd_and_hms(2026, 11, 2, 10, 0, 0).unwrap();
+    (file, UpdateInfo { version: version("0.5.0"), released, notes: String::new(), artifact })
+}
+
+#[cfg(unix)]
+#[test]
+fn an_archive_the_caller_downloaded_is_staged_and_left_where_it_was() {
+    let setup = Setup::new();
+    let (file, update) = downloaded(&setup, &stub_archive("0.5.0", &[]));
+
+    let staged = stage_archive(GUI, &setup.dir(), &update, &file).unwrap();
+
+    assert_eq!(find_staged(&setup.dir(), &version("0.4.0")), Some(staged));
+    assert_eq!(setup.entries(), ["0.5.0", "staged.toml"]);
+    assert!(file.exists());
+}
+
+#[test]
+fn an_archive_of_the_callers_that_does_not_match_the_manifest_is_refused() {
+    let setup = Setup::new();
+    let (file, mut update) = downloaded(&setup, &stub_archive("0.5.0", &[]));
+    update.artifact.sha256 = sha256_hex(b"something else");
+
+    let result = stage_archive(GUI, &setup.dir(), &update, &file);
+    assert_eq!(result, Err(StageError::Download(FetchError::HashMismatch)));
+
+    update.artifact.size -= 1;
+    let result = stage_archive(GUI, &setup.dir(), &update, &file);
+    assert!(matches!(result, Err(StageError::Download(FetchError::SizeMismatch { .. }))), "{result:?}");
+    assert!(setup.entries().is_empty(), "{:?}", setup.entries());
 }
