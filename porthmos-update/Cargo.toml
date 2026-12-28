@@ -1,15 +1,15 @@
 [package]
 name = "porthmos-update"
-description = "Release manifest, signatures and digests shared by the Porthmos release tool and updater"
+description = "Self-update from a signed release manifest: check, download, verify, stage and swap the program, keeping the old copy"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-
-[[bin]]
-name = "porthmos-update-stub"
-path = "stub/main.rs"
-test = false
+rust-version.workspace = true
+readme = "README.md"
+keywords = ["self-update", "updater", "ed25519", "release", "manifest"]
+categories = ["development-tools::build-utils", "cryptography"]
+exclude = ["/tests/"]
 
 [dependencies]
 anyhow.workspace = true
