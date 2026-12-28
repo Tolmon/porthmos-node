@@ -27,22 +27,7 @@ jobs:
       - run: cargo test --workspace --all-features
       - run: cargo clippy -p porthmos-update --no-default-features -- -D warnings
       - name: Dependency boundaries
-        run: |
-          # crate names only: drop the parenthesised source so a git URL cannot match
-          deps() { cargo tree -p "$1" -e normal | sed 's/ (.*//' | grep -oE 'porthmos-[a-z0-9]+' | sort -u; }
-          # update depends on no other Porthmos crate; release on update only; neither on a consumer or a UI crate
-          if [ "$(deps porthmos-update | grep -vx porthmos-update)" != "" ]; then
-            echo "porthmos-update must not depend on other Porthmos crates"
-            exit 1
-          fi
-          if [ "$(deps porthmos-release | grep -vxE 'porthmos-release|porthmos-update')" != "" ]; then
-            echo "porthmos-release must depend on porthmos-update only"
-            exit 1
-          fi
-          if cargo tree --workspace -e normal | sed 's/ (.*//' | grep -qE 'porthmos-(core|gui|ui|broker|term|agent|provider|common|lfs|tls|vfs|ssh)|iced'; then
-            echo "the update layer must not depend on a consumer or a UI crate"
-            exit 1
-          fi
+        run: python3 scripts/layers.py
 
   windows:
     runs-on: windows-latest
