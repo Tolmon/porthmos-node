@@ -30,7 +30,7 @@ impl Case {
 
     async fn install(&self, folder: &Path, version: &str) -> Result<PathBuf, PinnedError> {
         let _keep = &self.server;
-        install(folder, &self.pin(version), false, &AtomicBool::new(false), &mut |_, _| {}).await
+        install(folder, &self.pin(version), "myapp/1.0", false, &AtomicBool::new(false), &mut |_, _| {}).await
     }
 }
 
@@ -40,6 +40,13 @@ fn entries(folder: &Path) -> Vec<String> {
         .unwrap_or_default();
     names.sort();
     names
+}
+
+#[tokio::test]
+async fn the_download_names_the_caller_as_user_agent() {
+    let (folder, case) = (tempfile::tempdir().unwrap(), case(archive(), &archive()).await);
+    case.install(folder.path(), "1.0").await.unwrap();
+    assert_eq!(case.server.user_agents(), ["myapp/1.0"]);
 }
 
 #[tokio::test]
@@ -102,7 +109,8 @@ async fn a_new_version_removes_the_old_one() {
 async fn a_cancelled_download_says_so() {
     let folder = tempfile::tempdir().unwrap();
     let case = case(archive(), &archive()).await;
-    let outcome = install(folder.path(), &case.pin("1.0"), false, &AtomicBool::new(true), &mut |_, _| {}).await;
+    let outcome =
+        install(folder.path(), &case.pin("1.0"), "myapp/1.0", false, &AtomicBool::new(true), &mut |_, _| {}).await;
     assert_eq!(outcome, Err(PinnedError::Cancelled));
 }
 
@@ -110,6 +118,7 @@ async fn a_cancelled_download_says_so() {
 async fn plain_http_is_refused_when_https_is_required() {
     let folder = tempfile::tempdir().unwrap();
     let case = case(archive(), &archive()).await;
-    let outcome = install(folder.path(), &case.pin("1.0"), true, &AtomicBool::new(false), &mut |_, _| {}).await;
+    let outcome =
+        install(folder.path(), &case.pin("1.0"), "myapp/1.0", true, &AtomicBool::new(false), &mut |_, _| {}).await;
     assert!(matches!(outcome, Err(PinnedError::Failed(_))));
 }

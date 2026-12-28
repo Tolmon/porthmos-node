@@ -1,4 +1,6 @@
-use crate::signature::{PublicKey, parse_public_key};
+//! The keys Porthmos releases are signed with. The desktop app trusts the same list.
+
+use porthmos_update::{PublicKey, parse_public_key};
 
 pub const TRUSTED_PUBLIC_KEYS: &[&str] = &["I54g04mttGujGUs6QBsxe+ZsVmEJ0TLK+sBLhMg99mo="];
 

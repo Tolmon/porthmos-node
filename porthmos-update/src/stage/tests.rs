@@ -12,6 +12,7 @@ use semver::Version;
 use super::*;
 use crate::{
     Artifact, Product, sha256_hex,
+    testing::GUI,
     testing::{Route, TestServer, archive_with, stub_archive},
 };
 
@@ -42,7 +43,7 @@ impl Setup {
     }
 
     fn stager(&self) -> Stager {
-        self.stager_for(Product::Gui)
+        self.stager_for(GUI)
     }
 
     fn stager_for(&self, product: Product) -> Stager {
@@ -225,13 +226,13 @@ async fn the_production_stager_refuses_plain_http_without_connecting() {
     let archive = stub_archive("0.5.0", &[]);
     let server = TestServer::start(vec![("/p.tar.gz", Route::Body(archive.clone()))]).await;
     let update = update_for(&server, "/p.tar.gz", "0.5.0", &archive);
-    let stager = Stager::new(Product::Gui, setup.dir().path(), "porthmos-gui/9.9.9").unwrap();
+    let stager = Stager::new(GUI, setup.dir().path(), "porthmos-gui/9.9.9").unwrap();
 
     let result = stager.stage(&update, &AtomicBool::new(false), &mut |_, _| {}).await;
 
     assert!(matches!(&result, Err(StageError::Download(text)) if text.contains("https")), "{result:?}");
     assert_eq!(server.request_count(), 0);
-    let product_folder = setup.dir().path().join(Product::Gui.id());
+    let product_folder = setup.dir().path().join(GUI.id());
     let left_behind: Vec<_> = fs::read_dir(&product_folder).map(|read| read.collect()).unwrap_or_default();
     assert!(left_behind.is_empty(), "{left_behind:?}");
 }
@@ -302,7 +303,7 @@ async fn the_scratch_folder_is_named_after_this_process() {
 #[tokio::test]
 async fn a_staged_update_from_a_zip_is_stored_under_the_platform_program_name() {
     let setup = Setup::new();
-    let archive = zip_archive_with(&[(PROGRAM_FILE, &stub_script_for(Product::Gui, "0.5.0")), ("LICENSE", b"MIT")]);
+    let archive = zip_archive_with(&[(PROGRAM_FILE, &stub_script_for(GUI, "0.5.0")), ("LICENSE", b"MIT")]);
     let server = TestServer::start(vec![("/p.zip", Route::Body(archive.clone()))]).await;
     let update = update_for(&server, "/p.zip", "0.5.0", &archive);
 
@@ -316,11 +317,11 @@ async fn a_staged_update_from_a_zip_is_stored_under_the_platform_program_name() 
 #[tokio::test]
 async fn a_gui_stager_unpacks_the_gui_program_from_a_gui_archive() {
     let setup = Setup::new();
-    let archive = stub_archive_for(Product::Gui, "2026.5.0", &[("LICENSE", b"MIT")]);
+    let archive = stub_archive_for(GUI, "2026.5.0", &[("LICENSE", b"MIT")]);
     let server = TestServer::start(vec![("/g.tar.gz", Route::Body(archive.clone()))]).await;
     let update = update_for(&server, "/g.tar.gz", "2026.5.0", &archive);
 
-    let staged = setup.stager_for(Product::Gui).stage(&update, &AtomicBool::new(false), &mut |_, _| {}).await.unwrap();
+    let staged = setup.stager_for(GUI).stage(&update, &AtomicBool::new(false), &mut |_, _| {}).await.unwrap();
 
     assert_eq!(staged.binary, setup.dir().path().join("2026.5.0").join("porthmos-gui"));
     assert!(staged.binary.is_file());
@@ -329,8 +330,8 @@ async fn a_gui_stager_unpacks_the_gui_program_from_a_gui_archive() {
 #[test]
 fn a_new_stager_works_in_the_folder_of_its_product_under_the_update_root() {
     let root = tempfile::tempdir().unwrap();
-    let stager = Stager::new(Product::Gui, root.path(), "test-agent").unwrap();
+    let stager = Stager::new(GUI, root.path(), "test-agent").unwrap();
 
-    assert_eq!(stager.dir, UpdateDir::for_product(root.path(), Product::Gui));
-    assert_eq!(stager.dir.path(), root.path().join(Product::Gui.id()));
+    assert_eq!(stager.dir, UpdateDir::for_product(root.path(), GUI));
+    assert_eq!(stager.dir.path(), root.path().join(GUI.id()));
 }

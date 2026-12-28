@@ -177,8 +177,9 @@ fn a_stale_old_file_that_cannot_be_removed_is_reported_by_name() {
 
     let result = replace_by_renaming(&pending, &real, &old, in_a_minute());
 
-    let Err(InstallError::Io(message)) = result else { panic!("{result:?}") };
-    assert!(message.contains("porthmos.exe.old") && message.contains("other Porthmos"), "{message}");
+    let Err(error @ InstallError::PreviousInUse { .. }) = result else { panic!("{result:?}") };
+    let message = error.to_string();
+    assert!(message.contains("porthmos.exe.old") && !message.contains("Porthmos "), "{message}");
     assert_eq!(fs::read(&real).unwrap(), b"current");
 }
 

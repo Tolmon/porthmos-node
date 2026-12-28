@@ -6,23 +6,13 @@ fn version(text: &str) -> Version {
     text.parse().unwrap()
 }
 
-#[test]
-fn the_id_and_the_program_are_fixed() {
-    assert_eq!((Product::Gui.id(), Product::Gui.program()), ("gui", "porthmos-gui"));
-}
+const APP: Product = Product::new("app", "myapp");
 
 #[test]
-fn from_id_round_trips_and_rejects_unknown() {
-    assert_eq!(Product::from_id("gui"), Some(Product::Gui));
-    for unknown in ["", "GUI", "cli", "tui", "gui ", "porthmos"] {
-        assert_eq!(Product::from_id(unknown), None, "{unknown:?}");
-    }
-}
-
-#[test]
-fn program_file_has_exe_only_on_windows() {
+fn a_product_is_whatever_the_caller_names() {
+    assert_eq!((APP.id(), APP.program()), ("app", "myapp"));
     let suffix = if cfg!(windows) { ".exe" } else { "" };
-    assert_eq!(Product::Gui.program_file(), format!("porthmos-gui{suffix}"));
+    assert_eq!(APP.program_file(), format!("myapp{suffix}"));
 }
 
 #[test]
@@ -49,30 +39,7 @@ fn channel_ids_are_stable_and_preview() {
 }
 
 #[test]
-fn each_product_and_channel_has_its_own_feed_url() {
-    let urls = [
-        (Product::Gui, "2026.5.0", "https://github.com/Tolmon/porthmos/releases/download/gui-stable/latest.json"),
-        (
-            Product::Gui,
-            "2026.5.0-dev.1",
-            "https://github.com/Tolmon/porthmos/releases/download/gui-preview/latest.json",
-        ),
-    ];
-    for (product, running, expected) in urls {
-        assert_eq!(manifest_url_for(product, &version(running)), expected, "{running}");
-    }
-    let unique: std::collections::HashSet<_> = urls.iter().map(|(_, _, url)| *url).collect();
-    assert_eq!(unique.len(), 2);
-}
-
-#[test]
 fn feed_release_joins_product_and_channel() {
-    assert_eq!(feed_release(Product::Gui, Channel::Preview), "gui-preview");
-    assert_eq!(feed_release(Product::Gui, Channel::Stable), "gui-stable");
-}
-
-#[test]
-fn the_window_app_is_the_only_product() {
-    assert_eq!(Product::from_id("gui"), Some(Product::Gui));
-    assert_eq!(Product::from_id("tui"), None);
+    assert_eq!(feed_release(APP, Channel::Preview), "app-preview");
+    assert_eq!(feed_release(APP, Channel::Stable), "app-stable");
 }

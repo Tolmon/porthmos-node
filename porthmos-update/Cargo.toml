@@ -11,6 +11,10 @@ keywords = ["self-update", "updater", "ed25519", "release", "manifest"]
 categories = ["development-tools::build-utils", "cryptography"]
 exclude = ["/tests/"]
 
+[features]
+# Download another program at a version and checksum fixed by the caller.
+pinned = []
+
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true

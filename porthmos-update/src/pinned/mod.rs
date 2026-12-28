@@ -1,4 +1,4 @@
-//! Downloads a program that is not part of Porthmos, at a version and checksum fixed in the source.
+//! Downloads another program, at a version and checksum fixed in the source.
 
 use std::{
     fmt, fs, io,
@@ -67,23 +67,24 @@ pub fn remove(folder: &Path) -> io::Result<()> {
 }
 
 pub async fn install(
-    folder: &Path, pin: &Pinned<'_>, https_only: bool, cancel: &AtomicBool, progress: &mut (dyn FnMut(u64, u64) + Send),
+    folder: &Path, pin: &Pinned<'_>, user_agent: &str, https_only: bool, cancel: &AtomicBool,
+    progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<PathBuf, PinnedError> {
     let partial = folder.join(PARTIAL);
     remove(&partial).map_err(disk)?;
-    let outcome = install_into(folder, &partial, pin, https_only, cancel, progress).await;
+    let outcome = install_into(folder, &partial, pin, user_agent, https_only, cancel, progress).await;
     let _ = remove(&partial);
     outcome
 }
 
 async fn install_into(
-    folder: &Path, partial: &Path, pin: &Pinned<'_>, https_only: bool, cancel: &AtomicBool,
+    folder: &Path, partial: &Path, pin: &Pinned<'_>, user_agent: &str, https_only: bool, cancel: &AtomicBool,
     progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<PathBuf, PinnedError> {
     let files = partial.join("files");
     fs::create_dir_all(&files).map_err(disk)?;
     let archive = partial.join("archive");
-    let fetcher = Fetcher::new("Porthmos", DOWNLOAD_TIMEOUT, https_only)
+    let fetcher = Fetcher::new(user_agent, DOWNLOAD_TIMEOUT, https_only)
         .map_err(|error| PinnedError::Failed(error.to_string()))?;
     fetcher.get_to_file(pin.url, &archive, pin.bytes, pin.sha256, cancel, progress).await.map_err(
         |error| match error {
