@@ -159,10 +159,19 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features --no-fail-fast
 
+  deny:
+    # Known vulnerabilities, licences and crate sources (deny.toml).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2.1.5
+        with:
+          arguments: --all-features --locked
+
   ci:
     # The one check to require. A skipped job passes; a failed or cancelled one does not.
     if: always()
-    needs: [test, windows, downstream, semver, package, msrv, macos]
+    needs: [test, windows, downstream, semver, package, msrv, macos, deny]
     runs-on: ubuntu-latest
     steps:
       # Only success or skipped pass: a job no runner picked up reports neither failure nor cancelled.
