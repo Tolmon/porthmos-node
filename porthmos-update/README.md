@@ -61,4 +61,4 @@ Publish a feed again before it expires.
 
 ## License
 
-MIT
+MIT OR Apache-2.0, at your option: see the `LICENSE-MIT` and `LICENSE-APACHE` files. Versions released earlier under MIT alone stay MIT; the dual licence covers new versions.
