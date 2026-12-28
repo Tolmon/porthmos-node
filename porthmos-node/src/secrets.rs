@@ -9,6 +9,7 @@ use std::{
     io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use chacha20poly1305::{
@@ -41,9 +42,9 @@ impl fmt::Debug for SecretValue {
 }
 
 /// The secret store. Secrets are named `secret://<project>/<environment>/<name>`, as in the manifest.
-/// shortcut: it holds the only database connection; share it once a second module keeps data.
 pub struct Secrets {
-    db: Connection,
+    /// The Node's one connection; see `database`.
+    db: Arc<Mutex<Connection>>,
     cipher: XChaCha20Poly1305,
     /// Keys the fingerprint: a plain hash of a weak password could be guessed back.
     fingerprints: Zeroizing<[u8; 32]>,
@@ -66,7 +67,16 @@ impl Secrets {
         let key = node_key(&database.with_file_name("node.key"), in_use)?;
         let cipher = XChaCha20Poly1305::new_from_slice(&*key).map_err(|_| unusable("wrong length"))?;
         let fingerprints = Zeroizing::new(hmac(&*key, &[b"porthmos-node secret fingerprint v1"]));
-        Ok(Self { db, cipher, fingerprints })
+        Ok(Self { db: Arc::new(Mutex::new(db)), cipher, fingerprints })
+    }
+
+    /// The Node's database, for the other modules to share.
+    pub fn database(&self) -> Arc<Mutex<Connection>> {
+        self.db.clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.db.lock().expect("no holder of the lock panics")
     }
 
     /// Stores `value` as a new version of the secret and returns that version. Versions are never reused,
@@ -78,7 +88,8 @@ impl Secrets {
         let fingerprint = hmac(&*self.fingerprints, &[reference.as_bytes(), b"\0", value]);
         let by = serde_json::to_string(by).map_err(failed)?;
 
-        let change = self.db.transaction().map_err(failed)?;
+        let mut db = self.lock();
+        let change = db.transaction().map_err(failed)?;
         change
             .execute(
                 "INSERT INTO secret (path, ciphertext, nonce, created_by, created_at, fingerprint)
@@ -104,7 +115,7 @@ impl Secrets {
         check(reference)?;
         let version = version.map(|version| i64::try_from(version).map_err(|_| not_found())).transpose()?;
         let (version, nonce, sealed): (i64, Vec<u8>, Vec<u8>) = self
-            .db
+            .lock()
             .query_row(
                 "SELECT version, nonce, ciphertext FROM secret
                  WHERE path = ?1 AND (?2 IS NULL OR version = ?2) ORDER BY version DESC LIMIT 1",
@@ -125,7 +136,7 @@ impl Secrets {
     /// Removes every version of the secret.
     pub fn delete(&mut self, reference: &str) -> Result<(), Error> {
         check(reference)?;
-        match self.db.execute("DELETE FROM secret WHERE path = ?1", [reference]).map_err(failed)? {
+        match self.lock().execute("DELETE FROM secret WHERE path = ?1", [reference]).map_err(failed)? {
             0 => Err(not_found()),
             _ => Ok(()),
         }

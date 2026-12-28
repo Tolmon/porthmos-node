@@ -1,9 +1,16 @@
-use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use nix::unistd::{Uid, User};
 use porthmos_api::{Hello, MAX_MESSAGE_BYTES, Message, decode, encode};
 use porthmos_error::Error;
+use porthmos_node::store;
 use porthmos_ops::{Subject, SubjectKind};
+use rusqlite::Connection;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
@@ -21,10 +28,22 @@ fn hello() -> Vec<u8> {
     line(&Message::Hello(Hello::new("porthmos 0.1.0")))
 }
 
+/// A Node's database. The directory lives as long as the test needs the file.
+fn node_store() -> (tempfile::TempDir, Arc<Mutex<Connection>>) {
+    let dir = private_dir(0o700);
+    let db = open_store(&dir);
+    (dir, db)
+}
+
+fn open_store(dir: &tempfile::TempDir) -> Arc<Mutex<Connection>> {
+    Arc::new(Mutex::new(store::open(&dir.path().join("node.db"), store::MIGRATIONS).unwrap()))
+}
+
 /// What the Node sends back and how it ends, when a peer sends `bytes` and then stops writing.
-async fn exchange(bytes: &[u8]) -> (Vec<u8>, Result<(), Error>) {
+async fn exchange_with(db: &Arc<Mutex<Connection>>, bytes: &[u8]) -> (Vec<u8>, Result<(), Error>) {
     let (mut peer, node) = UnixStream::pair().unwrap();
-    let task = tokio::spawn(porthmos_node::handle(node, LIMIT));
+    let db = db.clone();
+    let task = tokio::spawn(async move { porthmos_node::handle(node, LIMIT, &db).await });
     // The Node may close before it has read everything.
     let _ = peer.write_all(bytes).await;
     let _ = peer.shutdown().await;
@@ -33,8 +52,117 @@ async fn exchange(bytes: &[u8]) -> (Vec<u8>, Result<(), Error>) {
     (reply, task.await.unwrap())
 }
 
+async fn exchange(bytes: &[u8]) -> (Vec<u8>, Result<(), Error>) {
+    exchange_with(&node_store().1, bytes).await
+}
+
 async fn refusal(bytes: &[u8]) -> String {
     exchange(bytes).await.1.unwrap_err().code.into_owned()
+}
+
+fn messages(reply: &[u8]) -> Vec<Message> {
+    reply.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()).map(|line| decode(line).unwrap()).collect()
+}
+
+fn refused(code: &str, operation_id: Option<&str>) -> Message {
+    Message::Refused { code: code.into(), operation_id: operation_id.map(Into::into) }
+}
+
+fn request_as(subject: Subject, operation_id: &str, epoch: u64) -> Vec<u8> {
+    let operation = "logs.search".into();
+    line(&Message::Request { operation_id: operation_id.into(), operation, subject, epoch, revision: 0 })
+}
+
+fn request(operation_id: &str, epoch: u64) -> Vec<u8> {
+    request_as(Subject::user(me()), operation_id, epoch)
+}
+
+/// The refusal a connection ends with, after Hello and `requests`; `None` when all are accepted.
+async fn ask(db: &Arc<Mutex<Connection>>, requests: &[Vec<u8>]) -> Option<Message> {
+    let (reply, end) = exchange_with(db, &[hello(), requests.concat()].concat()).await;
+    let mut replies = messages(&reply).into_iter();
+    assert!(matches!(replies.next(), Some(Message::Hello(_))));
+    let last = replies.next();
+    assert_eq!(end.is_err(), last.is_some());
+    assert!(replies.next().is_none());
+    last
+}
+
+#[tokio::test]
+async fn a_repeated_operation_id_is_refused_also_after_a_restart() {
+    let (dir, db) = node_store();
+    assert_eq!(ask(&db, &[request("a", 0)]).await, None);
+    let repeated = Some(refused("node.operation_repeated", Some("a")));
+    assert_eq!(ask(&db, &[request("a", 0)]).await, repeated);
+    assert_eq!(
+        ask(&db, &[request("b", 0), request("b", 0)]).await,
+        Some(refused("node.operation_repeated", Some("b")))
+    );
+    drop(db);
+    assert_eq!(ask(&open_store(&dir), &[request("a", 0)]).await, repeated);
+}
+
+#[tokio::test]
+async fn a_stale_epoch_is_refused_also_after_a_restart() {
+    let (dir, db) = node_store();
+    assert_eq!(ask(&db, &[request("a", 0), request("b", 7), request("c", 7)]).await, None);
+    let stale = Some(refused("node.epoch_stale", Some("d")));
+    assert_eq!(ask(&db, &[request("d", 6)]).await, stale);
+    drop(db);
+    let db = open_store(&dir);
+    assert_eq!(ask(&db, &[request("d", 0)]).await, stale);
+    // The refusal did not use the id up.
+    assert_eq!(ask(&db, &[request("d", 7)]).await, None);
+}
+
+#[tokio::test]
+async fn an_epoch_is_learned_even_from_a_repeated_operation() {
+    let (_dir, db) = node_store();
+    assert_eq!(ask(&db, &[request("a", 1)]).await, None);
+    assert!(ask(&db, &[request("a", 2)]).await.is_some());
+    assert_eq!(ask(&db, &[request("b", 1)]).await, Some(refused("node.epoch_stale", Some("b"))));
+}
+
+#[tokio::test]
+async fn an_epoch_the_database_cannot_hold_is_refused() {
+    let (_dir, db) = node_store();
+    let too_big = Some(refused("node.epoch_unsupported", Some("a")));
+    assert_eq!(ask(&db, &[request("a", u64::MAX)]).await, too_big);
+    assert_eq!(ask(&db, &[request("a", 0)]).await, None);
+}
+
+#[tokio::test]
+async fn a_request_in_another_name_changes_nothing() {
+    let (_dir, db) = node_store();
+    let forged = request_as(Subject::user(format!("not-{}", me())), "a", 9);
+    assert_eq!(ask(&db, &[forged]).await, Some(refused("node.identity_mismatch", Some("a"))));
+    assert_eq!(ask(&db, &[request("a", 0)]).await, None);
+}
+
+#[tokio::test]
+async fn only_the_newest_operation_ids_are_kept() {
+    let (_dir, db) = node_store();
+    let fill = format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {})
+         INSERT INTO operation (id) SELECT 'old-' || i FROM n",
+        store::REMEMBERED_OPERATIONS
+    );
+    db.lock().unwrap().execute_batch(&fill).unwrap();
+    assert_eq!(ask(&db, &[request("new", 0)]).await, None);
+    let count: i64 = db.lock().unwrap().query_row("SELECT count(*) FROM operation", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, i64::from(store::REMEMBERED_OPERATIONS));
+    assert!(ask(&db, &[request("old-2", 0)]).await.is_some());
+}
+
+#[tokio::test]
+async fn a_refusal_is_never_answered() {
+    let theirs = line(&refused("api.peer_too_old", None));
+    let (reply, end) = exchange(&theirs).await;
+    end.unwrap();
+    assert!(reply.is_empty());
+    let (reply, end) = exchange(&[hello(), theirs].concat()).await;
+    end.unwrap();
+    assert!(matches!(messages(&reply)[..], [Message::Hello(_)]));
 }
 
 fn me() -> String {
@@ -46,18 +174,18 @@ fn asking(subject: Subject) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn an_oversized_message_is_refused_without_a_reply() {
+async fn an_oversized_message_is_refused() {
     let (reply, end) = exchange(&vec![b' '; MAX_MESSAGE_BYTES + 100]).await;
     assert_eq!(end.unwrap_err().code, "api.message_too_large");
-    assert!(reply.is_empty());
+    assert_eq!(messages(&reply), [refused("api.message_too_large", None)]);
 }
 
 #[tokio::test]
-async fn a_malformed_or_unterminated_message_is_refused_without_a_reply() {
+async fn a_malformed_or_unterminated_message_is_refused() {
     for bytes in [&b"not json\n"[..], b"{\"type\":\"shell\"}\n", b"\n", &hello()[..10], &hello()[..hello().len() - 1]] {
         let (reply, end) = exchange(bytes).await;
         assert_eq!(end.unwrap_err().code, "api.invalid_message", "{bytes:?}");
-        assert!(reply.is_empty());
+        assert_eq!(messages(&reply), [refused("api.invalid_message", None)]);
     }
 }
 
@@ -66,7 +194,7 @@ async fn a_wrong_version_gets_our_hello_and_is_refused() {
     let newer = Hello { api_versions: 7..=9, ..Hello::new("porthmos 9.0.0") };
     let (reply, end) = exchange(&line(&Message::Hello(newer))).await;
     assert_eq!(end.unwrap_err().code, "api.peer_too_new");
-    assert!(matches!(decode(reply.trim_ascii_end()), Ok(Message::Hello(_))));
+    assert!(matches!(&messages(&reply)[..], [Message::Hello(_), last] if *last == refused("api.peer_too_new", None)));
 }
 
 #[tokio::test]
@@ -108,10 +236,14 @@ async fn hello_is_answered_and_the_true_identity_accepted() {
 #[tokio::test]
 async fn a_silent_or_slow_peer_is_cut_off() {
     for sent in [Vec::new(), b"{".to_vec(), hello()] {
+        let (_dir, db) = node_store();
         let (mut peer, node) = UnixStream::pair().unwrap();
         peer.write_all(&sent).await.unwrap();
-        let end = porthmos_node::handle(node, Duration::from_millis(50)).await;
+        let end = porthmos_node::handle(node, Duration::from_millis(50), &db).await;
         assert_eq!(end.unwrap_err().code, "node.timeout");
+        let mut reply = Vec::new();
+        let _ = peer.read_to_end(&mut reply).await;
+        assert_eq!(messages(&reply).last(), Some(&refused("node.timeout", None)));
     }
 }
 
@@ -155,13 +287,19 @@ async fn a_stale_socket_is_replaced_but_not_a_live_one_or_a_file() {
 async fn a_served_socket_answers_after_refusing_a_peer() {
     let dir = private_dir(0o700);
     let path = dir.path().join("node.sock");
-    tokio::spawn(porthmos_node::serve::<()>(porthmos_node::bind(&path).unwrap(), LIMIT));
-    for (sent, answered) in [(b"junk\n".to_vec(), false), (hello(), true)] {
+    let (_data, db) = node_store();
+    tokio::spawn(porthmos_node::serve::<()>(porthmos_node::bind(&path).unwrap(), LIMIT, db));
+    for (sent, answered) in [(b"junk\n".to_vec(), "refused"), (hello(), "hello")] {
         let mut peer = UnixStream::connect(&path).await.unwrap();
         peer.write_all(&sent).await.unwrap();
         peer.shutdown().await.unwrap();
         let mut reply = Vec::new();
         let _ = peer.read_to_end(&mut reply).await;
-        assert_eq!(!reply.is_empty(), answered);
+        let kind = match messages(&reply)[..] {
+            [Message::Hello(_)] => "hello",
+            [Message::Refused { .. }] => "refused",
+            _ => "other",
+        };
+        assert_eq!(kind, answered);
     }
 }
