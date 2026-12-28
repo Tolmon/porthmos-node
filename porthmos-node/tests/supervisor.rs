@@ -27,8 +27,9 @@ fn module(starts: &Path, script: &str) -> Command {
     command
 }
 
-fn start(command: Command, limits: Limits) -> JoinHandle<Infallible> {
-    tokio::spawn(async move { supervise("test", command, limits, bus::new()).await })
+fn start(command: Command, folder: &Path, limits: Limits) -> JoinHandle<Infallible> {
+    let folder = folder.to_owned();
+    tokio::spawn(async move { supervise("test", command, folder, limits, bus::new()).await })
 }
 
 fn pids(starts: &Path) -> Vec<String> {
@@ -56,7 +57,8 @@ fn alive(pid: &str) -> bool {
 async fn a_killed_module_restarts_and_the_other_keeps_running() {
     let dir = tempfile::tempdir().unwrap();
     let (first, second) = (dir.path().join("first"), dir.path().join("second"));
-    let _modules = (start(module(&first, HEALTHY), LIMITS), start(module(&second, HEALTHY), LIMITS));
+    let _modules =
+        (start(module(&first, HEALTHY), dir.path(), LIMITS), start(module(&second, HEALTHY), dir.path(), LIMITS));
     let victim = started(&first, 1).await.remove(0);
     let neighbour = started(&second, 1).await.remove(0);
 
@@ -75,7 +77,8 @@ async fn a_crashing_module_is_restarted_with_growing_pauses() {
     let dir = tempfile::tempdir().unwrap();
     let (broken, healthy) = (dir.path().join("broken"), dir.path().join("healthy"));
     let began = Instant::now();
-    let _modules = (start(module(&broken, "exit 1"), LIMITS), start(module(&healthy, HEALTHY), LIMITS));
+    let _modules =
+        (start(module(&broken, "exit 1"), dir.path(), LIMITS), start(module(&healthy, HEALTHY), dir.path(), LIMITS));
 
     started(&broken, 5).await;
 
@@ -89,7 +92,10 @@ async fn a_silent_module_is_killed_and_restarted() {
     let dir = tempfile::tempdir().unwrap();
     let (hung, healthy) = (dir.path().join("hung"), dir.path().join("healthy"));
     // `exec`, so the process that hangs is the one the supervisor started.
-    let _modules = (start(module(&hung, "echo; exec sleep 600"), LIMITS), start(module(&healthy, HEALTHY), LIMITS));
+    let _modules = (
+        start(module(&hung, "echo; exec sleep 600"), dir.path(), LIMITS),
+        start(module(&healthy, HEALTHY), dir.path(), LIMITS),
+    );
     let first = started(&hung, 1).await.remove(0);
 
     started(&hung, 2).await;
@@ -106,20 +112,25 @@ async fn a_module_gets_no_environment_and_no_open_file_of_the_secret_store() {
     fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let _secrets = Secrets::open(&store.join("node.db")).unwrap();
     let (starts, seen) = (dir.path().join("starts"), dir.path().join("seen"));
-    let script = format!("{{ echo \"home=$HOME\"; ls -l /proc/$$/fd; }} > '{}'; {HEALTHY}", seen.display());
+    let script = format!("echo \"home=$HOME\" > '{}'; {HEALTHY}", seen.display());
     let mut command = module(&starts, &script);
     command.env("HOME", "/somewhere");
-    let _module = start(command, LIMITS);
+    let _module = start(command, dir.path(), LIMITS);
+    let pid = started(&starts, 1).await.remove(0);
 
     let end = Instant::now() + Duration::from_secs(20);
-    while !fs::read_to_string(&seen).unwrap_or_default().contains(" 2 -> ") {
+    while !fs::read_to_string(&seen).unwrap_or_default().ends_with('\n') {
         assert!(Instant::now() < end);
         sleep(Duration::from_millis(10)).await;
     }
 
-    let seen = fs::read_to_string(&seen).unwrap();
-    assert!(seen.starts_with("home=\n"), "{seen}");
-    assert!(!seen.contains("node.db") && !seen.contains("node.key"), "{seen}");
+    assert_eq!(fs::read_to_string(&seen).unwrap(), "home=\n");
+    let open: Vec<_> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .filter_map(|fd| fs::read_link(fd.unwrap().path()).ok())
+        .collect();
+    assert!(!open.is_empty());
+    assert!(open.iter().all(|path| !path.starts_with(&store)), "{open:?}");
 }
 
 /// Not a test of its own: the module process of the test below, built on `run_module` like a real one.
@@ -152,7 +163,8 @@ async fn a_module_with_a_stuck_thread_is_restarted_and_a_healthy_one_is_not() {
         command.args(["--exact", "module_process", "--nocapture"]).arg(starts).arg(behaviour);
         command
     };
-    let _modules = (start(process(&stuck, "stuck"), limits), start(process(&healthy, "healthy"), limits));
+    let _modules =
+        (start(process(&stuck, "stuck"), dir.path(), limits), start(process(&healthy, "healthy"), dir.path(), limits));
 
     started(&stuck, 2).await;
 

@@ -16,8 +16,8 @@ const LIMITS: Limits = Limits {
     max_delay: Duration::from_secs(5),
 };
 
-fn start(name: &'static str, command: Command, bus: &Bus) -> JoinHandle<Infallible> {
-    tokio::spawn(supervise(name, command, LIMITS, bus.clone()))
+fn start(name: &'static str, command: Command, folder: &Path, bus: &Bus) -> JoinHandle<Infallible> {
+    tokio::spawn(supervise(name, command, folder.to_owned(), LIMITS, bus.clone()))
 }
 
 fn shell(script: &str) -> Command {
@@ -95,10 +95,10 @@ async fn a_failure_in_one_module_is_seen_by_another_and_by_the_node() {
     let (seen, unused) = (dir.path().join("seen"), dir.path().join("unused"));
     let bus = bus::new();
     let mut node = bus.subscribe();
-    let _watcher = start("watcher", module("watcher", &seen), &bus);
+    let _watcher = start("watcher", module("watcher", &seen), dir.path(), &bus);
     assert_eq!(next(&mut node).await, event("watcher", "watcher.ready", ""));
 
-    let _failing = start("proxy", module("failing", &unused), &bus);
+    let _failing = start("proxy", module("failing", &unused), dir.path(), &bus);
 
     assert_eq!(next(&mut node).await, event("proxy", "service.stopped", "nginx"));
     let stopped = next(&mut node).await;
@@ -111,6 +111,7 @@ async fn a_failure_in_one_module_is_seen_by_another_and_by_the_node() {
 
 #[tokio::test]
 async fn a_module_cannot_name_another_source_or_publish_what_breaks_the_bounds() {
+    let dir = tempfile::tempdir().unwrap();
     let bus = bus::new();
     let mut node = bus.subscribe();
     let long = "a".repeat(129);
@@ -122,16 +123,17 @@ async fn a_module_cannot_name_another_source_or_publish_what_breaks_the_bounds()
         echo '{{"source":"deploy","kind":"a.b","about":"x"}}'
         exec sleep 600"#
     );
-    let _module = start("proxy", shell(&script), &bus);
+    let _module = start("proxy", shell(&script), dir.path(), &bus);
 
     assert_eq!(next(&mut node).await, event("proxy", "a.b", "x"));
 }
 
 #[tokio::test]
 async fn a_module_that_sends_an_endless_line_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
     let bus = bus::new();
     let mut node = bus.subscribe();
-    let _module = start("proxy", shell("head -c 5000 /dev/zero; exec sleep 600"), &bus);
+    let _module = start("proxy", shell("head -c 5000 /dev/zero; exec sleep 600"), dir.path(), &bus);
 
     let began = tokio::time::Instant::now();
     assert_eq!(next(&mut node).await.kind, "module.stopped");
@@ -144,8 +146,8 @@ async fn a_module_that_does_not_read_its_events_holds_up_nobody() {
     let seen = dir.path().join("seen");
     let bus = bus::new();
     let mut node = bus.subscribe();
-    let _deaf = start("deaf", shell("while :; do echo; sleep 0.05; done"), &bus);
-    let _watcher = start("watcher", module("watcher", &seen), &bus);
+    let _deaf = start("deaf", shell("while :; do echo; sleep 0.05; done"), dir.path(), &bus);
+    let _watcher = start("watcher", module("watcher", &seen), dir.path(), &bus);
     assert_eq!(next(&mut node).await.kind, "watcher.ready");
 
     // Far more than a pipe and the queue hold.
