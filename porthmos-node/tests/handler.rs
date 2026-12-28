@@ -170,3 +170,15 @@ async fn calls_over_the_concurrency_limit_are_refused() {
     assert_eq!(third, Err("node.busy".into()));
     assert_eq!(node.runs(), 2);
 }
+
+#[tokio::test]
+async fn repeated_refusals_of_one_subject_are_held_back() {
+    let node = node(Policy::default());
+    for _ in 0..30 {
+        assert_eq!(node.call(operation("logs.delete", &[])).await, Err("node.denied".into()));
+    }
+    assert_eq!(node.records().len(), 10);
+    // What it may do is still run and recorded.
+    node.call(operation("logs.search", &["admin"])).await.unwrap();
+    assert_eq!(node.records().len(), 12);
+}

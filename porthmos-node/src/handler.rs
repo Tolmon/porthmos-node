@@ -1,7 +1,7 @@
 //! The one way into a module: authorise, validate, bound, circuit-break, translate errors, audit.
 //!
 //! The caller's `subject` and roles must already be established; the handler checks what they may do, not who
-//! they are. The handler's refusals, and every call it lets through, are in the audit log.
+//! they are. Every call it lets through is in the audit log; so are its refusals, up to a share per subject.
 
 use std::{future::Future, sync::Mutex, time::Duration};
 
@@ -14,6 +14,8 @@ use tokio::{
     sync::Semaphore,
     time::{Instant, timeout},
 };
+
+use crate::refusals::Refusals;
 
 /// A module's engine, as its handler sees it.
 pub trait Engine {
@@ -54,12 +56,23 @@ pub struct Handler<E> {
     slots: Semaphore,
     breaker: Mutex<Breaker>,
     log: AuditLog,
+    refusals: Refusals,
 }
 
 impl<E: Engine> Handler<E> {
     pub fn new(module: &'static str, engine: E, grants: Grants, policy: Policy, limits: Limits, log: AuditLog) -> Self {
         let slots = Semaphore::new(limits.concurrent);
-        Self { module, engine, grants, policy, limits, slots, breaker: Mutex::default(), log }
+        Self {
+            module,
+            engine,
+            grants,
+            policy,
+            limits,
+            slots,
+            breaker: Mutex::default(),
+            refusals: Refusals::new(log.clone()),
+            log,
+        }
     }
 
     pub fn engine(&self) -> &E {
@@ -78,7 +91,7 @@ impl<E: Engine> Handler<E> {
                     "node.unavailable" | "node.busy" => Outcome::Failed,
                     _ => Outcome::Denied,
                 };
-                if let Err(unwritten) = self.record(&operation, outcome, Some(&error.code)) {
+                if let Err(unwritten) = self.refuse(&operation, outcome, &error.code) {
                     eprintln!("audit of a refusal failed: {}", unwritten.code);
                 }
                 return Err(error);
@@ -147,18 +160,27 @@ impl<E: Engine> Handler<E> {
         Error::new("node.unavailable").affects(self.module).fix("node.try_later")
     }
 
-    /// Only the code of an error: its cause can repeat input or a secret.
     fn record(&self, operation: &Operation, outcome: Outcome, code: Option<&str>) -> Result<(), Error> {
-        let subject = &operation.subject;
-        let payload = json!({
-            "subject": subject.label(),
-            "on_behalf_of": subject.on_behalf_of,
-            "device": subject.device,
-            "resource": operation.resource,
-            "code": code,
-        });
-        append(&self.log, subject, &operation.name, outcome, payload)
+        append(&self.log, &operation.subject, &operation.name, outcome, payload(operation, code))
     }
+
+    fn refuse(&self, operation: &Operation, outcome: Outcome, code: &str) -> Result<(), Error> {
+        let subject = &operation.subject;
+        let payload = payload(operation, Some(code));
+        self.refusals.append(&subject.label(), subject, &operation.name, outcome, payload)
+    }
+}
+
+/// Only the code of an error: its cause can repeat input or a secret.
+fn payload(operation: &Operation, code: Option<&str>) -> Value {
+    let subject = &operation.subject;
+    json!({
+        "subject": subject.label(),
+        "on_behalf_of": subject.on_behalf_of,
+        "device": subject.device,
+        "resource": operation.resource,
+        "code": code,
+    })
 }
 
 /// shortcut: appends block on `fsync`; move them off the runtime once one Node serves enough calls to notice.

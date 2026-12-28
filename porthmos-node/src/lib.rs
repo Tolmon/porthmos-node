@@ -5,6 +5,7 @@
 
 pub mod bus;
 pub mod handler;
+pub mod refusals;
 pub mod secrets;
 pub mod store;
 pub mod supervisor;
@@ -22,6 +23,7 @@ use porthmos_api::{API_VERSIONS, Hello, MAX_MESSAGE_BYTES, Message, decode, enco
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
 use porthmos_ops::{Subject, SubjectKind};
+use refusals::Refusals;
 use rusqlite::Connection;
 use serde_json::json;
 use tokio::{
@@ -62,6 +64,7 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
 /// Accepts connections for ever.
 pub async fn serve<T>(listener: UnixListener, limit: Duration, db: Arc<Mutex<Connection>>, log: AuditLog) -> T {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let log = Refusals::new(log);
     loop {
         let slot = slots.clone().acquire_owned().await.expect("the semaphore is never closed");
         match listener.accept().await {
@@ -85,9 +88,9 @@ pub async fn serve<T>(listener: UnixListener, limit: Duration, db: Arc<Mutex<Con
 }
 
 /// Serves one connection, which lasts at most `limit`. A peer we refuse is told the code before the close.
-/// A refused request, claim or unknown peer is audited.
+/// A refused request, claim or unknown peer is audited, as far as `log` allows one peer.
 /// shortcut: one deadline for the whole connection; needs idle and per-message limits once there are operations.
-pub async fn handle(stream: UnixStream, limit: Duration, db: &Mutex<Connection>, log: &AuditLog) -> Result<(), Error> {
+pub async fn handle(stream: UnixStream, limit: Duration, db: &Mutex<Connection>, log: &Refusals) -> Result<(), Error> {
     let mut stream = BufReader::new(stream);
     let uid = stream.get_ref().peer_cred().map(|peer| peer.uid()).ok();
     let mut pending = None;
@@ -114,9 +117,7 @@ struct Pending {
     user: String,
 }
 
-/// shortcut: any permitted peer can fill the log with its refusals and rotate older entries out; limit per uid
-/// with the connection cap once there are roles.
-fn audit_refusal(log: &AuditLog, uid: Option<u32>, pending: Option<&Pending>, code: &str) {
+fn audit_refusal(log: &Refusals, uid: Option<u32>, pending: Option<&Pending>, code: &str) {
     let subject = pending.map_or_else(|| Subject::new(SubjectKind::User, "unknown"), |p| Subject::user(&p.user));
     let payload = json!({
         "subject": pending.map(|_| subject.label()),
@@ -129,7 +130,8 @@ fn audit_refusal(log: &AuditLog, uid: Option<u32>, pending: Option<&Pending>, co
     });
     let action = pending.map_or("node.connect", |p| &p.action);
     // The refusal stands whether or not it could be written down.
-    if let Err(error) = handler::append(log, &subject, action, Outcome::Denied, payload) {
+    let peer = uid.map_or_else(|| "uid:unknown".into(), |uid| format!("uid:{uid}"));
+    if let Err(error) = log.append(&peer, &subject, action, Outcome::Denied, payload) {
         eprintln!("audit of a refusal failed: {}", error.code);
     }
 }
