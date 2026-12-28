@@ -36,6 +36,17 @@ jobs:
             echo "porthmos-node must not depend on a desktop or UI crate"
             exit 1
           fi
+      - name: No module calls another
+        # A module is a crate named porthmos-module-*; they reach each other through the event bus or a handler.
+        run: |
+          members=$(cargo tree --locked --workspace --depth 0 --prefix none)
+          for module in $(awk '/^porthmos-module-/ {print $1}' <<<"$members"); do
+            tree=$(cargo tree --locked -p "$module" -e normal,build,dev --prefix none)
+            if grep '^porthmos-module-' <<<"$tree" | grep -v "^$module "; then
+              echo "$module must not depend on another module"
+              exit 1
+            fi
+          done
 
   package:
     # Does the .deb install, and does the hardened service answer and keep others out?

@@ -381,6 +381,7 @@ dependencies = [
  "porthmos-manifest",
  "porthmos-ops",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
