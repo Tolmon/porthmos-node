@@ -1,5 +1,5 @@
 #!/bin/bash
-# The installed Node reached through sshd, on a throwaway sshd with temporary keys and users:
+# The installed Node reached through sshd, forwarded and bridged, on a throwaway sshd with temporary keys and users:
 #   sudo scripts/sshd-check.sh [socket]
 # Uses the distribution's sshd_config, on 127.0.0.1:2222. Never touches ~/.ssh or the running sshd.
 set -euo pipefail
@@ -68,6 +68,22 @@ echo "== an account outside the porthmos group does not"
 if out=$(through $outsider user 2>&1); then fail "an outsider reached the Node"; fi
 grep -q 'open failed' <<<"$out" || fail "the outsider failed for another reason: $out"
 
+# Runs the bridge as a plain SSH command: says Hello, then claims to be a user.
+over_bridge() { # user key claimed-user
+    printf '%s\n' '{"type":"hello","api_versions":{"start":1,"end":1},"product_version":"sshd-check"}' \
+        "{\"type\":\"asking\",\"subject\":{\"kind\":\"user\",\"id\":\"$3\"}}" |
+        (as "$1" "$2" -T porthmos-node bridge "$node")
+}
+
+echo "== the bridge: the same account, the same refusals"
+out=$(over_bridge $owner user $owner) || fail "the owner did not reach the Node through the bridge"
+grep -q '"type":"hello"' <<<"$out" || fail "no Hello through the bridge: $out"
+if grep -q '"type":"refused"' <<<"$out"; then fail "the owner was refused: $out"; fi
+out=$(over_bridge $owner user root) || fail "the bridge failed on a claim to be root"
+grep -q node.identity_mismatch <<<"$out" || fail "not refused for the claim: $out"
+if out=$(over_bridge $outsider user $outsider 2>&1); then fail "an outsider reached the Node through the bridge"; fi
+grep -q 'Permission denied' <<<"$out" || fail "the outsider failed for another reason: $out"
+
 echo "== plain SSH still works"
 [ "$(as $owner user id -un)" = $owner ] || fail "plain SSH is broken"
 
@@ -80,5 +96,8 @@ sign -O no-port-forwarding
 if out=$(through $owner certified 2>&1); then fail "a certificate without port forwarding reached the Node"; fi
 grep -q 'open failed' <<<"$out" || fail "that certificate failed for another reason: $out"
 [ "$(as $owner certified id -un)" = $owner ] || fail "that certificate cannot log in at all"
+out=$(over_bridge $owner certified $owner) || fail "that certificate did not reach the Node through the bridge"
+grep -q '"type":"hello"' <<<"$out" || fail "no Hello through the bridge: $out"
+if grep -q '"type":"refused"' <<<"$out"; then fail "the certificate's account was refused: $out"; fi
 
 echo "OK"

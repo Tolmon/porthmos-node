@@ -44,9 +44,17 @@ ssh -N -L "$XDG_RUNTIME_DIR/porthmos-node.sock:/run/porthmos-node/node.sock" you
 python3 scripts/hello.py "$XDG_RUNTIME_DIR/porthmos-node.sock"   # in another terminal
 ```
 
-This needs sshd to allow forwarding, which it does by default. `AllowStreamLocalForwarding no`, `DisableForwarding yes`, a key restricted with `no-port-forwarding` or `restrict`, or a certificate without `permit-port-forwarding` keeps the account away from the Node; logging in and everything else over SSH still works. The desktop app does not connect to the Node yet.
+This needs sshd to allow forwarding, which it does by default. `AllowStreamLocalForwarding no`, `DisableForwarding yes`, a key restricted with `no-port-forwarding` or `restrict`, or a certificate without `permit-port-forwarding` blocks it.
 
-`sudo scripts/sshd-check.sh` checks this against the installed Node with a throwaway sshd, keys and users. CI runs it.
+Such an account can run the bridge instead, a plain SSH command that relays stdin and stdout to the socket:
+
+```sh
+ssh -T you@server porthmos-node bridge
+```
+
+It needs `porthmos-node` on the server's `PATH` (the package installs it in `/usr/bin`) and takes another socket path as an argument. It runs as your account, so the group and identity rules are the same, adds no privilege and opens no port. One run is one connection: it ends when the Node closes it, and after 11 seconds at the latest. A forced command (`command=`, `ForceCommand`, a certificate's `force-command`) stops it. The desktop app does not connect to the Node yet.
+
+`sudo scripts/sshd-check.sh` checks both ways against the installed Node with a throwaway sshd, keys and users. CI runs it.
 
 ## Releases
 
