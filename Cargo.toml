@@ -12,8 +12,15 @@ repository = "https://github.com/Tolmon/porthmos-node"
 
 [workspace.dependencies]
 porthmos-api = { git = "https://github.com/Tolmon/porthmos-common", tag = "v0.7.0" }
+porthmos-manifest = { git = "https://github.com/Tolmon/porthmos-common", tag = "v0.7.0" }
 porthmos-error = { git = "https://github.com/Tolmon/porthmos-common", tag = "v0.7.0" }
 porthmos-ops = { git = "https://github.com/Tolmon/porthmos-common", tag = "v0.7.0" }
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+getrandom = "0.4"
+hmac = { version = "0.13", features = ["zeroize"] }
+sha2 = "0.11"
+zeroize = "1"
+serde_json = "1"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 nix = { version = "0.31", default-features = false, features = ["fs", "user"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

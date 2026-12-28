@@ -1,6 +1,6 @@
 use std::{path::PathBuf, process::ExitCode, time::Duration};
 
-use porthmos_node::store;
+use porthmos_node::secrets::Secrets;
 
 /// The longest a connection may stay open.
 const CONNECTION_LIMIT: Duration = Duration::from_secs(10);
@@ -22,9 +22,9 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Held for as long as we run; no module reads it yet.
-    let _store = match store::open(&database, store::MIGRATIONS) {
-        Ok(store) => store,
+    // Held for as long as we run; no module reads it yet. Makes the Node key at the first start.
+    let _secrets = match Secrets::open(&database) {
+        Ok(secrets) => secrets,
         Err(error) => {
             eprintln!("cannot open {}: {error}", database.display());
             return ExitCode::FAILURE;
