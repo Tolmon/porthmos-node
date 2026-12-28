@@ -19,6 +19,10 @@ The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks 
 
 The supervisor (`supervisor` in the library) runs each module as its own process, with no environment and no channel to another module. It restarts a module that exits or says nothing on its stdout for 10 seconds, after a pause that doubles from 100 ms to 30 seconds. There are no modules yet, so the service starts none, and modules are not sandboxed: one would run as the Node's user.
 
+Modules tell each other what happened over the event bus (`bus` in the library): an event has a `kind` such as `service.stopped` and what it is `about`, each at most 128 bytes. A module writes it on its stdout and gets the others' on its stdin; the supervisor stamps the sender, and announces `module.stopped` itself when it replaces one. Nothing is stored, and a subscriber more than 256 events behind loses the oldest. The desktop does not receive events yet: `porthmos-api` has no message for them.
+
+A module is a crate named `porthmos-module-*`. CI fails if one depends on another.
+
 ## Install
 
 ```sh
