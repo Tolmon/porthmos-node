@@ -16,11 +16,20 @@ The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks 
 - Data is one SQLite file, mode 0600 in a directory closed to everyone but the Node (the service uses `/var/lib/porthmos-node/node.db`). Starting a newer Node upgrades it, whole or not at all; a database from a newer Node is refused.
 - Secrets (`secret://project/environment/name`) are encrypted in that file with `node.key`, made beside it at the first start. Back up the database without the key, and keep a copy of the key somewhere else: without it the secrets cannot be read, and the Node does not start rather than make a new one. Nothing can set a secret over the socket yet.
 
+## Supported systems
+
+- Debian 13
+- Ubuntu Server 26.04
+
+CI boots each one's official cloud image (x86_64), installs the `.deb`, reaches the Node through sshd and checks what a confined module cannot do, also under the service's own systemd restrictions. It boots Ubuntu 24.04 too, to see that its older kernel is refused. arm64 is built and not run.
+
+The Node needs Linux 6.12 or later with Landlock enabled, and refuses to start without it, saying so (`journalctl -u porthmos-node`); there is no weaker sandbox for older kernels. Other distributions may work and are not tested. A container has its host's kernel, so it is the host's that counts.
+
 ## Modules
 
 The supervisor (`supervisor` in the library) runs each module as its own process, with no environment and no channel to another module. It restarts a module that exits or says nothing on its stdout for 10 seconds, after a pause that doubles from 100 ms to 30 seconds. There are no modules yet, so the service starts none.
 
-A module runs as the Node's user but is shut in by Landlock and seccomp, which need no privilege: it reads and writes its own folder, reads and runs what is under `/usr`, and has no socket at all, so it cannot read the Node's key, database or audit log, or connect to anything. It needs Linux 6.2 or later, and no module starts without it; before 6.12 a module can still signal the Node. There are no per-module users, cgroups or resource limits.
+A module runs as the Node's user but is shut in by Landlock and seccomp, which need no privilege: it reads and writes its own folder, reads and runs what is under `/usr`, and has no socket at all, so it cannot read the Node's key, database or audit log, or connect to anything. Nor can it signal the Node or another module. There are no per-module users, cgroups or resource limits.
 
 Modules tell each other what happened over the event bus (`bus` in the library): an event has a `kind` such as `service.stopped` and what it is `about`, each at most 128 bytes. A module writes it on its stdout and gets the others' on its stdin; the supervisor stamps the sender, and announces `module.stopped` itself when it replaces one. Nothing is stored, and a subscriber more than 256 events behind loses the oldest. The desktop does not receive events yet: `porthmos-api` has no message for them.
 
