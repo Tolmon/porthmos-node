@@ -146,7 +146,7 @@ fn zip_members(archive: &Path) -> Vec<(String, Vec<u8>)> {
             let mut member = archive.by_index(index).unwrap();
             let mut bytes = Vec::new();
             member.read_to_end(&mut bytes).unwrap();
-            (member.name().to_string(), bytes)
+            (member.name().unwrap().to_string(), bytes)
         })
         .collect()
 }
