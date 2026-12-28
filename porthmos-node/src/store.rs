@@ -11,8 +11,19 @@ use porthmos_error::Error;
 use rusqlite::{Connection, TransactionBehavior};
 
 /// The schema, one step per version. A module adds its tables by appending a step; a released step never changes.
-/// Empty until a module has something to keep.
-pub const MIGRATIONS: &[&str] = &[];
+pub const MIGRATIONS: &[&str] = &[
+    // Secrets (see `secrets`). AUTOINCREMENT: a version is never handed out twice, even after a delete.
+    "CREATE TABLE secret (
+        version INTEGER PRIMARY KEY AUTOINCREMENT,
+        path TEXT NOT NULL,
+        ciphertext BLOB NOT NULL,
+        nonce BLOB NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        fingerprint BLOB NOT NULL
+    );
+    CREATE INDEX secret_path ON secret (path, version);",
+];
 
 /// Opens the database at `path`, creating it if needed, and brings it to `migrations.len()`.
 /// An upgrade happens whole or not at all. The directory must be ours and closed to everyone else.
