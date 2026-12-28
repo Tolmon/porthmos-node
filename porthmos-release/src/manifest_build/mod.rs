@@ -50,7 +50,7 @@ pub fn build_manifest(
         expires,
         targets,
     };
-    Manifest::parse(&manifest.to_json()?)
+    Ok(Manifest::parse(&manifest.to_json()?)?)
 }
 
 #[cfg(test)]

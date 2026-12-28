@@ -173,3 +173,8 @@ fn a_pre_release_manifest_supersedes_an_older_pre_release() {
 fn a_stable_manifest_supersedes_its_own_release_candidate() {
     assert!(supersedes("0.5.0", "0.5.0-rc.1"));
 }
+
+#[test]
+fn a_rejection_can_be_matched_on() {
+    assert_eq!(Manifest::parse(b"{").map_err(|error| matches!(error, ManifestError::Json(_))), Err(true));
+}

@@ -1,6 +1,7 @@
 use std::sync::atomic::AtomicBool;
 
 use super::*;
+
 use crate::sha256_hex;
 use crate::testing::{Route, TestServer, archive_with};
 
@@ -120,5 +121,5 @@ async fn plain_http_is_refused_when_https_is_required() {
     let case = case(archive(), &archive()).await;
     let outcome =
         install(folder.path(), &case.pin("1.0"), "myapp/1.0", true, &AtomicBool::new(false), &mut |_, _| {}).await;
-    assert!(matches!(outcome, Err(PinnedError::Failed(_))));
+    assert!(matches!(outcome, Err(PinnedError::Fetch(_))));
 }

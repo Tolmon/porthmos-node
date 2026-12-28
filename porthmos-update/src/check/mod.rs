@@ -1,16 +1,19 @@
-use std::{fmt, time::Duration};
+use std::fmt;
+#[cfg(feature = "http")]
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use semver::Version;
 
-use crate::{
-    Artifact, Manifest, PublicKey, VerifyError,
-    fetch::{FetchError, Fetcher},
-    verify,
-};
+#[cfg(feature = "http")]
+use crate::fetch::Fetcher;
+use crate::{Artifact, FetchError, Manifest, ManifestError, PublicKey, VerifyError, verify};
 
+#[cfg(feature = "http")]
 const MANIFEST_LIMIT: usize = 262_144;
+#[cfg(feature = "http")]
 const SIGNATURE_LIMIT: usize = 1024;
+#[cfg(feature = "http")]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,10 +31,11 @@ pub enum Outcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CheckError {
-    Fetch(String),
+    Fetch(FetchError),
     Signature(VerifyError),
-    Manifest(String),
+    Manifest(ManifestError),
     WrongFeed { product: String, channel: String },
     Expired { expires: DateTime<Utc> },
     NoBuildForTarget { version: Version, target: String },
@@ -40,9 +44,9 @@ pub enum CheckError {
 impl fmt::Display for CheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CheckError::Fetch(text) => write!(f, "couldn't check for updates: {text}"),
+            CheckError::Fetch(error) => write!(f, "couldn't check for updates: {error}"),
             CheckError::Signature(error) => write!(f, "the update information is not signed by a trusted key: {error}"),
-            CheckError::Manifest(text) => write!(f, "the update information is not valid: {text}"),
+            CheckError::Manifest(error) => write!(f, "the update information is not valid: {error}"),
             CheckError::WrongFeed { product, channel } => {
                 write!(f, "the update information is for {product} ({channel}), not for this program")
             }
@@ -58,6 +62,44 @@ impl fmt::Display for CheckError {
 
 impl std::error::Error for CheckError {}
 
+/// What a manifest must be signed for. Use it to check a manifest your own client fetched.
+#[derive(Debug, Clone, Copy)]
+pub struct Expected<'a> {
+    pub trusted: &'a [PublicKey],
+    pub product: &'a str,
+    pub channel: &'a str,
+    pub target: &'a str,
+}
+
+impl Expected<'_> {
+    /// `signature` is the text of `latest.json.sig`.
+    pub fn check(&self, manifest: &[u8], signature: &str, current: &Version) -> Result<Outcome, CheckError> {
+        verify(self.trusted, manifest, signature).map_err(CheckError::Signature)?;
+        let manifest = Manifest::parse(manifest).map_err(CheckError::Manifest)?;
+        if manifest.product != self.product || manifest.channel != self.channel {
+            return Err(CheckError::WrongFeed { product: manifest.product, channel: manifest.channel });
+        }
+        // Before the version: a replayed old manifest must not read as "up to date".
+        if manifest.expires <= Utc::now() {
+            return Err(CheckError::Expired { expires: manifest.expires });
+        }
+        if !manifest.supersedes(current) {
+            return Ok(Outcome::UpToDate);
+        }
+        let artifact = manifest.artifact_for(self.target).cloned().ok_or_else(|| CheckError::NoBuildForTarget {
+            version: manifest.version.clone(),
+            target: self.target.to_string(),
+        })?;
+        Ok(Outcome::Available(UpdateInfo {
+            version: manifest.version,
+            released: manifest.released,
+            notes: manifest.notes,
+            artifact,
+        }))
+    }
+}
+
+#[cfg(feature = "http")]
 pub struct Checker {
     fetcher: Fetcher,
     manifest_url: String,
@@ -67,22 +109,19 @@ pub struct Checker {
     target: String,
 }
 
-fn fetch_failed(error: FetchError) -> CheckError {
-    CheckError::Fetch(error.to_string())
-}
-
+#[cfg(feature = "http")]
 impl Checker {
     /// Accepts only a manifest signed for `product` and `channel`.
     pub fn new(
         manifest_url: &str, trusted: Vec<PublicKey>, product: &str, channel: &str, target: &str, user_agent: &str,
-    ) -> anyhow::Result<Checker> {
+    ) -> Result<Checker, FetchError> {
         Checker::with_policy(manifest_url, trusted, product, channel, target, user_agent, true)
     }
 
     fn with_policy(
         manifest_url: &str, trusted: Vec<PublicKey>, product: &str, channel: &str, target: &str, user_agent: &str,
         https_only: bool,
-    ) -> anyhow::Result<Checker> {
+    ) -> Result<Checker, FetchError> {
         Ok(Checker {
             fetcher: Fetcher::new(user_agent, REQUEST_TIMEOUT, https_only)?,
             manifest_url: manifest_url.to_string(),
@@ -94,34 +133,14 @@ impl Checker {
     }
 
     pub async fn check(&self, current: &Version) -> Result<Outcome, CheckError> {
-        let manifest_bytes = self.fetcher.get(&self.manifest_url, MANIFEST_LIMIT).await.map_err(fetch_failed)?;
+        let manifest_bytes = self.fetcher.get(&self.manifest_url, MANIFEST_LIMIT).await.map_err(CheckError::Fetch)?;
         let signature_url = format!("{}.sig", self.manifest_url);
-        let signature_bytes = self.fetcher.get(&signature_url, SIGNATURE_LIMIT).await.map_err(fetch_failed)?;
+        let signature_bytes = self.fetcher.get(&signature_url, SIGNATURE_LIMIT).await.map_err(CheckError::Fetch)?;
         let signature =
             String::from_utf8(signature_bytes).map_err(|_| CheckError::Signature(VerifyError::BadEncoding))?;
-        verify(&self.trusted, &manifest_bytes, &signature).map_err(CheckError::Signature)?;
-
-        let manifest = Manifest::parse(&manifest_bytes).map_err(|error| CheckError::Manifest(error.to_string()))?;
-        if manifest.product != self.product || manifest.channel != self.channel {
-            return Err(CheckError::WrongFeed { product: manifest.product, channel: manifest.channel });
-        }
-        // Before the version: a replayed old manifest must not read as "up to date".
-        if manifest.expires <= Utc::now() {
-            return Err(CheckError::Expired { expires: manifest.expires });
-        }
-        if !manifest.supersedes(current) {
-            return Ok(Outcome::UpToDate);
-        }
-        let artifact = manifest.artifact_for(&self.target).cloned().ok_or_else(|| CheckError::NoBuildForTarget {
-            version: manifest.version.clone(),
-            target: self.target.clone(),
-        })?;
-        Ok(Outcome::Available(UpdateInfo {
-            version: manifest.version,
-            released: manifest.released,
-            notes: manifest.notes,
-            artifact,
-        }))
+        let expected =
+            Expected { trusted: &self.trusted, product: &self.product, channel: &self.channel, target: &self.target };
+        expected.check(&manifest_bytes, &signature, current)
     }
 }
 

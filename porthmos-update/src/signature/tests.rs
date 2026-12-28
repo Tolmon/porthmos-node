@@ -118,3 +118,9 @@ fn two_generated_key_pairs_differ() {
     assert_ne!(first.private, second.private);
     assert_ne!(first.public, second.public);
 }
+
+#[test]
+fn a_bad_key_is_a_typed_error() {
+    assert_eq!(parse_public_key("!").err(), Some(KeyError::NotBase64("public key")));
+    assert_eq!(sign("aGVsbG8=", MESSAGE), Err(KeyError::WrongLength("private key")));
+}
