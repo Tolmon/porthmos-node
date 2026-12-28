@@ -1,13 +1,15 @@
 # porthmos-node
 
-The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it only answers Hello and keeps an empty database.
+The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it answers Hello, checks who is asking and records requests; it has no operations yet.
 
 ## What it does
 
 `porthmos-node <socket path> <database path>` listens on a local Unix socket. It opens no network port.
 
 - One JSON message per line, from [`porthmos-api`](https://github.com/Tolmon/porthmos-common/tree/main/porthmos-api). The client sends Hello, the Node answers with its own, and closes if they share no version.
-- Who is asking comes from the socket's peer credentials. A later `asking` message must name that same user, with no roles, device or `on_behalf_of`; it gets no reply, and anything else closes the connection.
+- Who is asking comes from the socket's peer credentials. A later `asking` message must name that same user, with no roles, device or `on_behalf_of`; it gets no reply.
+- A `request` must pass the same check, carry an `operation_id` not used before and an `epoch` no lower than the highest seen. Both are kept in the database, so a restart does not forget them; only the newest 100000 ids are kept. No operation exists yet: an accepted request does nothing and gets no reply. `revision` is not checked.
+- Anything else gets `refused` with the error code (and the `operation_id`, for a request) and the connection closes. A peer's `refused` is not answered.
 - A message is at most 64 KiB, a connection lasts at most 10 seconds, and 64 run at once.
 - The socket is mode 0660 in a directory that must be closed to other users.
 - Data is one SQLite file, mode 0600 in a directory closed to everyone but the Node (the service uses `/var/lib/porthmos-node/node.db`). Starting a newer Node upgrades it, whole or not at all; a database from a newer Node is refused.

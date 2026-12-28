@@ -10,7 +10,7 @@ use std::{
     fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -18,6 +18,7 @@ use nix::unistd::{Uid, User};
 use porthmos_api::{API_VERSIONS, Hello, MAX_MESSAGE_BYTES, Message, decode, encode, negotiate};
 use porthmos_error::Error;
 use porthmos_ops::{Subject, SubjectKind};
+use rusqlite::Connection;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
@@ -27,6 +28,8 @@ use tokio::{
 
 /// shortcut: one cap for all users, so one of them can fill it for a time limit; count per uid once there are roles.
 const MAX_CONNECTIONS: usize = 64;
+/// How long a peer that does not read may hold up our `refused`.
+const REFUSAL_LIMIT: Duration = Duration::from_secs(1);
 
 /// Listens at `path`, open to our own user and group only. The directory must be ours and closed to others,
 /// so nobody can connect before the mode is set, or swap the socket afterwards.
@@ -52,16 +55,17 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
 }
 
 /// Accepts connections for ever.
-pub async fn serve<T>(listener: UnixListener, limit: Duration) -> T {
+pub async fn serve<T>(listener: UnixListener, limit: Duration, db: Arc<Mutex<Connection>>) -> T {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let slot = slots.clone().acquire_owned().await.expect("the semaphore is never closed");
         match listener.accept().await {
             Ok((stream, _)) => {
+                let db = db.clone();
                 tokio::spawn(async move {
                     let uid = stream.peer_cred().map(|peer| peer.uid()).ok();
                     // Only the code: the rest of an error can repeat what the peer sent.
-                    if let Err(error) = handle(stream, limit).await {
+                    if let Err(error) = handle(stream, limit, &db).await {
                         eprintln!("refused uid {uid:?}: {}", error.code);
                     }
                     drop(slot);
@@ -75,33 +79,59 @@ pub async fn serve<T>(listener: UnixListener, limit: Duration) -> T {
     }
 }
 
-/// Serves one connection, which lasts at most `limit`.
+/// Serves one connection, which lasts at most `limit`. A peer we refuse is told the code before the close.
 /// shortcut: one deadline for the whole connection; needs idle and per-message limits once there are operations.
-pub async fn handle(stream: UnixStream, limit: Duration) -> Result<(), Error> {
-    timeout(limit, converse(stream)).await.unwrap_or_else(|_| Err(Error::new("node.timeout")))
+pub async fn handle(stream: UnixStream, limit: Duration, db: &Mutex<Connection>) -> Result<(), Error> {
+    let mut stream = BufReader::new(stream);
+    // The id of the request being looked at, so its refusal can name it.
+    let mut operation = None;
+    let end = timeout(limit, converse(&mut stream, db, &mut operation)).await;
+    let end = end.unwrap_or_else(|_| Err(Error::new("node.timeout")));
+    if let Err(error) = &end {
+        let refused = Message::Refused { code: error.code.to_string(), operation_id: operation };
+        // The peer may be gone already; the refusal we report is the one above either way.
+        let _ = timeout(REFUSAL_LIMIT, send(&mut stream, &refused)).await;
+    }
+    end
 }
 
-async fn converse(stream: UnixStream) -> Result<(), Error> {
-    let uid = stream.peer_cred().map_err(io_error)?.uid();
+async fn converse(
+    stream: &mut BufReader<UnixStream>, db: &Mutex<Connection>, operation: &mut Option<String>,
+) -> Result<(), Error> {
+    let uid = stream.get_ref().peer_cred().map_err(io_error)?.uid();
     let user = User::from_uid(Uid::from_raw(uid)).ok().flatten().ok_or_else(|| Error::new("node.unknown_peer"))?;
-    let mut stream = BufReader::new(stream);
 
-    let Some(Message::Hello(peer)) = read(&mut stream).await? else {
-        return Err(Error::new("node.hello_expected"));
+    let peer = match read(stream).await? {
+        Some(Message::Hello(peer)) => peer,
+        // A refusal is never answered.
+        Some(Message::Refused { .. }) => return Ok(()),
+        _ => return Err(Error::new("node.hello_expected")),
     };
     // Ours goes out before the versions are compared, so the peer can tell which side to update.
-    let mut hello = encode(&Message::Hello(Hello::new(concat!("porthmos-node ", env!("CARGO_PKG_VERSION")))))?;
-    hello.push(b'\n');
-    stream.write_all(&hello).await.map_err(io_error)?;
+    send(stream, &Message::Hello(Hello::new(concat!("porthmos-node ", env!("CARGO_PKG_VERSION"))))).await?;
     negotiate(&API_VERSIONS, &peer)?;
 
-    while let Some(message) = read(&mut stream).await? {
-        let Message::Asking { subject } = message else {
-            return Err(Error::new("node.unexpected_message"));
-        };
-        check_claim(&subject, &user.name)?;
+    while let Some(message) = read(stream).await? {
+        match message {
+            Message::Asking { subject } => check_claim(&subject, &user.name)?,
+            // No operation exists yet, so an accepted request ends here. `revision` has no rule yet.
+            Message::Request { operation_id, subject, epoch, .. } => {
+                let id = operation.insert(operation_id);
+                check_claim(&subject, &user.name)?;
+                store::accept(&mut db.lock().expect("no holder of the lock panics"), id, epoch)?;
+                *operation = None;
+            }
+            Message::Refused { .. } => break,
+            Message::Hello(_) => return Err(Error::new("node.unexpected_message")),
+        }
     }
     Ok(())
+}
+
+async fn send(stream: &mut BufReader<UnixStream>, message: &Message) -> Result<(), Error> {
+    let mut line = encode(message)?;
+    line.push(b'\n');
+    stream.write_all(&line).await.map_err(io_error)
 }
 
 /// The peer may only say it is the user the kernel says it is.

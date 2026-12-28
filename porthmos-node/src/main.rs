@@ -27,13 +27,13 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Held for as long as we run; no module reads it yet. Makes the Node key at the first start.
-    let _secrets = match Secrets::open(&database) {
+    // Held for as long as we run; no module reads a secret yet. Makes the Node key at the first start.
+    let secrets = match Secrets::open(&database) {
         Ok(secrets) => secrets,
         Err(error) => {
             eprintln!("cannot open {}: {error}", database.display());
             return ExitCode::FAILURE;
         }
     };
-    porthmos_node::serve(listener, CONNECTION_LIMIT).await
+    porthmos_node::serve(listener, CONNECTION_LIMIT, secrets.database()).await
 }

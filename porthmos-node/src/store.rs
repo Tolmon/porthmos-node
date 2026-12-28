@@ -23,7 +23,35 @@ pub const MIGRATIONS: &[&str] = &[
         fingerprint BLOB NOT NULL
     );
     CREATE INDEX secret_path ON secret (path, version);",
+    // Fencing (see `accept`): the operation ids already taken, and the highest control plane epoch seen.
+    "CREATE TABLE operation (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE);
+     CREATE TABLE epoch (highest INTEGER NOT NULL);
+     INSERT INTO epoch VALUES (0);",
 ];
+
+/// shortcut: only the newest ids are kept, so an older one could run again; expire them by age once requests
+/// carry a time, or by epoch once there is a control plane.
+pub const REMEMBERED_OPERATIONS: u32 = 100_000;
+
+/// Takes a request's `operation_id`, refusing one already taken and an `epoch` below the highest seen.
+/// Both are on disk before this returns.
+pub fn accept(db: &mut Connection, operation_id: &str, epoch: u64) -> Result<(), Error> {
+    let epoch = i64::try_from(epoch).map_err(|_| Error::new("node.epoch_unsupported"))?;
+    let change = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
+    let highest: i64 = change.query_row("SELECT highest FROM epoch", [], |row| row.get(0)).map_err(failed)?;
+    if epoch < highest {
+        return Err(Error::new("node.epoch_stale"));
+    }
+    change.execute("UPDATE epoch SET highest = ?1", [epoch]).map_err(failed)?;
+    let new = change.execute("INSERT OR IGNORE INTO operation (id) VALUES (?1)", [operation_id]).map_err(failed)? == 1;
+    if new {
+        let forget = "DELETE FROM operation WHERE seq <= ?1 - ?2";
+        change.execute(forget, (change.last_insert_rowid(), REMEMBERED_OPERATIONS)).map_err(failed)?;
+    }
+    // Also for a repeated id: its epoch has been seen.
+    change.commit().map_err(failed)?;
+    if new { Ok(()) } else { Err(Error::new("node.operation_repeated")) }
+}
 
 /// Opens the database at `path`, creating it if needed, and brings it to `migrations.len()`.
 /// An upgrade happens whole or not at all. The directory must be ours and closed to everyone else.
