@@ -27,6 +27,7 @@ zeroize.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 
 [package.metadata.deb]
