@@ -17,13 +17,19 @@ use crate::{
     unpack::{extract_binary_named, health_check},
 };
 
+/// Why an update was not staged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StageError {
+    /// The archive could not be downloaded or does not match the manifest.
     Download(FetchError),
+    /// The program could not be taken out of the archive.
     Unpack(String),
+    /// The unpacked program does not run or reports another version.
     HealthCheck(String),
+    /// The update folder could not be written.
     Disk(String),
+    /// The caller cancelled.
     Cancelled,
 }
 
@@ -47,6 +53,7 @@ const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
 const ARCHIVE_FILE: &str = "archive";
 
+/// Downloads and stages updates of one product.
 #[cfg(feature = "http")]
 pub struct Stager {
     product: Product,
@@ -146,6 +153,7 @@ fn forget_other_versions(dir: &UpdateDir, keep: &Path) {
 
 #[cfg(feature = "http")]
 impl Stager {
+    /// Stages under `update_root/<product id>`.
     pub fn new(product: Product, update_root: impl Into<PathBuf>, user_agent: &str) -> Result<Stager, FetchError> {
         Stager::with_policy(product, UpdateDir::for_product(update_root, product), user_agent, true)
     }
@@ -154,6 +162,7 @@ impl Stager {
         Ok(Stager { product, fetcher: Fetcher::new(user_agent, ARCHIVE_TIMEOUT, https_only)?, dir })
     }
 
+    /// Downloads, checks and unpacks `update`; installs nothing.
     pub async fn stage(
         &self, update: &UpdateInfo, cancel: &AtomicBool, progress: &mut (dyn FnMut(u64, u64) + Send),
     ) -> Result<Staged, StageError> {

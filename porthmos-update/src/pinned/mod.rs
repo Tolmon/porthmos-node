@@ -13,10 +13,14 @@ const PARTIAL: &str = ".partial";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
 const MAX_MEMBER_BYTES: u64 = 512 * 1024 * 1024;
 
+/// A program fixed at one version.
 #[derive(Debug, Clone, Copy)]
 pub struct Pinned<'a> {
+    /// The version; also the name of its folder.
     pub version: &'a str,
+    /// Where to fetch the `.tar.gz` or `.zip`.
     pub url: &'a str,
+    /// Its SHA-256, in lowercase hex.
     pub sha256: &'a str,
     /// The exact size of the download.
     pub bytes: u64,
@@ -24,12 +28,17 @@ pub struct Pinned<'a> {
     pub members: &'a [&'a str],
 }
 
+/// Why a pinned program was not installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PinnedError {
+    /// The caller cancelled.
     Cancelled,
+    /// The download failed.
     Fetch(FetchError),
+    /// The archive could not be unpacked.
     Unpack(String),
+    /// The files could not be written.
     Disk(String),
     /// A member is missing after the download was unpacked.
     Incomplete,
@@ -64,6 +73,7 @@ pub fn installed(folder: &Path, pin: &Pinned<'_>) -> Option<PathBuf> {
     complete.then(|| pin.members.first().map(|first| version.join(file_name(first))))?
 }
 
+/// Deletes `folder` with every version in it. A missing folder is not an error.
 pub fn remove(folder: &Path) -> io::Result<()> {
     match fs::remove_dir_all(folder) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
@@ -71,6 +81,7 @@ pub fn remove(folder: &Path) -> io::Result<()> {
     }
 }
 
+/// Downloads `pin` into `folder/<version>`, removes other versions and returns the program's path.
 pub async fn install(
     folder: &Path, pin: &Pinned<'_>, user_agent: &str, https_only: bool, cancel: &AtomicBool,
     progress: &mut (dyn FnMut(u64, u64) + Send),

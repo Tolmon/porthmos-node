@@ -1,15 +1,32 @@
 use std::fmt;
 
+/// Why a download failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FetchError {
+    /// The address is not HTTPS.
     NotHttps,
+    /// The server answered with this status.
     Status(u16),
-    TooLarge { limit: usize },
-    SizeMismatch { expected: u64, actual: u64 },
+    /// The answer is larger than allowed.
+    TooLarge {
+        /// The most bytes accepted.
+        limit: usize,
+    },
+    /// The download does not have the size the manifest names.
+    SizeMismatch {
+        /// The size named.
+        expected: u64,
+        /// The size seen.
+        actual: u64,
+    },
+    /// The download does not match its checksum.
     HashMismatch,
+    /// The caller cancelled.
     Cancelled,
+    /// The download could not be written.
     Disk(String),
+    /// The request did not complete.
     Network(String),
 }
 

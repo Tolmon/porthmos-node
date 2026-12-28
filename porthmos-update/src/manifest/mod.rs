@@ -4,23 +4,33 @@ use chrono::{DateTime, Utc};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
+/// The download for one target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Artifact {
+    /// Where to fetch it; HTTPS.
     pub url: String,
+    /// Its SHA-256, in lowercase hex.
     pub sha256: String,
+    /// Its size in bytes.
     pub size: u64,
 }
 
+/// The contents of `latest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
+    /// The version announced.
     pub version: Version,
+    /// When it was released.
     pub released: DateTime<Utc>,
+    /// What changed.
     pub notes: String,
     /// What the manifest is for; a checker refuses one signed for another product or channel.
     pub product: String,
+    /// The channel, as [`Channel::id`](crate::Channel::id) writes it.
     pub channel: String,
     /// A checker refuses the manifest from this time on, so an old one cannot be served forever.
     pub expires: DateTime<Utc>,
+    /// The downloads by target triple.
     pub targets: BTreeMap<String, Artifact>,
 }
 
@@ -30,14 +40,21 @@ pub struct Manifest {
 pub enum ManifestError {
     /// Not the JSON of a manifest.
     Json(String),
+    /// There is no download.
     NoTargets,
+    /// A download address is not HTTPS.
     InsecureUrl {
+        /// Its target.
         target: String,
     },
+    /// A checksum is not 64 lowercase hex characters.
     BadSha256 {
+        /// Its target.
         target: String,
     },
+    /// A download of no bytes.
     ZeroSize {
+        /// Its target.
         target: String,
     },
 }
@@ -83,6 +100,7 @@ impl Artifact {
 }
 
 impl Manifest {
+    /// Reads and validates a manifest. This does not check the signature; see [`Expected::check`](crate::Expected::check).
     pub fn parse(bytes: &[u8]) -> Result<Manifest, ManifestError> {
         let manifest: Manifest = serde_json::from_slice(bytes).map_err(json_error)?;
         if manifest.targets.is_empty() {
@@ -94,14 +112,17 @@ impl Manifest {
         Ok(manifest)
     }
 
+    /// The download for `target`.
     pub fn artifact_for(&self, target: &str) -> Option<&Artifact> {
         self.targets.get(target)
     }
 
+    /// Whether this release should be offered to `current`.
     pub fn supersedes(&self, current: &Version) -> bool {
         self.version > *current && (self.version.pre.is_empty() || !current.pre.is_empty())
     }
 
+    /// The bytes to publish and sign.
     pub fn to_json(&self) -> Result<Vec<u8>, ManifestError> {
         let mut json = serde_json::to_vec_pretty(self).map_err(json_error)?;
         json.push(b'\n');

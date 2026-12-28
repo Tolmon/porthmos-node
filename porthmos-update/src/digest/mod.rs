@@ -16,10 +16,12 @@ pub(crate) fn hex(digest: &[u8]) -> String {
     })
 }
 
+/// SHA-256 of `bytes`, in lowercase hex.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
+/// SHA-256 of the file at `path`, in lowercase hex.
 pub fn sha256_hex_of_file(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
