@@ -5,6 +5,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::LazyLock,
     time::Duration,
 };
 
@@ -12,10 +13,20 @@ use porthmos_update::{
     Staged, UpdateDir, Version, forget_previous_version, install, record_staged, sha256_hex_of_file,
 };
 
-const STUB: &str = env!("CARGO_BIN_EXE_porthmos-update-stub");
+/// Built here rather than as a `[[bin]]`, which `cargo install` would hand to users.
+static STUB: LazyLock<PathBuf> = LazyLock::new(|| {
+    let program = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("stub-{}.exe", std::process::id()));
+    let status = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2024", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stub.rs"), "-o"])
+        .arg(&program)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the stub does not compile");
+    program
+});
 
 fn stub_with_version(path: &Path, version: &str) {
-    let mut bytes = fs::read(STUB).unwrap();
+    let mut bytes = fs::read(&*STUB).unwrap();
     bytes.extend_from_slice(format!("\nPORTHMOS-STUB-VERSION:{version}").as_bytes());
     fs::write(path, bytes).unwrap();
 }
