@@ -23,4 +23,4 @@ zeroize = "1"
 serde_json = "1"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 nix = { version = "0.31", default-features = false, features = ["fs", "user"] }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }

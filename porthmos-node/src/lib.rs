@@ -5,6 +5,7 @@
 
 pub mod secrets;
 pub mod store;
+pub mod supervisor;
 
 use std::{
     fs, io,

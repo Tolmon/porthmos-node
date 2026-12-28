@@ -15,6 +15,10 @@ The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks 
 - Data is one SQLite file, mode 0600 in a directory closed to everyone but the Node (the service uses `/var/lib/porthmos-node/node.db`). Starting a newer Node upgrades it, whole or not at all; a database from a newer Node is refused.
 - Secrets (`secret://project/environment/name`) are encrypted in that file with `node.key`, made beside it at the first start. Back up the database without the key, and keep a copy of the key somewhere else: without it the secrets cannot be read, and the Node does not start rather than make a new one. Nothing can set a secret over the socket yet.
 
+## Modules
+
+The supervisor (`supervisor` in the library) runs each module as its own process, with no environment and no channel to another module. It restarts a module that exits or says nothing on its stdout for 10 seconds, after a pause that doubles from 100 ms to 30 seconds. There are no modules yet, so the service starts none, and modules are not sandboxed: one would run as the Node's user.
+
 ## Install
 
 ```sh
