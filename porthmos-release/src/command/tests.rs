@@ -423,3 +423,47 @@ fn the_manifest_command_needs_a_product() {
 
     assert!(message.contains("--product"), "{message}");
 }
+
+fn manifest_with(extra: &[&str]) -> Result<Manifest> {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("notes.txt"), b"notes").unwrap();
+    std::fs::write(directory.path().join("porthmos-gui-0.4.0-aarch64-apple-darwin.tar.gz"), b"x").unwrap();
+    let mut all = args(&[
+        "manifest",
+        "--product",
+        "gui",
+        "--version",
+        "0.4.0",
+        "--released",
+        "2026-11-02T10:00:00Z",
+        "--notes-file",
+        &path(&directory, "notes.txt"),
+        "--base-url",
+        "https://example.com",
+        "--artifacts",
+        &path(&directory, ""),
+        "--out",
+        &path(&directory, "latest.json"),
+    ]);
+    all.extend(args(extra));
+    run(&all, &no_env)?;
+    Manifest::parse(&std::fs::read(directory.path().join("latest.json"))?)
+}
+
+#[test]
+fn a_manifest_expires_a_year_after_its_release_unless_told_otherwise() {
+    let default = manifest_with(&[]).unwrap();
+    let month = manifest_with(&["--valid-days", "30"]).unwrap();
+
+    assert_eq!(default.expires.to_rfc3339(), "2027-11-02T10:00:00+00:00");
+    assert_eq!(month.expires.to_rfc3339(), "2026-12-02T10:00:00+00:00");
+}
+
+#[test]
+fn a_validity_that_is_not_a_positive_number_of_days_is_refused() {
+    for bad in ["0", "-1", "soon", "4000000000"] {
+        let message = manifest_with(&["--valid-days", bad]).unwrap_err().to_string();
+
+        assert!(message.contains("--valid-days"), "{bad}: {message}");
+    }
+}

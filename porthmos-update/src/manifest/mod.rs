@@ -17,6 +17,11 @@ pub struct Manifest {
     pub version: Version,
     pub released: DateTime<Utc>,
     pub notes: String,
+    /// What the manifest is for; a checker refuses one signed for another product or channel.
+    pub product: String,
+    pub channel: String,
+    /// A checker refuses the manifest from this time on, so an old one cannot be served forever.
+    pub expires: DateTime<Utc>,
     pub targets: BTreeMap<String, Artifact>,
 }
 
