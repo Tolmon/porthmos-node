@@ -1,11 +1,10 @@
 //! Runs each module as its own process and restarts it when it exits or stops answering.
 //!
-//! A module shares nothing with the Node or with another module: no memory, no environment, no socket. Its
-//! only ties are the pipes on its stdout, where it says it is alive and publishes events (see `bus`), and on
+//! A module shares nothing with the Node or with another module: no memory, no environment, no socket, no
+//! file (see `sandbox`). Its only ties are the pipes on its stdout, where it says it is alive and publishes events (see `bus`), and on
 //! its stdin, where the others' events arrive; what it has to log goes to stderr.
-//! It still runs as the Node's user, so it can read what the Node can until modules are sandboxed.
 
-use std::{convert::Infallible, future::Future, io::Write, process::Stdio, time::Duration};
+use std::{convert::Infallible, future::Future, io::Write, path::PathBuf, process::Stdio, time::Duration};
 
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -14,7 +13,10 @@ use tokio::{
     time::{Instant, interval, sleep, timeout},
 };
 
-use crate::bus::{self, Bus, Event, MAX_EVENT_BYTES};
+use crate::{
+    bus::{self, Bus, Event, MAX_EVENT_BYTES},
+    sandbox,
+};
 
 /// How often a module says it is alive.
 const BEAT: Duration = Duration::from_secs(1);
@@ -43,19 +45,23 @@ impl Default for Limits {
 
 /// Keeps the module that `command` starts running, for ever. Dropping the future kills the module.
 ///
+/// `folder` is the module's own and has to exist: it starts there and can write nowhere else.
+///
 /// The module is subscribed to `bus` from this call on, so what is published while it restarts waits for it.
 /// Its own events go out under `name`, and so does `module.stopped` each time it has to be replaced.
 ///
-/// shortcut: only the module's own process is killed, not what it started; its cgroup covers that once
-/// modules are sandboxed.
-pub fn supervise(name: &str, mut command: Command, limits: Limits, bus: Bus) -> impl Future<Output = Infallible> {
+/// shortcut: only the module's own process is killed, not what it started (which stays sandboxed); give each
+/// module a cgroup once one starts processes or has a budget of its own.
+pub fn supervise(
+    name: &str, mut command: Command, folder: PathBuf, limits: Limits, bus: Bus,
+) -> impl Future<Output = Infallible> {
     command.env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true);
     let mut events = bus.subscribe();
     async move {
         let mut delay = limits.first_delay;
         loop {
             let started = Instant::now();
-            match command.spawn() {
+            match sandbox::spawn(&mut command, &folder) {
                 Ok(mut child) => {
                     let why = watch(&mut child, name, limits.silence, &bus, &mut events).await;
                     // Does nothing to a module that has already exited.

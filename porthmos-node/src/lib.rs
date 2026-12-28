@@ -4,6 +4,7 @@
 //! is comes from the socket's peer credentials, and every message is bounded in size and time.
 
 pub mod bus;
+mod sandbox;
 pub mod secrets;
 pub mod store;
 pub mod supervisor;
