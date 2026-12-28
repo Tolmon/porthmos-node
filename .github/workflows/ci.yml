@@ -78,6 +78,13 @@ jobs:
           echo "$out"
           # refused by the socket's permissions, not for some other reason
           grep -q 'PermissionError: \[Errno 13\]' <<<"$out"
+      - name: Reached through sshd by the owner's account, with no port of its own
+        run: |
+          sudo scripts/sshd-check.sh
+          # in the service's own network namespace, nothing listens on TCP or UDP
+          pid=$(systemctl show -p MainPID --value porthmos-node)
+          ports=$(sudo nsenter -t "$pid" -n ss -Hltun)
+          test -z "$ports"
       - name: Memory budget
         # The base Node stays under 50 MB resident (48828 KiB). PSS: a page shared between processes is counted once.
         # shortcut: measured idle after one Hello; drive a typical server's load here once there is one.
