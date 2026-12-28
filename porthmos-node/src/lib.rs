@@ -4,6 +4,7 @@
 //! is comes from the socket's peer credentials, and every message is bounded in size and time.
 
 pub mod bus;
+pub mod handler;
 pub mod secrets;
 pub mod store;
 pub mod supervisor;
@@ -18,9 +19,11 @@ use std::{
 
 use nix::unistd::{Uid, User};
 use porthmos_api::{API_VERSIONS, Hello, MAX_MESSAGE_BYTES, Message, decode, encode, negotiate};
+use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
 use porthmos_ops::{Subject, SubjectKind};
 use rusqlite::Connection;
+use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
@@ -57,17 +60,17 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
 }
 
 /// Accepts connections for ever.
-pub async fn serve<T>(listener: UnixListener, limit: Duration, db: Arc<Mutex<Connection>>) -> T {
+pub async fn serve<T>(listener: UnixListener, limit: Duration, db: Arc<Mutex<Connection>>, log: AuditLog) -> T {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let slot = slots.clone().acquire_owned().await.expect("the semaphore is never closed");
         match listener.accept().await {
             Ok((stream, _)) => {
-                let db = db.clone();
+                let (db, log) = (db.clone(), log.clone());
                 tokio::spawn(async move {
                     let uid = stream.peer_cred().map(|peer| peer.uid()).ok();
                     // Only the code: the rest of an error can repeat what the peer sent.
-                    if let Err(error) = handle(stream, limit, &db).await {
+                    if let Err(error) = handle(stream, limit, &db, &log).await {
                         eprintln!("refused uid {uid:?}: {}", error.code);
                     }
                     drop(slot);
@@ -82,23 +85,57 @@ pub async fn serve<T>(listener: UnixListener, limit: Duration, db: Arc<Mutex<Con
 }
 
 /// Serves one connection, which lasts at most `limit`. A peer we refuse is told the code before the close.
+/// A refused request, claim or unknown peer is audited.
 /// shortcut: one deadline for the whole connection; needs idle and per-message limits once there are operations.
-pub async fn handle(stream: UnixStream, limit: Duration, db: &Mutex<Connection>) -> Result<(), Error> {
+pub async fn handle(stream: UnixStream, limit: Duration, db: &Mutex<Connection>, log: &AuditLog) -> Result<(), Error> {
     let mut stream = BufReader::new(stream);
-    // The id of the request being looked at, so its refusal can name it.
-    let mut operation = None;
-    let end = timeout(limit, converse(&mut stream, db, &mut operation)).await;
+    let uid = stream.get_ref().peer_cred().map(|peer| peer.uid()).ok();
+    let mut pending = None;
+    let end = timeout(limit, converse(&mut stream, db, &mut pending)).await;
     let end = end.unwrap_or_else(|_| Err(Error::new("node.timeout")));
     if let Err(error) = &end {
-        let refused = Message::Refused { code: error.code.to_string(), operation_id: operation };
+        if pending.is_some() || error.code == "node.unknown_peer" {
+            audit_refusal(log, uid, pending.as_ref(), &error.code);
+        }
+        let operation_id = pending.and_then(|asked| asked.operation_id);
+        let refused = Message::Refused { code: error.code.to_string(), operation_id };
         // The peer may be gone already; the refusal we report is the one above either way.
         let _ = timeout(REFUSAL_LIMIT, send(&mut stream, &refused)).await;
     }
     end
 }
 
+/// The claim or request being judged, so its refusal can name it.
+struct Pending {
+    action: String,
+    operation_id: Option<String>,
+    claim: Subject,
+    /// The user the kernel says the peer is.
+    user: String,
+}
+
+/// shortcut: any permitted peer can fill the log with its refusals and rotate older entries out; limit per uid
+/// with the connection cap once there are roles.
+fn audit_refusal(log: &AuditLog, uid: Option<u32>, pending: Option<&Pending>, code: &str) {
+    let subject = pending.map_or_else(|| Subject::new(SubjectKind::User, "unknown"), |p| Subject::user(&p.user));
+    let payload = json!({
+        "subject": pending.map(|_| subject.label()),
+        "uid": uid,
+        "claimed": pending.map(|p| p.claim.label()),
+        "on_behalf_of": pending.and_then(|p| p.claim.on_behalf_of.as_deref()),
+        "device": pending.and_then(|p| p.claim.device.as_deref()),
+        "operation_id": pending.and_then(|p| p.operation_id.as_deref()),
+        "code": code,
+    });
+    let action = pending.map_or("node.connect", |p| &p.action);
+    // The refusal stands whether or not it could be written down.
+    if let Err(error) = handler::append(log, &subject, action, Outcome::Denied, payload) {
+        eprintln!("audit of a refusal failed: {}", error.code);
+    }
+}
+
 async fn converse(
-    stream: &mut BufReader<UnixStream>, db: &Mutex<Connection>, operation: &mut Option<String>,
+    stream: &mut BufReader<UnixStream>, db: &Mutex<Connection>, pending: &mut Option<Pending>,
 ) -> Result<(), Error> {
     let uid = stream.get_ref().peer_cred().map_err(io_error)?.uid();
     let user = User::from_uid(Uid::from_raw(uid)).ok().flatten().ok_or_else(|| Error::new("node.unknown_peer"))?;
@@ -115,13 +152,25 @@ async fn converse(
 
     while let Some(message) = read(stream).await? {
         match message {
-            Message::Asking { subject } => check_claim(&subject, &user.name)?,
+            Message::Asking { subject } => {
+                let action = "node.asking".into();
+                let asked =
+                    pending.insert(Pending { action, operation_id: None, claim: subject, user: user.name.clone() });
+                check_claim(&asked.claim, &user.name)?;
+                *pending = None;
+            }
             // No operation exists yet, so an accepted request ends here. `revision` has no rule yet.
-            Message::Request { operation_id, subject, epoch, .. } => {
-                let id = operation.insert(operation_id);
-                check_claim(&subject, &user.name)?;
-                store::accept(&mut db.lock().expect("no holder of the lock panics"), id, epoch)?;
-                *operation = None;
+            Message::Request { operation_id, operation, subject, epoch, .. } => {
+                let id = Some(operation_id.clone());
+                let asked = pending.insert(Pending {
+                    action: operation,
+                    operation_id: id,
+                    claim: subject,
+                    user: user.name.clone(),
+                });
+                check_claim(&asked.claim, &user.name)?;
+                store::accept(&mut db.lock().expect("no holder of the lock panics"), &operation_id, epoch)?;
+                *pending = None;
             }
             Message::Refused { .. } => break,
             Message::Hello(_) => return Err(Error::new("node.unexpected_message")),

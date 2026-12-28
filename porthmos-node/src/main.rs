@@ -1,5 +1,6 @@
 use std::{path::PathBuf, process::ExitCode, time::Duration};
 
+use porthmos_audit::AuditLog;
 use porthmos_node::secrets::Secrets;
 
 /// The longest a connection may stay open.
@@ -35,5 +36,14 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    porthmos_node::serve(listener, CONNECTION_LIMIT, secrets.database()).await
+    // Beside the database, in the directory `Secrets::open` found closed to others.
+    let audit = database.with_file_name("audit.jsonl");
+    let log = match AuditLog::open(&audit, chrono::Utc::now) {
+        Ok(log) => log,
+        Err(error) => {
+            eprintln!("cannot open {}: {error}", audit.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    porthmos_node::serve(listener, CONNECTION_LIMIT, secrets.database(), log).await
 }

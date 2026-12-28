@@ -11,6 +11,9 @@ unmaintained = "workspace"
 unsound = "all"
 # A yanked version was withdrawn by its author and `cargo update` moves off it.
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not known vulnerable; porthmos-audit takes a chrono clock. Review by 2027-03-15." },
+]
 
 [licenses]
 # Our own crates are PolyForm Noncommercial and never published; the list below is for dependencies.
