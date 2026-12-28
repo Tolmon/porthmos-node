@@ -78,6 +78,26 @@ jobs:
           echo "$out"
           # refused by the socket's permissions, not for some other reason
           grep -q 'PermissionError: \[Errno 13\]' <<<"$out"
+      - name: Memory budget
+        # The base Node stays under 50 MB resident (48828 KiB). PSS: a page shared between processes is counted once.
+        # shortcut: measured idle after one Hello; drive a typical server's load here once there is one.
+        env:
+          BUDGET_KIB: 48828
+        run: |
+          cgroup=$(systemctl show -p ControlGroup --value porthmos-node)
+          test -n "$cgroup"
+          # every process of the service, so modules count too, also in cgroups of their own
+          pids=$(find "/sys/fs/cgroup$cgroup" -name cgroup.procs -exec cat {} +)
+          total=0
+          for pid in $pids; do
+            pss=$(sudo awk '$1 == "Pss:" {print $2}' "/proc/$pid/smaps_rollup")
+            echo "$(cat "/proc/$pid/comm") $pss KiB"
+            total=$((total + pss))
+          done
+          echo "total $total KiB, budget $BUDGET_KIB KiB"
+          # nothing measured is a broken check, not a small Node
+          test "$total" -gt 0
+          test "$total" -le "$BUDGET_KIB"
       - if: failure()
         run: sudo journalctl -u porthmos-node --no-pager
 

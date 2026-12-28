@@ -7,8 +7,9 @@ use std::{
 
 use nix::unistd::{Uid, User};
 use porthmos_api::{Hello, MAX_MESSAGE_BYTES, Message, decode, encode};
+use porthmos_audit::{Actor, AuditLog, Entry, Outcome, Record, Rotation};
 use porthmos_error::Error;
-use porthmos_node::store;
+use porthmos_node::{refusals::Refusals, store};
 use porthmos_ops::{Subject, SubjectKind};
 use rusqlite::Connection;
 use tokio::{
@@ -39,11 +40,21 @@ fn open_store(dir: &tempfile::TempDir) -> Arc<Mutex<Connection>> {
     Arc::new(Mutex::new(store::open(&dir.path().join("node.db"), store::MIGRATIONS).unwrap()))
 }
 
+/// The audit log the helpers below write beside a test's database.
+fn audit(dir: &tempfile::TempDir) -> Refusals {
+    Refusals::new(open_audit(dir))
+}
+
+fn open_audit(dir: &tempfile::TempDir) -> AuditLog {
+    AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap()
+}
+
 /// What the Node sends back and how it ends, when a peer sends `bytes` and then stops writing.
-async fn exchange_with(db: &Arc<Mutex<Connection>>, bytes: &[u8]) -> (Vec<u8>, Result<(), Error>) {
+async fn exchange_with(db: &Arc<Mutex<Connection>>, log: &Refusals, bytes: &[u8]) -> (Vec<u8>, Result<(), Error>) {
     let (mut peer, node) = UnixStream::pair().unwrap();
     let db = db.clone();
-    let task = tokio::spawn(async move { porthmos_node::handle(node, LIMIT, &db).await });
+    let log = log.clone();
+    let task = tokio::spawn(async move { porthmos_node::handle(node, LIMIT, &db, &log).await });
     // The Node may close before it has read everything.
     let _ = peer.write_all(bytes).await;
     let _ = peer.shutdown().await;
@@ -53,7 +64,8 @@ async fn exchange_with(db: &Arc<Mutex<Connection>>, bytes: &[u8]) -> (Vec<u8>, R
 }
 
 async fn exchange(bytes: &[u8]) -> (Vec<u8>, Result<(), Error>) {
-    exchange_with(&node_store().1, bytes).await
+    let (dir, db) = node_store();
+    exchange_with(&db, &audit(&dir), bytes).await
 }
 
 async fn refusal(bytes: &[u8]) -> String {
@@ -79,7 +91,8 @@ fn request(operation_id: &str, epoch: u64) -> Vec<u8> {
 
 /// The refusal a connection ends with, after Hello and `requests`; `None` when all are accepted.
 async fn ask(db: &Arc<Mutex<Connection>>, requests: &[Vec<u8>]) -> Option<Message> {
-    let (reply, end) = exchange_with(db, &[hello(), requests.concat()].concat()).await;
+    let scratch = private_dir(0o700);
+    let (reply, end) = exchange_with(db, &audit(&scratch), &[hello(), requests.concat()].concat()).await;
     let mut replies = messages(&reply).into_iter();
     assert!(matches!(replies.next(), Some(Message::Hello(_))));
     let last = replies.next();
@@ -236,15 +249,53 @@ async fn hello_is_answered_and_the_true_identity_accepted() {
 #[tokio::test]
 async fn a_silent_or_slow_peer_is_cut_off() {
     for sent in [Vec::new(), b"{".to_vec(), hello()] {
-        let (_dir, db) = node_store();
+        let (dir, db) = node_store();
         let (mut peer, node) = UnixStream::pair().unwrap();
         peer.write_all(&sent).await.unwrap();
-        let end = porthmos_node::handle(node, Duration::from_millis(50), &db).await;
+        let end = porthmos_node::handle(node, Duration::from_millis(50), &db, &audit(&dir)).await;
         assert_eq!(end.unwrap_err().code, "node.timeout");
         let mut reply = Vec::new();
         let _ = peer.read_to_end(&mut reply).await;
         assert_eq!(messages(&reply).last(), Some(&refused("node.timeout", None)));
     }
+}
+
+fn records(dir: &tempfile::TempDir) -> Vec<Record> {
+    porthmos_audit::read(&dir.path().join("audit.jsonl"), 100).unwrap().0
+}
+
+#[tokio::test]
+async fn an_unauthorised_peer_is_refused_and_audited() {
+    let (dir, db) = node_store();
+    let log = audit(&dir);
+    let forged = Subject::user(format!("not-{}", me()));
+    for bytes in [asking(forged.clone()), [hello(), request_as(forged.clone(), "a", 0)].concat()] {
+        assert_eq!(exchange_with(&db, &log, &bytes).await.1.unwrap_err().code, "node.identity_mismatch");
+    }
+    let records = records(&dir);
+    assert_eq!(records.len(), 2);
+    for record in &records {
+        assert_eq!(record.outcome, Outcome::Denied);
+        // Who the kernel says it is, and separately who it claimed to be.
+        assert_eq!(record.payload["subject"], format!("user:{}", me()));
+        assert_eq!(record.payload["claimed"], forged.label());
+        assert_eq!(record.payload["uid"], Uid::effective().as_raw());
+        assert_eq!(record.payload["code"], "node.identity_mismatch");
+    }
+    let mut actions: Vec<&str> = records.iter().map(|record| record.action.as_str()).collect();
+    actions.sort();
+    assert_eq!(actions, ["logs.search", "node.asking"]);
+}
+
+#[tokio::test]
+async fn a_fenced_request_is_audited_and_an_accepted_one_is_not() {
+    let (dir, db) = node_store();
+    let log = audit(&dir);
+    let _ = exchange_with(&db, &log, &[hello(), request("a", 0)].concat()).await;
+    assert!(records(&dir).is_empty());
+    let _ = exchange_with(&db, &log, &[hello(), request("a", 0)].concat()).await;
+    assert_eq!(records(&dir)[0].payload["code"], "node.operation_repeated");
+    assert_eq!(records(&dir)[0].payload["operation_id"], "a");
 }
 
 fn private_dir(mode: u32) -> tempfile::TempDir {
@@ -287,8 +338,8 @@ async fn a_stale_socket_is_replaced_but_not_a_live_one_or_a_file() {
 async fn a_served_socket_answers_after_refusing_a_peer() {
     let dir = private_dir(0o700);
     let path = dir.path().join("node.sock");
-    let (_data, db) = node_store();
-    tokio::spawn(porthmos_node::serve::<()>(porthmos_node::bind(&path).unwrap(), LIMIT, db));
+    let (data, db) = node_store();
+    tokio::spawn(porthmos_node::serve::<()>(porthmos_node::bind(&path).unwrap(), LIMIT, db, open_audit(&data)));
     for (sent, answered) in [(b"junk\n".to_vec(), "refused"), (hello(), "hello")] {
         let mut peer = UnixStream::connect(&path).await.unwrap();
         peer.write_all(&sent).await.unwrap();
@@ -302,4 +353,39 @@ async fn a_served_socket_answers_after_refusing_a_peer() {
         };
         assert_eq!(kind, answered);
     }
+}
+
+#[tokio::test]
+async fn a_flood_of_refusals_does_not_rotate_older_entries_away() {
+    let (dir, db) = node_store();
+    let path = dir.path().join("audit.jsonl");
+    // Small files, so that a few hundred records would be enough to lose the first one.
+    let log = AuditLog::open_with(&path, chrono::Utc::now, Rotation::new(8192, 2)).unwrap();
+    log.append(Entry::new(Actor::System, "test.older", Outcome::Ok)).unwrap();
+    let log = Refusals::new(log);
+    for _ in 0..200 {
+        let (reply, _) = exchange_with(&db, &log, &asking(Subject::system())).await;
+        // A suppressed refusal is still answered.
+        assert_eq!(messages(&reply).last(), Some(&refused("node.identity_mismatch", None)));
+    }
+    assert!(records(&dir).iter().any(|record| record.action == "test.older"));
+}
+
+#[tokio::test]
+async fn suppressed_refusals_are_counted_in_the_log() {
+    let (dir, db) = node_store();
+    let log = audit(&dir);
+    for _ in 0..50 {
+        let _ = exchange_with(&db, &log, &asking(Subject::system())).await;
+    }
+    assert_eq!(records(&dir).len(), 10);
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(3601)).await;
+    let records = records(&dir);
+    assert_eq!(records.len(), 11);
+    // Newest first.
+    assert_eq!(records[0].action, "node.refusals_suppressed");
+    assert_eq!(records[0].outcome, Outcome::Denied);
+    assert_eq!(records[0].payload["peer"], format!("uid:{}", Uid::effective()));
+    assert_eq!(records[0].payload["suppressed"], 40);
 }
