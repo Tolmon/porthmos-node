@@ -1,0 +1,84 @@
+#!/bin/bash
+# The installed Node reached through sshd, on a throwaway sshd with temporary keys and users:
+#   sudo scripts/sshd-check.sh [socket]
+# Uses the distribution's sshd_config, on 127.0.0.1:2222. Never touches ~/.ssh or the running sshd.
+set -euo pipefail
+
+node=${1:-/run/porthmos-node/node.sock}
+here=$(dirname "$(readlink -f "$0")")
+tmp=$(mktemp -d)
+owner=pm-owner outsider=pm-outsider
+sshd_pid=
+
+cleanup() {
+    [ -z "$sshd_pid" ] || kill "$sshd_pid" || true
+    for user in $owner $outsider; do userdel "$user" 2>/dev/null || true; done
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+fail() { echo "FAIL: $*" >&2; cat "$tmp/sshd.log" >&2 || true; exit 1; }
+
+# '*' is no password, but not a locked account, which sshd would refuse.
+useradd --no-create-home --password '*' --shell /bin/sh --groups porthmos $owner
+useradd --no-create-home --password '*' --shell /bin/sh $outsider
+
+chmod 755 "$tmp" # sshd reads authorized_keys as the user logging in
+for key in host user ca certified; do ssh-keygen -q -t ed25519 -N '' -f "$tmp/$key"; done
+cp "$tmp/user.pub" "$tmp/authorized_keys"
+chmod 644 "$tmp/authorized_keys"
+echo "[127.0.0.1]:2222 $(cat "$tmp/host.pub")" >"$tmp/known_hosts"
+
+mkdir -p /run/sshd
+"$(command -v sshd || echo /usr/sbin/sshd)" -D -e -h "$tmp/host" \
+    -o ListenAddress=127.0.0.1 -o Port=2222 -o PidFile=none -o StrictModes=no \
+    -o AuthorizedKeysFile="$tmp/authorized_keys" -o TrustedUserCAKeys="$tmp/ca.pub" \
+    2>"$tmp/sshd.log" &
+sshd_pid=$!
+sleep 1
+kill -0 $sshd_pid || fail "sshd did not start"
+
+as() { # user key, then ssh options and command; call it in a subshell, it becomes ssh
+    local user=$1 key=$2
+    shift 2
+    exec ssh -F none -i "$tmp/$key" -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes \
+        -o UserKnownHostsFile="$tmp/known_hosts" -o GlobalKnownHostsFile=/dev/null -p 2222 "$user@127.0.0.1" "$@"
+}
+
+# Forwards a fresh local socket to the Node and runs hello.py over it.
+through() { # user key [claimed user]
+    local user=$1 key=$2 local_socket="$tmp/forward.sock" status=0 forward
+    shift 2
+    rm -f "$local_socket"
+    as "$user" "$key" -N -o ExitOnForwardFailure=yes -L "$local_socket:$node" &
+    forward=$!
+    for _ in $(seq 50); do [ -S "$local_socket" ] && break; sleep 0.1; done
+    [ -S "$local_socket" ] || fail "no forwarding for $user"
+    python3 "$here/hello.py" "$local_socket" "$@" || status=$?
+    kill $forward
+    wait $forward || true
+    return $status
+}
+
+echo "== the owner reaches the Node, and is known as their own account"
+through $owner user $owner || fail "the owner did not reach the Node"
+if out=$(through $owner user root 2>&1); then fail "the Node believed a claim to be root"; fi
+grep -q node.identity_mismatch <<<"$out" || fail "not refused for the claim: $out"
+
+echo "== an account outside the porthmos group does not"
+if out=$(through $outsider user 2>&1); then fail "an outsider reached the Node"; fi
+grep -q 'open failed' <<<"$out" || fail "the outsider failed for another reason: $out"
+
+echo "== plain SSH still works"
+[ "$(as $owner user id -un)" = $owner ] || fail "plain SSH is broken"
+
+echo "== a certificate needs permit-port-forwarding to reach the Node"
+# Its key is not in authorized_keys, so only the certificate lets it in. ssh picks up <key>-cert.pub.
+sign() { ssh-keygen -q -s "$tmp/ca" -I check -n $owner -V +5m "$@" "$tmp/certified.pub"; }
+sign
+through $owner certified $owner || fail "a certificate that may forward did not reach the Node"
+sign -O no-port-forwarding
+if out=$(through $owner certified 2>&1); then fail "a certificate without port forwarding reached the Node"; fi
+grep -q 'open failed' <<<"$out" || fail "that certificate failed for another reason: $out"
+[ "$(as $owner certified id -un)" = $owner ] || fail "that certificate cannot log in at all"
+
+echo "OK"

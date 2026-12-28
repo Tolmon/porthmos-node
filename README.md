@@ -35,6 +35,19 @@ sudo usermod -aG porthmos "$USER"   # who may connect
 python3 scripts/hello.py /run/porthmos-node/node.sock   # after logging in again
 ```
 
+## Reaching it from another machine
+
+The server's sshd is the only way in: the Node opens no port, and sshd forwards its socket as your own account, so the Node sees you and not sshd. The account must be in the `porthmos` group (a connection opened before it joined does not count).
+
+```sh
+ssh -N -L "$XDG_RUNTIME_DIR/porthmos-node.sock:/run/porthmos-node/node.sock" you@server
+python3 scripts/hello.py "$XDG_RUNTIME_DIR/porthmos-node.sock"   # in another terminal
+```
+
+This needs sshd to allow forwarding, which it does by default. `AllowStreamLocalForwarding no`, `DisableForwarding yes`, a key restricted with `no-port-forwarding` or `restrict`, or a certificate without `permit-port-forwarding` keeps the account away from the Node; logging in and everything else over SSH still works. The desktop app does not connect to the Node yet.
+
+`sudo scripts/sshd-check.sh` checks this against the installed Node with a throwaway sshd, keys and users. CI runs it.
+
 ## Releases
 
 Pushing a tag `v<version>` on `main`, matching the version in `Cargo.toml`, publishes Linux x86_64 and arm64 archives with a `latest.json` signed by [`porthmos-release`](https://github.com/Tolmon/porthmos-update). The annotated tag's message becomes the release notes. A run started by hand signs with a throwaway key and publishes nothing.
