@@ -146,7 +146,7 @@ jobs:
 
   macos:
     # macOS runners are scarce, so it runs after the merge and on demand, not on pull requests.
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' || github.head_ref == 'ci/faster-checks'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
