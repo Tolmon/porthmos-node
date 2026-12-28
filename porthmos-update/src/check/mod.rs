@@ -4,9 +4,9 @@ use chrono::{DateTime, Utc};
 use semver::Version;
 
 use crate::{
-    Artifact, Channel, Manifest, Product, PublicKey, VerifyError,
+    Artifact, Manifest, PublicKey, VerifyError,
     fetch::{FetchError, Fetcher},
-    keys, manifest_url_for, running_target, verify,
+    verify,
 };
 
 const MANIFEST_LIMIT: usize = 262_144;
@@ -93,17 +93,6 @@ impl Checker {
         })
     }
 
-    pub fn release(product: Product, running: &Version, user_agent: &str) -> anyhow::Result<Checker> {
-        Checker::new(
-            &manifest_url_for(product, running),
-            keys::trusted_keys(),
-            product.id(),
-            Channel::of(running).id(),
-            running_target(),
-            user_agent,
-        )
-    }
-
     pub async fn check(&self, current: &Version) -> Result<Outcome, CheckError> {
         let manifest_bytes = self.fetcher.get(&self.manifest_url, MANIFEST_LIMIT).await.map_err(fetch_failed)?;
         let signature_url = format!("{}.sig", self.manifest_url);
@@ -133,16 +122,6 @@ impl Checker {
             notes: manifest.notes,
             artifact,
         }))
-    }
-
-    #[cfg(test)]
-    fn manifest_url(&self) -> &str {
-        &self.manifest_url
-    }
-
-    #[cfg(test)]
-    fn trusted_count(&self) -> usize {
-        self.trusted.len()
     }
 }
 

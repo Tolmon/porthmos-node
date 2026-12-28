@@ -5,7 +5,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use porthmos_update::Product;
 use semver::Version;
 
-use crate::{build_manifest, package};
+use crate::{GUI, build_manifest, keys, package};
 
 const SUBCOMMANDS: &str = "keygen, package, manifest, sign, verify";
 const DEFAULT_VALID_DAYS: &str = "365";
@@ -36,7 +36,10 @@ impl Flags {
 
     fn product(&self) -> Result<Product> {
         let id = self.required("product")?;
-        Product::from_id(id).ok_or_else(|| anyhow!("--product \"{id}\" is not known; expected: gui"))
+        [GUI]
+            .into_iter()
+            .find(|product| product.id() == id)
+            .ok_or_else(|| anyhow!("--product \"{id}\" is not known; expected: gui"))
     }
 }
 
@@ -118,7 +121,7 @@ fn verify_command(flags: &Flags) -> Result<String> {
     let signature = String::from_utf8(read_file(flags.required("sig")?)?).context("the signature is not text")?;
     let trusted = match flags.optional("public-key") {
         Some(key) => vec![porthmos_update::parse_public_key(key)?],
-        None => porthmos_update::keys::trusted_keys(),
+        None => keys::trusted_keys(),
     };
     porthmos_update::verify(&trusted, &message, &signature)?;
     Ok("ok".to_string())

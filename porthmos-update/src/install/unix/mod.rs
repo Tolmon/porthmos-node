@@ -5,12 +5,11 @@ use std::{
     time::Instant,
 };
 
-use super::{InstallError, check_time, copy_with_deadline, io_failure, old_path_of};
+use super::{InstallError, beside, check_time, copy_with_deadline, io_failure, old_path_of};
 use crate::Staged;
 
 fn keep_previous_version(real: &Path, old: &Path) -> Result<(), InstallError> {
-    let folder = real.parent().unwrap_or_else(|| Path::new("."));
-    let pending = folder.join(format!(".porthmos.update.old.{}", std::process::id()));
+    let pending = beside(real, &format!(".update.old.{}", std::process::id()));
     let _ = fs::remove_file(&pending);
     let made = fs::hard_link(real, &pending).or_else(|_| fs::copy(real, &pending).map(|_| ()));
     let result = made.and_then(|()| fs::rename(&pending, old)).map_err(io_failure);

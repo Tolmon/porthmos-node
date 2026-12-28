@@ -1,32 +1,29 @@
 use semver::Version;
 
-const RELEASES: &str = "https://github.com/Tolmon/porthmos/releases/download";
 const PREVIEW_CHANNEL: &str = "dev";
 
+/// The program being updated: `id` names its manifests and folders, `program` its executable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Product {
-    Gui,
+pub struct Product {
+    id: &'static str,
+    program: &'static str,
 }
 
 impl Product {
+    pub const fn new(id: &'static str, program: &'static str) -> Product {
+        Product { id, program }
+    }
+
     pub fn id(self) -> &'static str {
-        match self {
-            Product::Gui => "gui",
-        }
+        self.id
     }
 
     pub fn program(self) -> &'static str {
-        match self {
-            Product::Gui => "porthmos-gui",
-        }
+        self.program
     }
 
     pub fn program_file(self) -> String {
-        if cfg!(windows) { format!("{}.exe", self.program()) } else { self.program().to_string() }
-    }
-
-    pub fn from_id(id: &str) -> Option<Product> {
-        [Product::Gui].into_iter().find(|product| product.id() == id)
+        if cfg!(windows) { format!("{}.exe", self.program) } else { self.program.to_string() }
     }
 }
 
@@ -57,10 +54,6 @@ impl Channel {
 
 pub fn feed_release(product: Product, channel: Channel) -> String {
     format!("{}-{}", product.id(), channel.id())
-}
-
-pub fn manifest_url_for(product: Product, running: &Version) -> String {
-    format!("{RELEASES}/{}/latest.json", feed_release(product, Channel::of(running)))
 }
 
 #[cfg(test)]

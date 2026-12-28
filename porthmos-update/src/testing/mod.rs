@@ -21,6 +21,8 @@ use tokio::{net::TcpListener, task::JoinHandle};
 
 type Body = BoxBody<Bytes, Infallible>;
 
+pub(crate) const GUI: crate::Product = crate::Product::new("gui", "porthmos-gui");
+
 pub(crate) enum Route {
     Body(Vec<u8>),
     Status(u16),
@@ -164,7 +166,7 @@ pub(crate) fn stub_script_for(product: crate::Product, version: &str) -> Vec<u8>
 }
 
 pub(crate) fn stub_archive(version: &str, extra_members: &[(&str, &[u8])]) -> Vec<u8> {
-    stub_archive_for(crate::Product::Gui, version, extra_members)
+    stub_archive_for(GUI, version, extra_members)
 }
 
 pub(crate) fn stub_archive_for(product: crate::Product, version: &str, extra_members: &[(&str, &[u8])]) -> Vec<u8> {

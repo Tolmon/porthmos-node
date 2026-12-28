@@ -1,3 +1,4 @@
+use crate::GUI;
 use std::{
     fs::File,
     io::Read,
@@ -42,7 +43,7 @@ impl Fixture {
     }
 
     fn run(&self) -> Result<()> {
-        package(Product::Gui, TARGET, &Version::new(0, 4, 0), &self.binary(), &self.license(), None, &self.out())
+        package(GUI, TARGET, &Version::new(0, 4, 0), &self.binary(), &self.license(), None, &self.out())
     }
 }
 
@@ -135,7 +136,7 @@ fn a_missing_binary_is_an_error_naming_the_path_and_leaves_no_archive_behind() {
 const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
 
 fn windows_run(fixture: &Fixture, out: &Path) -> Result<()> {
-    package(Product::Gui, WINDOWS_TARGET, &Version::new(0, 4, 0), &fixture.binary(), &fixture.license(), None, out)
+    package(GUI, WINDOWS_TARGET, &Version::new(0, 4, 0), &fixture.binary(), &fixture.license(), None, out)
 }
 
 fn zip_members(archive: &Path) -> Vec<(String, Vec<u8>)> {
@@ -215,7 +216,7 @@ fn a_gui_package_is_named_after_the_gui_program_and_holds_it() {
     let fixture = Fixture::new();
     let version = "2026.5.0".parse().unwrap();
 
-    package(Product::Gui, TARGET, &version, &fixture.binary(), &fixture.license(), None, &fixture.out()).unwrap();
+    package(GUI, TARGET, &version, &fixture.binary(), &fixture.license(), None, &fixture.out()).unwrap();
 
     let mut names: Vec<String> = std::fs::read_dir(fixture.out())
         .unwrap()
@@ -242,8 +243,7 @@ fn a_gui_windows_package_is_a_zip_holding_the_gui_exe() {
     let fixture = Fixture::new();
     let version = "2026.5.0".parse().unwrap();
 
-    package(Product::Gui, WINDOWS_TARGET, &version, &fixture.binary(), &fixture.license(), None, &fixture.out())
-        .unwrap();
+    package(GUI, WINDOWS_TARGET, &version, &fixture.binary(), &fixture.license(), None, &fixture.out()).unwrap();
 
     let members = zip_members(&fixture.out().join("porthmos-gui-x86_64-pc-windows-msvc.zip"));
     assert_eq!(members.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["porthmos-gui.exe", "LICENSE"]);
@@ -263,8 +263,7 @@ fn an_icon_is_added_to_the_archive_under_the_program_name() {
     let icon = write_icon(&fixture);
     let version = "2026.5.0".parse().unwrap();
 
-    package(Product::Gui, TARGET, &version, &fixture.binary(), &fixture.license(), Some(&icon), &fixture.out())
-        .unwrap();
+    package(GUI, TARGET, &version, &fixture.binary(), &fixture.license(), Some(&icon), &fixture.out()).unwrap();
 
     for name in
         ["porthmos-gui-x86_64-unknown-linux-gnu.tar.gz", "porthmos-gui-2026.5.0-x86_64-unknown-linux-gnu.tar.gz"]
@@ -283,8 +282,7 @@ fn the_checksum_covers_an_archive_that_holds_the_icon() {
     let icon = write_icon(&fixture);
     let version = "2026.5.0".parse().unwrap();
 
-    package(Product::Gui, TARGET, &version, &fixture.binary(), &fixture.license(), Some(&icon), &fixture.out())
-        .unwrap();
+    package(GUI, TARGET, &version, &fixture.binary(), &fixture.license(), Some(&icon), &fixture.out()).unwrap();
 
     let archive = std::fs::read(fixture.out().join("porthmos-gui-x86_64-unknown-linux-gnu.tar.gz")).unwrap();
     let sidecar =
@@ -298,8 +296,7 @@ fn an_icon_is_added_to_the_windows_zip_too() {
     let icon = write_icon(&fixture);
     let version = "2026.5.0".parse().unwrap();
 
-    package(Product::Gui, WINDOWS_TARGET, &version, &fixture.binary(), &fixture.license(), Some(&icon), &fixture.out())
-        .unwrap();
+    package(GUI, WINDOWS_TARGET, &version, &fixture.binary(), &fixture.license(), Some(&icon), &fixture.out()).unwrap();
 
     let members = zip_members(&fixture.out().join("porthmos-gui-x86_64-pc-windows-msvc.zip"));
     let names: Vec<&str> = members.iter().map(|(name, _)| name.as_str()).collect();
@@ -313,7 +310,7 @@ fn a_missing_icon_is_an_error_naming_the_path_and_leaves_no_archive_behind() {
     let missing = fixture.directory.path().join("nope.svg");
 
     let error = package(
-        Product::Gui,
+        GUI,
         TARGET,
         &Version::new(2026, 5, 0),
         &fixture.binary(),

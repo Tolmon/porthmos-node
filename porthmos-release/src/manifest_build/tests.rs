@@ -1,3 +1,4 @@
+use crate::GUI;
 use chrono::TimeZone;
 use porthmos_update::sha256_hex;
 
@@ -22,7 +23,7 @@ fn artifacts(files: &[(&str, &[u8])]) -> tempfile::TempDir {
 }
 
 fn build(version: &Version, base: &str, directory: &tempfile::TempDir) -> Result<Manifest> {
-    build_manifest(Product::Gui, version, released(), expires(), "notes", base, directory.path())
+    build_manifest(GUI, version, released(), expires(), "notes", base, directory.path())
 }
 
 #[test]
@@ -159,8 +160,7 @@ fn a_gui_manifest_lists_only_gui_archives() {
     ]);
     let version: Version = "2026.5.0".parse().unwrap();
 
-    let manifest =
-        build_manifest(Product::Gui, &version, released(), expires(), "notes", BASE, directory.path()).unwrap();
+    let manifest = build_manifest(GUI, &version, released(), expires(), "notes", BASE, directory.path()).unwrap();
 
     assert_eq!(manifest.targets.keys().collect::<Vec<_>>(), ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]);
     assert_eq!(
@@ -175,9 +175,8 @@ fn a_folder_that_only_holds_archives_of_another_program_is_refused() {
     let directory = artifacts(&[("porthmos-2026.5.0-x86_64-unknown-linux-gnu.tar.gz", b"other program")]);
     let version: Version = "2026.5.0".parse().unwrap();
 
-    let message = build_manifest(Product::Gui, &version, released(), expires(), "notes", BASE, directory.path())
-        .unwrap_err()
-        .to_string();
+    let message =
+        build_manifest(GUI, &version, released(), expires(), "notes", BASE, directory.path()).unwrap_err().to_string();
 
     assert!(message.contains("porthmos-gui-2026.5.0-"), "{message}");
 }
@@ -191,8 +190,7 @@ fn the_windows_installer_is_never_offered_to_the_updater() {
         ("porthmos-gui-setup.exe", b"installer"),
     ]);
 
-    let manifest =
-        build_manifest(Product::Gui, &version, released(), expires(), "notes", BASE, directory.path()).unwrap();
+    let manifest = build_manifest(GUI, &version, released(), expires(), "notes", BASE, directory.path()).unwrap();
 
     let targets: Vec<&str> = manifest.targets.keys().map(String::as_str).collect();
     assert_eq!(targets, ["x86_64-pc-windows-msvc"]);

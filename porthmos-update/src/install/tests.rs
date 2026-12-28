@@ -93,6 +93,11 @@ fn running_as_root(folder: &Path) -> bool {
 }
 
 #[test]
+fn work_files_are_named_after_the_program_they_belong_to() {
+    assert_eq!(beside(Path::new("/opt/x/myapp"), ".update.7"), Path::new("/opt/x/.myapp.update.7"));
+}
+
+#[test]
 fn a_user_owned_folder_is_updatable() {
     let world = World::new();
     world.install_running("0.4.0", 0o755);

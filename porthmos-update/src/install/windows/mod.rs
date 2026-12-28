@@ -69,10 +69,7 @@ fn replace_by_renaming_with(
     if let Err(error) = fs::remove_file(old)
         && error.kind() != io::ErrorKind::NotFound
     {
-        return Err(InstallError::Io(format!(
-            "the previous version {} can't be removed ({error}); close any other Porthmos window and quit again",
-            old.display()
-        )));
+        return Err(InstallError::PreviousInUse { previous: old.to_path_buf(), reason: error.to_string() });
     }
     rename_when_not_busy(rename, real, old, wait, deadline)?;
     let Err(failure) = rename_when_not_busy(rename, pending, real, wait, deadline) else { return Ok(()) };

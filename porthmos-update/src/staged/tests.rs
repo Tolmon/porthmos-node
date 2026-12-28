@@ -1,3 +1,4 @@
+use crate::testing::GUI;
 use std::{fs, path::Path};
 
 use super::*;
@@ -211,7 +212,7 @@ fn recording_replaces_an_earlier_record_atomically() {
 #[test]
 fn for_product_keeps_the_staged_update_in_the_folder_of_the_product() {
     let root = tempfile::tempdir().unwrap();
-    let gui = UpdateDir::for_product(root.path(), crate::Product::Gui);
+    let gui = UpdateDir::for_product(root.path(), GUI);
     assert_eq!(gui.path(), root.path().join("gui"));
 
     let folder = gui.path().join("2026.5.0");
@@ -223,6 +224,8 @@ fn for_product_keeps_the_staged_update_in_the_folder_of_the_product() {
     assert!(find_staged(&gui, &version("2026.4.0")).is_some());
     assert_eq!(find_staged(&UpdateDir::new(root.path().join("other")), &version("2026.4.0")), None);
 }
+
+const KEPT: [&str; 2] = ["gui", "tui"];
 
 fn legacy_root(fixture: &Fixture) -> PathBuf {
     let root = fixture.root.path().join("update");
@@ -249,7 +252,7 @@ fn the_old_layout_is_removed_from_the_update_root() {
     let fixture = Fixture::new();
     let root = legacy_root(&fixture);
 
-    remove_legacy_layout(&root);
+    remove_legacy_layout(&root, &KEPT);
 
     assert!(!root.join("staged.toml").exists());
     assert!(!root.join("staged.toml.tmp").exists());
@@ -260,12 +263,12 @@ fn the_old_layout_is_removed_from_the_update_root() {
 fn the_product_folder_survives_the_cleanup_of_the_old_layout() {
     let fixture = Fixture::new();
     let root = legacy_root(&fixture);
-    let gui = product_folder_with_a_staged_update(&root, Product::Gui);
+    let gui = product_folder_with_a_staged_update(&root, GUI);
 
-    remove_legacy_layout(&root);
+    remove_legacy_layout(&root, &KEPT);
 
     assert!(gui.join("staged.toml").exists());
-    assert!(gui.join("2026.5.1").join(Product::Gui.program()).exists());
+    assert!(gui.join("2026.5.1").join(GUI.program()).exists());
     assert!(!root.join("0.4.0").exists());
 }
 
@@ -278,7 +281,7 @@ fn the_folder_of_the_retired_terminal_app_survives_the_cleanup_of_the_old_layout
     fs::write(retired.join("staged.toml"), b"kept").unwrap();
     fs::write(retired.join("download.4242").join("partial"), b"in progress").unwrap();
 
-    remove_legacy_layout(&root);
+    remove_legacy_layout(&root, &KEPT);
 
     assert!(retired.join("staged.toml").exists());
     assert!(retired.join("download.4242").join("partial").exists());
@@ -291,7 +294,7 @@ fn cleaning_the_old_layout_leaves_fresh_work_of_another_process_and_removes_stal
     let root = legacy_root(&fixture);
     let work = other_process_work(&fixture);
 
-    remove_legacy_layout(&root);
+    remove_legacy_layout(&root, &KEPT);
     for folder in &work {
         assert!(folder.join("partial").exists(), "{folder:?}");
     }
@@ -299,7 +302,7 @@ fn cleaning_the_old_layout_leaves_fresh_work_of_another_process_and_removes_stal
     for folder in &work {
         make_old(folder);
     }
-    remove_legacy_layout(&root);
+    remove_legacy_layout(&root, &KEPT);
     for folder in &work {
         assert!(!folder.exists(), "{folder:?}");
     }
@@ -310,10 +313,10 @@ fn cleaning_the_old_layout_of_a_missing_or_empty_root_is_harmless() {
     let fixture = Fixture::new();
     let root = fixture.root.path().join("update");
 
-    remove_legacy_layout(&root);
+    remove_legacy_layout(&root, &KEPT);
     assert!(!root.exists());
 
     fs::create_dir_all(&root).unwrap();
-    remove_legacy_layout(&root);
+    remove_legacy_layout(&root, &KEPT);
     assert!(root.is_dir());
 }

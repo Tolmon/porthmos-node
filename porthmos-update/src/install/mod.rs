@@ -32,6 +32,11 @@ pub enum InstallError {
     Managed(String),
     TimedOut,
     Unsupported,
+    /// The copy kept by the last update is still open (Windows).
+    PreviousInUse {
+        previous: PathBuf,
+        reason: String,
+    },
     Io(String),
 }
 
@@ -45,6 +50,11 @@ impl fmt::Display for InstallError {
             InstallError::Managed(reason) => write!(f, "the program is managed by something else: {reason}"),
             InstallError::TimedOut => f.write_str("installing the update took too long"),
             InstallError::Unsupported => f.write_str("installing updates is not supported on this system yet"),
+            InstallError::PreviousInUse { previous, reason } => write!(
+                f,
+                "the previous version {} can't be removed ({reason}); close any other window of this program and try again",
+                previous.display()
+            ),
             InstallError::Io(text) => write!(f, "couldn't install the update: {text}"),
         }
     }
@@ -76,9 +86,17 @@ fn managed_reason(real_path: &Path, home: Option<&Path>) -> Option<String> {
 
 static PROBES: AtomicU64 = AtomicU64::new(0);
 
-fn can_create_files_in(folder: &Path) -> bool {
+/// A hidden file next to `program`, named after it.
+fn beside(program: &Path, suffix: &str) -> PathBuf {
+    let mut name = OsString::from(".");
+    name.push(program.file_name().unwrap_or_default());
+    name.push(suffix);
+    program.with_file_name(name)
+}
+
+fn can_create_files_beside(program: &Path) -> bool {
     let probe =
-        folder.join(format!(".porthmos.write-test.{}.{}", std::process::id(), PROBES.fetch_add(1, Ordering::Relaxed)));
+        beside(program, &format!(".write-test.{}.{}", std::process::id(), PROBES.fetch_add(1, Ordering::Relaxed)));
     let created = fs::OpenOptions::new().write(true).create_new(true).open(&probe).is_ok();
     let _ = fs::remove_file(&probe);
     created
@@ -92,7 +110,7 @@ pub fn install_place(current_exe: &Path, home: Option<&Path>) -> InstallPlace {
         return InstallPlace::Managed { reason };
     }
     match real.parent() {
-        Some(folder) if can_create_files_in(folder) => InstallPlace::Updatable { executable: real },
+        Some(_) if can_create_files_beside(&real) => InstallPlace::Updatable { executable: real },
         Some(folder) => InstallPlace::Managed { reason: format!("{} isn't writable", folder.display()) },
         None => InstallPlace::Managed { reason: "it has no folder".to_string() },
     }
@@ -180,8 +198,7 @@ fn run_install(
     }
     check_time(deadline)?;
 
-    let folder = real.parent().ok_or_else(|| InstallError::Io("the program has no folder".to_string()))?;
-    let pending = folder.join(format!(".porthmos.update.{}", std::process::id()));
+    let pending = beside(&real, &format!(".update.{}", std::process::id()));
     let outcome = replace(staged, &real, &pending, deadline);
     if outcome.is_err() {
         let _ = fs::remove_file(&pending);
