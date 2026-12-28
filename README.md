@@ -21,6 +21,12 @@ sudo usermod -aG porthmos "$USER"   # who may connect
 python3 scripts/hello.py /run/porthmos-node/node.sock   # after logging in again
 ```
 
+## Releases
+
+Pushing a tag `v<version>` on `main`, matching the version in `Cargo.toml`, publishes Linux x86_64 and arm64 archives with a `latest.json` signed by [`porthmos-release`](https://github.com/Tolmon/porthmos-update). The annotated tag's message becomes the release notes. A run started by hand signs with a throwaway key and publishes nothing.
+
+The signing key is the secret `PORTHMOS_SIGNING_KEY` of the repository's `release` environment, which should allow only `v*` tags. A manifest expires 365 days after its release.
+
 ## License
 
 [PolyForm Noncommercial 1.0.0](LICENSE).
