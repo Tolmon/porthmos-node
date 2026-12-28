@@ -1,6 +1,6 @@
 # porthmos-update
 
-The updater and release tooling of [Porthmos](https://github.com/Tolmon/porthmos): the release manifest, signatures, digests, download and staged installs (`porthmos-update`), and the tool that packages, signs and verifies release assets (`porthmos-release`). `porthmos-update` depends on no Porthmos crate; `porthmos-release` depends on `porthmos-update` only.
+`porthmos-update` is a library for self-update from a signed release manifest; [its README](porthmos-update/README.md) shows how to use it. `porthmos-release` is the tool [Porthmos](https://github.com/Tolmon/porthmos) packages, signs and verifies its releases with; it holds the key those releases are trusted by. `porthmos-update` depends on no Porthmos crate; `porthmos-release` depends on `porthmos-update` only.
 
 ## The manifest
 

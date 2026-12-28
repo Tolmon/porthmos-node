@@ -9,28 +9,37 @@ use serde::{Deserialize, Serialize};
 
 use crate::Product;
 
+/// The folder that holds one product's staged update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateDir(PathBuf);
 
 impl UpdateDir {
+    /// This folder itself.
     pub fn new(path: impl Into<PathBuf>) -> UpdateDir {
         UpdateDir(path.into())
     }
 
+    /// The folder of `product` under `root`.
     pub fn for_product(root: impl Into<PathBuf>, product: Product) -> UpdateDir {
         UpdateDir(root.into().join(product.id()))
     }
 
+    /// The folder.
     pub fn path(&self) -> &Path {
         &self.0
     }
 }
 
+/// An update that is downloaded, checked and ready to install.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Staged {
+    /// Its version.
     pub version: Version,
+    /// The unpacked program.
     pub binary: PathBuf,
+    /// SHA-256 of the unpacked program.
     pub sha256: String,
+    /// Its size in bytes.
     pub size: u64,
 }
 
@@ -64,6 +73,7 @@ fn read_record(dir: &UpdateDir) -> Option<Staged> {
     })
 }
 
+/// The staged update newer than `running`; an unusable record is discarded.
 pub fn find_staged(dir: &UpdateDir, running: &Version) -> Option<Staged> {
     if !dir.path().join(RECORD_FILE).exists() {
         return None;
@@ -92,6 +102,7 @@ pub(crate) fn is_another_process_at_work(path: &Path) -> bool {
         .is_some_and(|age| age < STALE_AFTER)
 }
 
+/// Deletes the staged update.
 pub fn discard_staged(dir: &UpdateDir) {
     let _ = fs::remove_file(dir.path().join(RECORD_FILE));
     let Ok(entries) = fs::read_dir(dir.path()) else { return };
@@ -116,6 +127,7 @@ pub fn remove_legacy_layout(root: &Path, keep: &[&str]) {
     }
 }
 
+/// Writes the record that [`find_staged`] reads. The program must be inside `dir`.
 pub fn record_staged(dir: &UpdateDir, staged: &Staged) -> io::Result<()> {
     let relative =
         staged.binary.strip_prefix(dir.path()).ok().filter(|path| is_plain_relative(path)).ok_or_else(|| {

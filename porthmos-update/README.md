@@ -9,6 +9,34 @@ Self-update for a program that ships as one executable. A release is announced b
 
 It leaves alone programs that a package manager or `cargo install` looks after.
 
+## Use
+
+Give the crate your product, your public key and where your feed is:
+
+```rust,ignore
+const APP: Product = Product::new("myapp", "myapp"); // manifest id, executable name
+
+let trusted = vec![parse_public_key(PUBLIC_KEY)?];
+let channel = Channel::of(&current);
+let url = format!("https://example.com/releases/{}/latest.json", feed_release(APP, channel));
+let checker = Checker::new(&url, trusted, APP.id(), channel.id(), running_target(), "myapp/1.3.0")?;
+
+if let Outcome::Available(update) = checker.check(&current).await? {
+    let stager = Stager::new(APP, data_dir.join("updates"), "myapp/1.3.0")?;
+    stager.stage(&update, &cancel, &mut |_done, _total| {}).await?;
+}
+
+// later, for example when the program exits
+let dir = UpdateDir::for_product(data_dir.join("updates"), APP);
+if let Some(staged) = find_staged(&dir, &current) {
+    install(&dir, &staged, &std::env::current_exe()?, Duration::from_secs(5))?;
+}
+```
+
+The program must print `myapp <version>` for `--version`: a download that does not is rejected. Versions tagged `-dev` or `-dev.N` form the preview channel.
+
+Features: `http` (default) brings `Checker` and `Stager` on reqwest and tokio; without it, fetch the files yourself and use `Expected::check` and `stage_archive`. `pinned` downloads another program at a version and checksum fixed in your source.
+
 ## The manifest
 
 ```json

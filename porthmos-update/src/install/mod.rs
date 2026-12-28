@@ -11,33 +11,56 @@ use semver::Version;
 
 use crate::{Staged, UpdateDir, discard_staged, sha256_hex_of_file, unpack::version_output};
 
+/// Whether the running program can be replaced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallPlace {
-    Updatable { executable: PathBuf },
-    Managed { reason: String },
+    /// It can.
+    Updatable {
+        /// The program's own file, with links resolved.
+        executable: PathBuf,
+    },
+    /// Something else looks after it, or its folder is not writable.
+    Managed {
+        /// Why, for the user.
+        reason: String,
+    },
 }
 
+/// The outcome of an install.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
+    /// The version now on disk.
     pub version: Version,
+    /// Where the previous copy was kept.
     pub previous: PathBuf,
 }
 
+/// Why the staged update was not installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InstallError {
+    /// There is no staged update.
     NothingStaged,
+    /// The staged program no longer matches its record; it was discarded.
     Corrupt,
+    /// The program on disk is already this version or newer.
     AlreadyCurrent,
+    /// The install folder cannot be written.
     NotWritable(String),
+    /// A package manager or `cargo install` looks after the program.
     Managed(String),
+    /// The time allowed ran out.
     TimedOut,
+    /// This system is not supported.
     Unsupported,
     /// The copy kept by the last update is still open (Windows).
     PreviousInUse {
+        /// The old copy that could not be removed.
         previous: PathBuf,
+        /// What the system said.
         reason: String,
     },
+    /// Any other file error.
     Io(String),
 }
 
@@ -103,6 +126,7 @@ fn can_create_files_beside(program: &Path) -> bool {
     created
 }
 
+/// Checks `current_exe` against package-manager folders and `home`'s cargo folder, and that it can be written.
 pub fn install_place(current_exe: &Path, home: Option<&Path>) -> InstallPlace {
     let Ok(real) = fs::canonicalize(current_exe) else {
         return InstallPlace::Managed { reason: "its own file could not be found".to_string() };
@@ -123,6 +147,7 @@ fn old_path_of(real: &Path) -> PathBuf {
     real.with_file_name(name)
 }
 
+/// Deletes the `<program>.old` copy kept by the last install.
 pub fn forget_previous_version(executable: &Path) {
     let real = fs::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
     let _ = fs::remove_file(old_path_of(&real));
@@ -219,6 +244,7 @@ use unix::replace_executable;
 #[cfg(windows)]
 use windows::replace_executable;
 
+/// Swaps the staged program in for `executable`, keeping the old one as `<program>.old`, within `budget`.
 #[cfg(any(unix, windows))]
 pub fn install(
     dir: &UpdateDir, staged: &Staged, executable: &Path, budget: Duration,

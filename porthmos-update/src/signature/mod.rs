@@ -6,8 +6,11 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 const KEY_LENGTH: usize = 32;
 const SIGNATURE_LENGTH: usize = 64;
 
+/// A new Ed25519 key pair, in base64.
 pub struct KeyPair {
+    /// The signing key. Keep it secret.
     pub private: String,
+    /// The key to build into the program.
     pub public: String,
 }
 
@@ -17,6 +20,7 @@ impl fmt::Debug for KeyPair {
     }
 }
 
+/// A parsed Ed25519 public key.
 #[derive(Debug, Clone)]
 pub struct PublicKey(VerifyingKey);
 
@@ -24,9 +28,13 @@ pub struct PublicKey(VerifyingKey);
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KeyError {
+    /// The text is not base64.
     NotBase64(&'static str),
+    /// The key is not 32 bytes.
     WrongLength(&'static str),
+    /// The bytes are not an Ed25519 public key.
     NotEd25519,
+    /// The system gave no random bytes.
     NoRandomness(String),
 }
 
@@ -43,11 +51,15 @@ impl fmt::Display for KeyError {
 
 impl std::error::Error for KeyError {}
 
+/// Why a signature was not accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VerifyError {
+    /// No key was given to check against.
     NoTrustedKeys,
+    /// The signature is not base64 of 64 bytes.
     BadEncoding,
+    /// No trusted key made this signature over this message.
     Mismatch,
 }
 
@@ -68,6 +80,7 @@ fn decode_key(text: &str, what: &'static str) -> Result<[u8; KEY_LENGTH], KeyErr
     bytes.try_into().map_err(|_| KeyError::WrongLength(what))
 }
 
+/// Makes a new key pair.
 pub fn generate_key_pair() -> Result<KeyPair, KeyError> {
     let mut seed = [0u8; KEY_LENGTH];
     getrandom::fill(&mut seed).map_err(|err| KeyError::NoRandomness(err.to_string()))?;
@@ -75,16 +88,19 @@ pub fn generate_key_pair() -> Result<KeyPair, KeyError> {
     Ok(KeyPair { private: STANDARD.encode(seed), public: STANDARD.encode(key.verifying_key().to_bytes()) })
 }
 
+/// Signs `message`, returning the text of the `.sig` file.
 pub fn sign(private_key: &str, message: &[u8]) -> Result<String, KeyError> {
     let key = SigningKey::from_bytes(&decode_key(private_key, "private key")?);
     Ok(STANDARD.encode(key.sign(message).to_bytes()))
 }
 
+/// Reads a public key from base64.
 pub fn parse_public_key(base64: &str) -> Result<PublicKey, KeyError> {
     let bytes = decode_key(base64, "public key")?;
     VerifyingKey::from_bytes(&bytes).map(PublicKey).map_err(|_| KeyError::NotEd25519)
 }
 
+/// Accepts `signature` if any trusted key made it over `message`.
 pub fn verify(trusted: &[PublicKey], message: &[u8], signature: &str) -> Result<(), VerifyError> {
     if trusted.is_empty() {
         return Err(VerifyError::NoTrustedKeys);

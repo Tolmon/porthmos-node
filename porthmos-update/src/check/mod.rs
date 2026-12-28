@@ -16,29 +16,57 @@ const SIGNATURE_LIMIT: usize = 1024;
 #[cfg(feature = "http")]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// A release newer than the running program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
+    /// Its version.
     pub version: Version,
+    /// When it was released.
     pub released: DateTime<Utc>,
+    /// What changed, as written by the publisher.
     pub notes: String,
+    /// The download for this target.
     pub artifact: Artifact,
 }
 
+/// The answer of a check that succeeded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
+    /// Nothing newer is offered.
     UpToDate,
+    /// A newer version has a build for this target.
     Available(UpdateInfo),
 }
 
+/// Why a check gave no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CheckError {
+    /// The manifest or its signature could not be fetched.
     Fetch(FetchError),
+    /// The signature does not verify.
     Signature(VerifyError),
+    /// The signed manifest is not valid.
     Manifest(ManifestError),
-    WrongFeed { product: String, channel: String },
-    Expired { expires: DateTime<Utc> },
-    NoBuildForTarget { version: Version, target: String },
+    /// The manifest was signed for something else.
+    WrongFeed {
+        /// The product it names.
+        product: String,
+        /// The channel it names.
+        channel: String,
+    },
+    /// The manifest is too old to trust.
+    Expired {
+        /// When it expired.
+        expires: DateTime<Utc>,
+    },
+    /// A newer version exists, but not for this target.
+    NoBuildForTarget {
+        /// That version.
+        version: Version,
+        /// The target asked for.
+        target: String,
+    },
 }
 
 impl fmt::Display for CheckError {
@@ -65,9 +93,13 @@ impl std::error::Error for CheckError {}
 /// What a manifest must be signed for. Use it to check a manifest your own client fetched.
 #[derive(Debug, Clone, Copy)]
 pub struct Expected<'a> {
+    /// Keys allowed to sign the manifest.
     pub trusted: &'a [PublicKey],
+    /// The product id the manifest must name.
     pub product: &'a str,
+    /// The channel the manifest must name.
     pub channel: &'a str,
+    /// The target triple to pick the download for.
     pub target: &'a str,
 }
 
@@ -99,6 +131,7 @@ impl Expected<'_> {
     }
 }
 
+/// Fetches `latest.json` and `latest.json.sig` and checks them.
 #[cfg(feature = "http")]
 pub struct Checker {
     fetcher: Fetcher,
@@ -132,6 +165,7 @@ impl Checker {
         })
     }
 
+    /// Offers a version only if it is newer than `current`; a pre-release is not offered to a stable version.
     pub async fn check(&self, current: &Version) -> Result<Outcome, CheckError> {
         let manifest_bytes = self.fetcher.get(&self.manifest_url, MANIFEST_LIMIT).await.map_err(CheckError::Fetch)?;
         let signature_url = format!("{}.sig", self.manifest_url);
