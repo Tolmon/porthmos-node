@@ -57,9 +57,9 @@ jobs:
           systemctl status porthmos-node --no-pager
           test "$(sudo stat -c '%a %U %G' /run/porthmos-node/node.sock)" = "660 porthmos porthmos"
           # The script goes in on stdin: these users cannot read the checkout.
-          hello() { sudo -u nobody "$@" python3 - /run/porthmos-node/node.sock <scripts/hello.py; }
-          hello -g porthmos
-          if out=$(hello 2>&1); then
+          hello() { sudo setpriv --reuid=nobody --regid="$1" --clear-groups python3 - /run/porthmos-node/node.sock <scripts/hello.py; }
+          hello porthmos
+          if out=$(hello nogroup 2>&1); then
             echo "a user outside the porthmos group reached the Node"
             exit 1
           fi
