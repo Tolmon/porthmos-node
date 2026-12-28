@@ -367,6 +367,17 @@ fn the_package_command_reports_the_gui_file_names() {
 }
 
 #[test]
+fn the_node_is_a_product() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("program"), b"binary").unwrap();
+    std::fs::write(directory.path().join("LICENSE"), b"license").unwrap();
+
+    let message = run(&package_args(&directory, Some("node")), &no_env).unwrap();
+
+    assert!(message.starts_with("wrote porthmos-node-2026.5.0-x86_64-unknown-linux-gnu.tar.gz, "), "{message}");
+}
+
+#[test]
 fn the_package_command_adds_the_icon_given_with_the_icon_flag() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("program"), b"binary").unwrap();
