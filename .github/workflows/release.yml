@@ -1,0 +1,152 @@
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]*"]
+  # Dry runs: a throwaway signing key, nothing published.
+  pull_request:
+    paths: [.github/workflows/release.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # porthmos-release, from Tolmon/porthmos-update
+  RELEASE_TOOL_REV: 3ceefc77c287fbe097a25d34cf09beed68301991
+
+# No build cache anywhere here: what gets signed is built from the tagged source alone.
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          # the oldest runners, so the binaries need no newer glibc than 2.35
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup default stable
+      - run: cargo build --release --locked -p porthmos-node --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/porthmos-node
+          if-no-files-found: error
+
+  package:
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: binaries
+          pattern: binary-*
+      - name: Version, and for a tag that it may be released
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          binary=binaries/binary-x86_64-unknown-linux-gnu/porthmos-node
+          chmod +x "$binary"
+          version=$("$binary" --version | cut -d' ' -f2)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          [ "$GITHUB_REF_TYPE" = tag ] || exit 0
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME, but porthmos-node is at version $version"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "commit $GITHUB_SHA is not on main"
+            exit 1
+          fi
+          passed=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --json conclusion --jq '[.[] | select(.conclusion == "success")] | length')
+          if [ "$passed" -lt 1 ]; then
+            echo "CI has not passed for commit $GITHUB_SHA; wait for it to finish and re-run this job"
+            exit 1
+          fi
+      - run: rustup default stable
+      - run: cargo install --locked --git https://github.com/Tolmon/porthmos-update --rev "$RELEASE_TOOL_REV" porthmos-release
+      - name: Archives and manifest
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            porthmos-release package --product node --target "$target" --version "$VERSION" \
+              --binary "binaries/binary-$target/porthmos-node" --license LICENSE --out dist
+          done
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag=$GITHUB_REF_NAME
+            git fetch --tags --force "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+            git tag -l --format='%(contents)' "$tag" > notes.txt
+          else
+            tag=dry-run
+            echo "dry run" > notes.txt
+          fi
+          porthmos-release manifest --product node --version "$VERSION" \
+            --released "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --notes-file notes.txt \
+            --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag" \
+            --artifacts dist --out latest.json
+      - name: Sign and verify with a throwaway key (dry run)
+        if: github.ref_type != 'tag'
+        run: |
+          pair=$(porthmos-release keygen)
+          PORTHMOS_THROWAWAY_KEY=$(sed -n 's/^private: //p' <<<"$pair")
+          export PORTHMOS_THROWAWAY_KEY
+          porthmos-release sign --key-env PORTHMOS_THROWAWAY_KEY --in latest.json --out latest.json.sig
+          porthmos-release verify --in latest.json --sig latest.json.sig --public-key "$(sed -n 's/^public: //p' <<<"$pair")"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: |
+            dist
+            latest.json*
+            notes.txt
+          if-no-files-found: error
+
+  release:
+    needs: package
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-22.04
+    environment: release
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+      - run: rustup default stable
+      - run: cargo install --locked --git https://github.com/Tolmon/porthmos-update --rev "$RELEASE_TOOL_REV" porthmos-release
+      - name: Sign
+        env:
+          PORTHMOS_SIGNING_KEY: ${{ secrets.PORTHMOS_SIGNING_KEY }}
+        run: porthmos-release sign --key-env PORTHMOS_SIGNING_KEY --in latest.json --out latest.json.sig
+      - name: Verify against the key the updater trusts
+        run: porthmos-release verify --in latest.json --sig latest.json.sig
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          assets=(dist/* latest.json latest.json.sig)
+          flags=(--latest)
+          # a version with a pre-release part is not the latest release
+          [[ $GITHUB_REF_NAME == *-* ]] && flags=(--prerelease --latest=false)
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag --title "porthmos-node ${GITHUB_REF_NAME#v}" --notes-file notes.txt "${flags[@]}"
+          fi

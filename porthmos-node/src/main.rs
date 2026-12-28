@@ -7,6 +7,11 @@ const CONNECTION_LIMIT: Duration = Duration::from_secs(10);
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    // The updater runs a download with --version and rejects any other answer.
+    if std::env::args_os().skip(1).eq(["--version"]) {
+        println!("porthmos-node {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let mut args = std::env::args_os().skip(1);
     let (Some(path), Some(database), None) =
         (args.next().map(PathBuf::from), args.next().map(PathBuf::from), args.next())
