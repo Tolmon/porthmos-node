@@ -10,6 +10,8 @@ rust-version.workspace = true
 
 [dependencies]
 porthmos-api.workspace = true
+porthmos-audit.workspace = true
+chrono.workspace = true
 porthmos-manifest.workspace = true
 porthmos-error.workspace = true
 porthmos-ops.workspace = true
