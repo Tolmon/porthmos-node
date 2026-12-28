@@ -1,4 +1,4 @@
-use std::{fs, path::Path, process::Command as Std, time::Duration};
+use std::{convert::Infallible, fs, path::Path, process::Command as Std, time::Duration};
 
 use porthmos_node::{
     secrets::Secrets,
@@ -26,7 +26,7 @@ fn module(starts: &Path, script: &str) -> Command {
     command
 }
 
-fn start(command: Command, limits: Limits) -> JoinHandle<()> {
+fn start(command: Command, limits: Limits) -> JoinHandle<Infallible> {
     tokio::spawn(async move { supervise("test", command, limits).await })
 }
 
