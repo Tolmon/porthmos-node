@@ -1,13 +1,14 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use porthmos_update::Product;
 use semver::Version;
 
 use crate::{build_manifest, package};
 
 const SUBCOMMANDS: &str = "keygen, package, manifest, sign, verify";
+const DEFAULT_VALID_DAYS: &str = "365";
 
 struct Flags(BTreeMap<String, String>);
 
@@ -78,11 +79,19 @@ fn manifest_command(flags: &Flags) -> Result<String> {
     let released = DateTime::parse_from_rfc3339(flags.required("released")?)
         .context("--released is not an RFC 3339 time")?
         .with_timezone(&Utc);
+    let days = flags.optional("valid-days").unwrap_or(DEFAULT_VALID_DAYS);
+    let expires = days
+        .parse::<u32>()
+        .ok()
+        .filter(|&days| days > 0)
+        .and_then(|days| released.checked_add_signed(TimeDelta::days(days.into())))
+        .ok_or_else(|| anyhow!("--valid-days \"{days}\" is not a usable number of days"))?;
     let notes = String::from_utf8(read_file(flags.required("notes-file")?)?).context("the notes are not UTF-8")?;
     let manifest = build_manifest(
         flags.product()?,
         &version,
         released,
+        expires,
         notes.trim(),
         flags.required("base-url")?,
         Path::new(flags.required("artifacts")?),

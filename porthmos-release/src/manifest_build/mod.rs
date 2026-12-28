@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use porthmos_update::{Artifact, Manifest, Product, sha256_hex_of_file};
+use porthmos_update::{Artifact, Channel, Manifest, Product, sha256_hex_of_file};
 use semver::Version;
 
 const ARCHIVE_SUFFIXES: [&str; 2] = [".tar.gz", ".zip"];
@@ -13,7 +13,8 @@ fn target_of<'a>(file_name: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 pub fn build_manifest(
-    product: Product, version: &Version, released: DateTime<Utc>, notes: &str, base_url: &str, artifacts: &Path,
+    product: Product, version: &Version, released: DateTime<Utc>, expires: DateTime<Utc>, notes: &str, base_url: &str,
+    artifacts: &Path,
 ) -> Result<Manifest> {
     let prefix = format!("{}-{version}-", product.program());
     let base = base_url.trim_end_matches('/');
@@ -40,7 +41,15 @@ pub fn build_manifest(
         bail!("no archives named {prefix}<target>.tar.gz or .zip found in {}", artifacts.display());
     }
 
-    let manifest = Manifest { version: version.clone(), released, notes: notes.to_string(), targets };
+    let manifest = Manifest {
+        version: version.clone(),
+        released,
+        notes: notes.to_string(),
+        product: product.id().to_string(),
+        channel: Channel::of(version).id().to_string(),
+        expires,
+        targets,
+    };
     Manifest::parse(&manifest.to_json()?)
 }
 

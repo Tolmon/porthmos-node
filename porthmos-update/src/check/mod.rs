@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use semver::Version;
 
 use crate::{
-    Artifact, Manifest, Product, PublicKey, VerifyError,
+    Artifact, Channel, Manifest, Product, PublicKey, VerifyError,
     fetch::{FetchError, Fetcher},
     keys, manifest_url_for, running_target, verify,
 };
@@ -32,6 +32,8 @@ pub enum CheckError {
     Fetch(String),
     Signature(VerifyError),
     Manifest(String),
+    WrongFeed { product: String, channel: String },
+    Expired { expires: DateTime<Utc> },
     NoBuildForTarget { version: Version, target: String },
 }
 
@@ -41,6 +43,12 @@ impl fmt::Display for CheckError {
             CheckError::Fetch(text) => write!(f, "couldn't check for updates: {text}"),
             CheckError::Signature(error) => write!(f, "the update information is not signed by a trusted key: {error}"),
             CheckError::Manifest(text) => write!(f, "the update information is not valid: {text}"),
+            CheckError::WrongFeed { product, channel } => {
+                write!(f, "the update information is for {product} ({channel}), not for this program")
+            }
+            CheckError::Expired { expires } => {
+                write!(f, "the update information expired on {}", expires.format("%Y-%m-%d"))
+            }
             CheckError::NoBuildForTarget { version, target } => {
                 write!(f, "version {version} has no build for {target}")
             }
@@ -54,6 +62,8 @@ pub struct Checker {
     fetcher: Fetcher,
     manifest_url: String,
     trusted: Vec<PublicKey>,
+    product: String,
+    channel: String,
     target: String,
 }
 
@@ -62,23 +72,36 @@ fn fetch_failed(error: FetchError) -> CheckError {
 }
 
 impl Checker {
-    pub fn new(manifest_url: &str, trusted: Vec<PublicKey>, target: &str, user_agent: &str) -> anyhow::Result<Checker> {
-        Checker::with_policy(manifest_url, trusted, target, user_agent, true)
+    /// Accepts only a manifest signed for `product` and `channel`.
+    pub fn new(
+        manifest_url: &str, trusted: Vec<PublicKey>, product: &str, channel: &str, target: &str, user_agent: &str,
+    ) -> anyhow::Result<Checker> {
+        Checker::with_policy(manifest_url, trusted, product, channel, target, user_agent, true)
     }
 
     fn with_policy(
-        manifest_url: &str, trusted: Vec<PublicKey>, target: &str, user_agent: &str, https_only: bool,
+        manifest_url: &str, trusted: Vec<PublicKey>, product: &str, channel: &str, target: &str, user_agent: &str,
+        https_only: bool,
     ) -> anyhow::Result<Checker> {
         Ok(Checker {
             fetcher: Fetcher::new(user_agent, REQUEST_TIMEOUT, https_only)?,
             manifest_url: manifest_url.to_string(),
             trusted,
+            product: product.to_string(),
+            channel: channel.to_string(),
             target: target.to_string(),
         })
     }
 
     pub fn release(product: Product, running: &Version, user_agent: &str) -> anyhow::Result<Checker> {
-        Checker::new(&manifest_url_for(product, running), keys::trusted_keys(), running_target(), user_agent)
+        Checker::new(
+            &manifest_url_for(product, running),
+            keys::trusted_keys(),
+            product.id(),
+            Channel::of(running).id(),
+            running_target(),
+            user_agent,
+        )
     }
 
     pub async fn check(&self, current: &Version) -> Result<Outcome, CheckError> {
@@ -90,6 +113,13 @@ impl Checker {
         verify(&self.trusted, &manifest_bytes, &signature).map_err(CheckError::Signature)?;
 
         let manifest = Manifest::parse(&manifest_bytes).map_err(|error| CheckError::Manifest(error.to_string()))?;
+        if manifest.product != self.product || manifest.channel != self.channel {
+            return Err(CheckError::WrongFeed { product: manifest.product, channel: manifest.channel });
+        }
+        // Before the version: a replayed old manifest must not read as "up to date".
+        if manifest.expires <= Utc::now() {
+            return Err(CheckError::Expired { expires: manifest.expires });
+        }
         if !manifest.supersedes(current) {
             return Ok(Outcome::UpToDate);
         }

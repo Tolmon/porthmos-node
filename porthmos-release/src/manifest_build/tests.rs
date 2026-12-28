@@ -9,6 +9,10 @@ fn released() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 11, 2, 10, 0, 0).unwrap()
 }
 
+fn expires() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2027, 11, 2, 10, 0, 0).unwrap()
+}
+
 fn artifacts(files: &[(&str, &[u8])]) -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
     for (name, bytes) in files {
@@ -18,7 +22,7 @@ fn artifacts(files: &[(&str, &[u8])]) -> tempfile::TempDir {
 }
 
 fn build(version: &Version, base: &str, directory: &tempfile::TempDir) -> Result<Manifest> {
-    build_manifest(Product::Gui, version, released(), "notes", base, directory.path())
+    build_manifest(Product::Gui, version, released(), expires(), "notes", base, directory.path())
 }
 
 #[test]
@@ -155,7 +159,8 @@ fn a_gui_manifest_lists_only_gui_archives() {
     ]);
     let version: Version = "2026.5.0".parse().unwrap();
 
-    let manifest = build_manifest(Product::Gui, &version, released(), "notes", BASE, directory.path()).unwrap();
+    let manifest =
+        build_manifest(Product::Gui, &version, released(), expires(), "notes", BASE, directory.path()).unwrap();
 
     assert_eq!(manifest.targets.keys().collect::<Vec<_>>(), ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]);
     assert_eq!(
@@ -170,8 +175,9 @@ fn a_folder_that_only_holds_archives_of_another_program_is_refused() {
     let directory = artifacts(&[("porthmos-2026.5.0-x86_64-unknown-linux-gnu.tar.gz", b"other program")]);
     let version: Version = "2026.5.0".parse().unwrap();
 
-    let message =
-        build_manifest(Product::Gui, &version, released(), "notes", BASE, directory.path()).unwrap_err().to_string();
+    let message = build_manifest(Product::Gui, &version, released(), expires(), "notes", BASE, directory.path())
+        .unwrap_err()
+        .to_string();
 
     assert!(message.contains("porthmos-gui-2026.5.0-"), "{message}");
 }
@@ -185,8 +191,22 @@ fn the_windows_installer_is_never_offered_to_the_updater() {
         ("porthmos-gui-setup.exe", b"installer"),
     ]);
 
-    let manifest = build_manifest(Product::Gui, &version, released(), "notes", BASE, directory.path()).unwrap();
+    let manifest =
+        build_manifest(Product::Gui, &version, released(), expires(), "notes", BASE, directory.path()).unwrap();
 
     let targets: Vec<&str> = manifest.targets.keys().map(String::as_str).collect();
     assert_eq!(targets, ["x86_64-pc-windows-msvc"]);
+}
+
+#[test]
+fn the_manifest_names_its_product_its_versions_channel_and_its_expiry() {
+    for (version, channel) in [("0.4.0", "stable"), ("0.4.0-dev.1", "preview")] {
+        let name = format!("porthmos-gui-{version}-aarch64-apple-darwin.tar.gz");
+        let directory = artifacts(&[(&name, b"x")]);
+
+        let manifest = build(&version.parse().unwrap(), BASE, &directory).unwrap();
+
+        assert_eq!((manifest.product.as_str(), manifest.channel.as_str()), ("gui", channel));
+        assert_eq!(manifest.expires, expires());
+    }
 }

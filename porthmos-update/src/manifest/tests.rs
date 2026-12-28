@@ -14,6 +14,9 @@ fn sample() -> Manifest {
     Manifest {
         version: Version::new(0, 4, 0),
         released: Utc.with_ymd_and_hms(2026, 11, 2, 10, 0, 0).unwrap(),
+        product: "gui".to_string(),
+        channel: "stable".to_string(),
+        expires: Utc.with_ymd_and_hms(2027, 11, 2, 10, 0, 0).unwrap(),
         notes: "short plain-text summary".to_string(),
         targets: BTreeMap::from([("x86_64-unknown-linux-gnu".to_string(), artifact())]),
     }
@@ -51,10 +54,23 @@ fn the_json_is_stable_and_ends_with_a_newline() {
 #[test]
 fn an_unknown_field_is_ignored() {
     let bytes = json_with(|value| {
-        value["channel"] = serde_json::json!("stable");
+        value["mirror"] = serde_json::json!("eu");
     });
 
     assert_eq!(Manifest::parse(&bytes).unwrap(), sample());
+}
+
+#[test]
+fn a_manifest_without_a_product_channel_or_expiry_is_rejected() {
+    for field in ["product", "channel", "expires"] {
+        let bytes = json_with(|value| {
+            value.as_object_mut().unwrap().remove(field);
+        });
+
+        let message = rejection_of(&bytes);
+
+        assert!(message.contains(field), "{field}: {message}");
+    }
 }
 
 #[test]

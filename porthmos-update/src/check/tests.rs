@@ -26,6 +26,9 @@ fn manifest(version: &str, target: &str) -> Manifest {
     Manifest {
         version: version.parse().unwrap(),
         released: Utc.with_ymd_and_hms(2026, 11, 2, 10, 0, 0).unwrap(),
+        product: "gui".to_string(),
+        channel: "stable".to_string(),
+        expires: Utc.with_ymd_and_hms(2999, 1, 1, 0, 0, 0).unwrap(),
         notes: "what changed".to_string(),
         targets: BTreeMap::from([(target.to_string(), artifact())]),
     }
@@ -63,6 +66,8 @@ fn checker_for(server: &TestServer, trusted_public_key: &str) -> Checker {
     Checker::with_policy(
         &server.url("/latest.json"),
         vec![parse_public_key(trusted_public_key).unwrap()],
+        "gui",
+        "stable",
         TARGET,
         "porthmos-gui/9.9.9",
         false,
@@ -263,6 +268,8 @@ async fn the_production_checker_refuses_plain_http_without_connecting() {
     let checker = Checker::new(
         &server.url("/latest.json"),
         vec![parse_public_key(&release.public).unwrap()],
+        "gui",
+        "stable",
         TARGET,
         "porthmos-gui/9.9.9",
     )
@@ -272,4 +279,35 @@ async fn the_production_checker_refuses_plain_http_without_connecting() {
 
     assert!(matches!(&result, Err(CheckError::Fetch(text)) if text.contains("https")), "{result:?}");
     assert_eq!(server.request_count(), 0);
+}
+
+async fn check_edited(current: &str, edit: impl FnOnce(&mut Manifest)) -> Result<Outcome, CheckError> {
+    let mut edited = manifest("0.5.0", TARGET);
+    edit(&mut edited);
+    check(&release_of(edited.to_json().unwrap()), current).await
+}
+
+#[tokio::test]
+async fn a_signed_manifest_of_another_product_is_rejected() {
+    let result = check_edited("0.4.0", |manifest| manifest.product = "cli".to_string()).await;
+
+    assert_eq!(result, Err(CheckError::WrongFeed { product: "cli".to_string(), channel: "stable".to_string() }));
+}
+
+#[tokio::test]
+async fn a_signed_manifest_of_another_channel_is_rejected() {
+    let result = check_edited("0.4.0", |manifest| manifest.channel = "preview".to_string()).await;
+
+    assert_eq!(result, Err(CheckError::WrongFeed { product: "gui".to_string(), channel: "preview".to_string() }));
+}
+
+#[tokio::test]
+async fn an_expired_manifest_is_rejected_even_when_it_offers_nothing_newer() {
+    let expires = Utc.with_ymd_and_hms(2000, 1, 1, 0, 0, 0).unwrap();
+
+    for current in ["0.4.0", "0.5.0"] {
+        let result = check_edited(current, |manifest| manifest.expires = expires).await;
+
+        assert_eq!(result, Err(CheckError::Expired { expires }), "{current}");
+    }
 }
