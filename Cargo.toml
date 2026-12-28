@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["porthmos-*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "PolyForm-Noncommercial-1.0.0"
+publish = false
+repository = "https://github.com/Tolmon/porthmos-node"
+
+[workspace.dependencies]
+porthmos-api = { git = "https://github.com/Tolmon/porthmos-common", tag = "v0.7.0" }
+porthmos-error = { git = "https://github.com/Tolmon/porthmos-common", tag = "v0.7.0" }
+porthmos-ops = { git = "https://github.com/Tolmon/porthmos-common", tag = "v0.7.0" }
+nix = { version = "0.31", default-features = false, features = ["fs", "user"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

@@ -1,0 +1,32 @@
+[package]
+name = "porthmos-node"
+description = "The server the Porthmos desktop app talks to"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+porthmos-api.workspace = true
+porthmos-error.workspace = true
+porthmos-ops.workspace = true
+nix.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+
+[package.metadata.deb]
+maintainer = "Giannis Smyrnis <Tolmon@users.noreply.github.com>"
+copyright = "2026 Smyrnis Giannis"
+license-file = ["../LICENSE", "0"]
+section = "admin"
+depends = "$auto, systemd"
+maintainer-scripts = "debian/"
+systemd-units = { enable = true }
+assets = [
+    ["target/release/porthmos-node", "usr/bin/", "755"],
+]

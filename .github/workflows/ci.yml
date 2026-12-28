@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main, development]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces its running checks. Runs on a branch are all kept.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - name: Dependency boundaries
+        run: |
+          # the Node depends on no desktop crate and no UI toolkit
+          tree=$(cargo tree --locked --workspace -e normal,build)
+          if grep -qE 'Tolmon/porthmos(\.git)?[?#)]|porthmos-(core|gui|ui|broker|term|agent|provider|kernel|feature|highlight|transfers)|iced' <<<"$tree"; then
+            echo "porthmos-node must not depend on a desktop or UI crate"
+            exit 1
+          fi
+
+  package:
+    # Does the .deb install, and does the hardened service answer and keep others out?
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+      - run: cargo deb --locked -p porthmos-node
+      - run: sudo apt-get install -y ./target/debian/*.deb
+      - name: The installed service answers Hello, to its own group only
+        run: |
+          sleep 2
+          systemctl status porthmos-node --no-pager
+          test "$(sudo stat -c '%a %U %G' /run/porthmos-node/node.sock)" = "660 porthmos porthmos"
+          sudo python3 scripts/hello.py /run/porthmos-node/node.sock
+          if sudo -u nobody python3 scripts/hello.py /run/porthmos-node/node.sock; then
+            echo "a user outside the porthmos group reached the Node"
+            exit 1
+          fi
+      - if: failure()
+        run: sudo journalctl -u porthmos-node --no-pager
+
+  msrv:
+    # The oldest Rust the Node builds with.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo check --locked --workspace --all-targets
+
+  deny:
+    # Known vulnerabilities, licences and crate sources (deny.toml).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2.1.5
+        with:
+          arguments: --all-features --locked
+
+  ci:
+    # The one check to require. A skipped job passes; a failed or cancelled one does not.
+    if: always()
+    needs: [test, package, msrv, deny]
+    runs-on: ubuntu-latest
+    steps:
+      # Only success or skipped pass: a job no runner picked up reports neither failure nor cancelled.
+      - env:
+          RESULTS: ${{ join(needs.*.result, ',') }}
+        run: |
+          echo "$RESULTS"
+          ! tr ',' '\n' <<<"$RESULTS" | grep -qvxE 'success|skipped'
