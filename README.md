@@ -11,13 +11,13 @@ A release is announced by `latest.json`, signed in `latest.json.sig`. Besides th
 Depend on the library by tag:
 
 ```toml
-porthmos-update = { git = "https://github.com/Tolmon/porthmos-update", tag = "v0.1.0" }
+porthmos-update = { git = "https://github.com/Tolmon/porthmos-update", tag = "v0.2.1" }
 ```
 
 Install the release tool from the same tag:
 
 ```sh
-cargo install --locked --git https://github.com/Tolmon/porthmos-update --tag v0.1.0 porthmos-release
+cargo install --locked --git https://github.com/Tolmon/porthmos-update --tag v0.2.1 porthmos-release
 ```
 
 To work on it together with the desktop, run `scripts/link-update.sh <path-to-this-checkout>` in the desktop repository.
