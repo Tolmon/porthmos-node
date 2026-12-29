@@ -1,7 +1,8 @@
 //! Facts that modules announce, such as that a service stopped, so that none of them has to call another.
 //!
-//! A module writes an event as one JSON line on its stdout and reads the others' on its stdin. The supervisor
-//! stamps who sent it and passes it to every other module; the Node's own parts subscribe to the `Bus`.
+//! A module writes an event as one JSON line on its stdout and reads the others' on its stdin, both its
+//! connection to the Node. The supervisor stamps who sent it and passes it to every other module; the Node's
+//! own parts subscribe to the `Bus`.
 //! A subscriber that falls more than `CAPACITY` events behind loses the oldest. For clients, the `Bus` also
 //! keeps the newest events in memory, numbered; a restart forgets them.
 

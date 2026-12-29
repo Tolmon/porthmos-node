@@ -1,174 +1,114 @@
-use std::{convert::Infallible, fs, path::Path, process::Command as Std, time::Duration};
+//! The Node's side: a fake module answers on the socket systemd would hold.
+
+use std::{convert::Infallible, path::Path, time::Duration};
 
 use porthmos_node::{
-    bus,
-    secrets::Secrets,
-    supervisor::{Limits, run_module, supervise},
+    bus::{self, Event},
+    supervisor::{Limits, supervise},
 };
 use tokio::{
-    process::Command,
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    sync::broadcast::Receiver,
     task::JoinHandle,
-    time::{Instant, sleep},
+    time::{Instant, timeout},
 };
 
-/// Long enough that a busy machine does not look like a hang, for the shell modules that beat every 50 ms.
 const LIMITS: Limits = Limits {
     silence: Duration::from_secs(1),
     first_delay: Duration::from_millis(50),
     max_delay: Duration::from_secs(5),
 };
 
-const HEALTHY: &str = "while :; do echo; sleep 0.05; done";
-
-/// A shell module that first notes its process id in `starts`, one line per start.
-fn module(starts: &Path, script: &str) -> Command {
-    let mut command = Command::new("sh");
-    command.args(["-c", &format!("echo $$ >> '{}'; {script}", starts.display())]);
-    command
+fn start(socket: &Path) -> (JoinHandle<Infallible>, Receiver<Event>, bus::Bus) {
+    let bus = bus::new();
+    let events = bus.subscribe();
+    let (socket, to) = (socket.to_owned(), bus.clone());
+    (tokio::spawn(supervise("test", socket, LIMITS, to)), events, bus)
 }
 
-fn start(command: Command, folder: &Path, limits: Limits) -> JoinHandle<Infallible> {
-    let folder = folder.to_owned();
-    tokio::spawn(async move { supervise("test", command, folder, limits, bus::new()).await })
+async fn accept(module: &UnixListener) -> UnixStream {
+    timeout(Duration::from_secs(20), module.accept()).await.unwrap().unwrap().0
 }
 
-fn pids(starts: &Path) -> Vec<String> {
-    fs::read_to_string(starts).unwrap_or_default().lines().map(str::to_owned).collect()
+async fn next(events: &mut Receiver<Event>) -> (String, String, String) {
+    let event = timeout(Duration::from_secs(20), events.recv()).await.unwrap().unwrap();
+    (event.source, event.kind, event.about)
 }
 
-/// The process ids of at least `count` starts.
-async fn started(starts: &Path, count: usize) -> Vec<String> {
-    let end = Instant::now() + Duration::from_secs(20);
-    loop {
-        let found = pids(starts);
-        if found.len() >= count {
-            return found;
-        }
-        assert!(Instant::now() < end, "only {} of {count} starts", found.len());
-        sleep(Duration::from_millis(10)).await;
-    }
-}
-
-fn alive(pid: &str) -> bool {
-    Path::new("/proc").join(pid).exists()
+fn owned(source: &str, kind: &str, about: &str) -> (String, String, String) {
+    (source.into(), kind.into(), about.into())
 }
 
 #[tokio::test]
-async fn a_killed_module_restarts_and_the_other_keeps_running() {
+async fn events_pass_both_ways_under_the_modules_name() {
     let dir = tempfile::tempdir().unwrap();
-    let (first, second) = (dir.path().join("first"), dir.path().join("second"));
-    let _modules =
-        (start(module(&first, HEALTHY), dir.path(), LIMITS), start(module(&second, HEALTHY), dir.path(), LIMITS));
-    let victim = started(&first, 1).await.remove(0);
-    let neighbour = started(&second, 1).await.remove(0);
+    let socket = dir.path().join("module.sock");
+    let module = UnixListener::bind(&socket).unwrap();
+    let (_node, mut events, bus) = start(&socket);
+    let mut stream = BufReader::new(accept(&module).await);
 
-    assert!(Std::new("kill").args(["-9", &victim]).status().unwrap().success());
+    stream.write_all(b"not an event\n{\"source\":\"node\",\"kind\":\"a.b\",\"about\":\"c\"}\n").await.unwrap();
+    assert_eq!(next(&mut events).await, owned("test", "a.b", "c"));
+    assert_eq!(next_from(&mut events, &bus).await, "node");
 
-    assert_ne!(started(&first, 2).await[1], victim);
-    // Longer than the silence limit: a module that beats is left alone.
-    sleep(LIMITS.silence * 2).await;
-    assert!(alive(&neighbour));
-    assert_eq!(pids(&second), [neighbour]);
-    assert_eq!(pids(&first).len(), 2);
+    let mut line = String::new();
+    timeout(Duration::from_secs(20), stream.read_line(&mut line)).await.unwrap().unwrap();
+    // Its own event is not sent back to it.
+    assert!(line.contains("d.e"), "{line}");
+}
+
+/// Publishes an event of another source and returns the source it arrives under.
+async fn next_from(events: &mut Receiver<Event>, bus: &bus::Bus) -> String {
+    bus.send(Event { source: "node".into(), kind: "d.e".into(), about: String::new() }).unwrap();
+    next(events).await.0
 }
 
 #[tokio::test]
-async fn a_crashing_module_is_restarted_with_growing_pauses() {
+async fn a_module_that_closes_or_goes_silent_is_reported_and_connected_to_again() {
     let dir = tempfile::tempdir().unwrap();
-    let (broken, healthy) = (dir.path().join("broken"), dir.path().join("healthy"));
+    let socket = dir.path().join("module.sock");
+    let module = UnixListener::bind(&socket).unwrap();
+    let (_node, mut events, _bus) = start(&socket);
+
+    let mut first = accept(&module).await;
+    first.write_all(b"\n").await.unwrap();
+    drop(first);
+    assert_eq!(next(&mut events).await, owned("test", "module.stopped", "closed its connection"));
+
+    let mut second = accept(&module).await;
+    second.write_all(b"\n").await.unwrap();
+    assert_eq!(next(&mut events).await, owned("test", "module.stopped", "went silent"));
+
+    accept(&module).await;
+}
+
+#[tokio::test]
+async fn a_module_that_never_says_anything_is_retried_with_growing_pauses_and_not_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("module.sock");
+    let module = UnixListener::bind(&socket).unwrap();
     let began = Instant::now();
-    let _modules =
-        (start(module(&broken, "exit 1"), dir.path(), LIMITS), start(module(&healthy, HEALTHY), dir.path(), LIMITS));
+    let (_node, mut events, _bus) = start(&socket);
 
-    started(&broken, 5).await;
+    for _ in 0..5 {
+        drop(accept(&module).await);
+    }
 
-    // The pauses before the fifth start are 50, 100, 200 and 400 ms.
+    // The pauses before the fifth connection are 50, 100, 200 and 400 ms.
     assert!(began.elapsed() >= Duration::from_millis(750), "{:?}", began.elapsed());
-    assert_eq!(pids(&healthy).len(), 1);
+    assert!(events.try_recv().is_err());
 }
 
 #[tokio::test]
-async fn a_silent_module_is_killed_and_restarted() {
+async fn an_endless_line_ends_the_connection() {
     let dir = tempfile::tempdir().unwrap();
-    let (hung, healthy) = (dir.path().join("hung"), dir.path().join("healthy"));
-    // `exec`, so the process that hangs is the one the supervisor started.
-    let _modules = (
-        start(module(&hung, "echo; exec sleep 600"), dir.path(), LIMITS),
-        start(module(&healthy, HEALTHY), dir.path(), LIMITS),
-    );
-    let first = started(&hung, 1).await.remove(0);
+    let socket = dir.path().join("module.sock");
+    let module = UnixListener::bind(&socket).unwrap();
+    let (_node, mut events, _bus) = start(&socket);
 
-    started(&hung, 2).await;
+    let mut stream = accept(&module).await;
+    stream.write_all(&[b'x'; 2000]).await.unwrap();
 
-    assert!(!alive(&first));
-    assert_eq!(pids(&healthy).len(), 1);
-}
-
-#[tokio::test]
-async fn a_module_gets_no_environment_and_no_open_file_of_the_secret_store() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = dir.path().join("node");
-    fs::DirBuilder::new().create(&store).unwrap();
-    fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let log = porthmos_audit::AuditLog::open(&store.join("audit.jsonl"), chrono::Utc::now).unwrap();
-    let _secrets = Secrets::open(&store.join("node.db"), log).unwrap();
-    let (starts, seen) = (dir.path().join("starts"), dir.path().join("seen"));
-    let script = format!("echo \"home=$HOME\" > '{}'; {HEALTHY}", seen.display());
-    let mut command = module(&starts, &script);
-    command.env("HOME", "/somewhere");
-    let _module = start(command, dir.path(), LIMITS);
-    let pid = started(&starts, 1).await.remove(0);
-
-    let end = Instant::now() + Duration::from_secs(20);
-    while !fs::read_to_string(&seen).unwrap_or_default().ends_with('\n') {
-        assert!(Instant::now() < end);
-        sleep(Duration::from_millis(10)).await;
-    }
-
-    assert_eq!(fs::read_to_string(&seen).unwrap(), "home=\n");
-    let open: Vec<_> = fs::read_dir(format!("/proc/{pid}/fd"))
-        .unwrap()
-        .filter_map(|fd| fs::read_link(fd.unwrap().path()).ok())
-        .collect();
-    assert!(!open.is_empty());
-    assert!(open.iter().all(|path| !path.starts_with(&store)), "{open:?}");
-}
-
-/// Not a test of its own: the module process of the test below, built on `run_module` like a real one.
-#[tokio::test]
-async fn module_process() {
-    let args: Vec<String> = std::env::args().collect();
-    let [.., starts, behaviour] = args.as_slice() else { return };
-    if behaviour != "healthy" && behaviour != "stuck" {
-        return;
-    }
-    let mut file = fs::OpenOptions::new().append(true).create(true).open(starts).unwrap();
-    std::io::Write::write_all(&mut file, format!("{}\n", std::process::id()).as_bytes()).unwrap();
-    run_module(async {
-        if behaviour == "stuck" {
-            // Blocks the module's thread, as a deadlock or an endless loop would.
-            std::thread::sleep(Duration::from_secs(600));
-        }
-        std::future::pending::<()>().await
-    })
-    .await
-}
-
-#[tokio::test]
-async fn a_module_with_a_stuck_thread_is_restarted_and_a_healthy_one_is_not() {
-    let dir = tempfile::tempdir().unwrap();
-    let (stuck, healthy) = (dir.path().join("stuck"), dir.path().join("healthy"));
-    let limits = Limits { silence: Duration::from_secs(3), ..LIMITS };
-    let process = |starts: &Path, behaviour: &str| {
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command.args(["--exact", "module_process", "--nocapture"]).arg(starts).arg(behaviour);
-        command
-    };
-    let _modules =
-        (start(process(&stuck, "stuck"), dir.path(), limits), start(process(&healthy, "healthy"), dir.path(), limits));
-
-    started(&stuck, 2).await;
-
-    sleep(limits.silence).await;
-    assert_eq!(pids(&healthy).len(), 1);
+    assert_eq!(next(&mut events).await, owned("test", "module.stopped", "sent too long a line"));
 }

@@ -40,7 +40,7 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RemoveIPC=yes
 SystemCallArchitectures=native
-# @sandbox is what shuts modules in; not every systemd counts it as part of @system-service.
+# @sandbox is how the Node asks at start whether modules can be shut in; not every systemd counts it as part of @system-service.
 SystemCallFilter=@system-service @sandbox
 SystemCallFilter=~@privileged @resources
 MemoryMax=128M
