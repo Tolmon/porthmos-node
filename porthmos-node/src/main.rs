@@ -31,6 +31,10 @@ async fn main() -> ExitCode {
         eprintln!("usage: porthmos-node <socket path> <database path> | bridge [socket path]");
         return ExitCode::from(2);
     };
+    if let Err(error) = porthmos_node::check_kernel() {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
     // Bound first: a second Node is refused before it can touch the database of the running one.
     let listener = match porthmos_node::bind(&path) {
         Ok(listener) => listener,

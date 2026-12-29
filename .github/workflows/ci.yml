@@ -108,6 +108,58 @@ jobs:
       - if: failure()
         run: sudo journalctl -u porthmos-node --no-pager
 
+  distro-build:
+    # Built on the oldest runner, as releases are, so it runs on every distribution under test.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+      - name: The package and the sandbox test
+        run: |
+          mkdir out
+          cargo deb --locked -p porthmos-node
+          cp target/debian/*.deb out/node.deb
+          test=$(cargo test --locked -p porthmos-node --test sandbox --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "sandbox") | .executable // empty')
+          cp "$test" out/sandbox-test
+      - uses: actions/upload-artifact@v7
+        with:
+          name: distro-build
+          path: out
+          if-no-files-found: error
+
+  distro:
+    # Each distribution's own kernel, in a VM: a container would share the runner's.
+    # ubuntu-24.04 is the other side: too old a kernel, which the Node must refuse.
+    needs: distro-build
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [debian-13, ubuntu-26.04, ubuntu-24.04]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: distro-build
+          path: out
+      - name: KVM and QEMU
+        run: |
+          sudo chmod 666 /dev/kvm
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends qemu-system-x86 qemu-utils genisoimage
+      - name: Install the package on ${{ matrix.distro }}
+        timeout-minutes: 15
+        run: |
+          chmod +x out/sandbox-test
+          scripts/vm-check.sh ${{ matrix.distro }} out/node.deb out/sandbox-test
+
   msrv:
     # The oldest Rust the Node builds with.
     runs-on: ubuntu-latest
@@ -131,7 +183,7 @@ jobs:
   ci:
     # The one check to require. A skipped job passes; a failed or cancelled one does not.
     if: always()
-    needs: [test, package, msrv, deny]
+    needs: [test, package, distro-build, distro, msrv, deny]
     runs-on: ubuntu-latest
     steps:
       # Only success or skipped pass: a job no runner picked up reports neither failure nor cancelled.

@@ -9,8 +9,8 @@
 use std::{collections::BTreeMap, io, path::Path, thread};
 
 use landlock::{
-    ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
-    Scope, path_beneath_rules,
+    ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreated,
+    RulesetCreatedAttr, RulesetError, Scope, path_beneath_rules,
 };
 use nix::libc;
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
@@ -18,6 +18,16 @@ use tokio::{
     process::{Child, Command},
     runtime::Handle,
 };
+
+/// Fails where no module could be confined, so an older kernel is refused at start rather than sandboxed
+/// less. Asks the kernel what it can do, not its version, and restricts nothing.
+pub fn check_kernel() -> io::Result<()> {
+    rules().map(drop).map_err(|error| {
+        io::Error::other(format!(
+            "porthmos-node needs Linux 6.12 or later with Landlock enabled, as in Debian 13 and Ubuntu 26.04: {error}"
+        ))
+    })
+}
 
 /// Spawns `command` confined to `folder`, or not at all.
 pub(crate) fn spawn(command: &mut Command, folder: &Path) -> io::Result<Child> {
@@ -34,23 +44,18 @@ pub(crate) fn spawn(command: &mut Command, folder: &Path) -> io::Result<Child> {
     })
 }
 
+/// The file rights the sandbox decides on, truncating included.
+const FILES: ABI = ABI::V3;
+
 fn confine_files(program: &Path, folder: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // The oldest kernel rules that also stop truncating a file outside; without them no module starts.
-    let files = ABI::V3;
     let read = AccessFs::ReadFile | AccessFs::ReadDir;
     let run = read | AccessFs::Execute;
-    let own = AccessFs::from_all(files)
+    let own = AccessFs::from_all(FILES)
         & !(AccessFs::Execute | AccessFs::MakeSock | AccessFs::MakeFifo | AccessFs::MakeChar | AccessFs::MakeBlock);
     // A bare name is looked up on PATH, and has to be under /usr.
     let program = program.is_absolute().then_some(program);
-    Ruleset::default()
-        .set_compatibility(CompatLevel::HardRequirement)
-        .handle_access(AccessFs::from_all(files))?
-        // shortcut: before Linux 6.12 a module can still signal the Node and other modules; require it once
-        // no supported distribution has an older kernel.
+    rules()?
         .set_compatibility(CompatLevel::BestEffort)
-        .scope(Scope::Signal)?
-        .create()?
         .add_rule(PathBeneath::new(PathFd::new(folder)?, own))?
         // These skip a path that is not there.
         .add_rules(path_beneath_rules(["/usr"].map(Path::new).into_iter().chain(program), run))?
@@ -58,6 +63,16 @@ fn confine_files(program: &Path, folder: &Path) -> Result<(), Box<dyn std::error
         .add_rules(path_beneath_rules(["/dev/null"], AccessFs::ReadFile | AccessFs::WriteFile))?
         .restrict_self()?;
     Ok(())
+}
+
+/// What every module is held to; a kernel that cannot do all of it gets an error.
+fn rules() -> Result<RulesetCreated, RulesetError> {
+    Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_all(FILES))?
+        // A module signals neither the Node nor another module. This is what needs Linux 6.12.
+        .scope(Scope::Signal)?
+        .create()
 }
 
 /// Refuses what Landlock does not cover.

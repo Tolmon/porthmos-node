@@ -12,6 +12,8 @@ pub mod secrets;
 pub mod store;
 pub mod supervisor;
 
+pub use sandbox::check_kernel;
+
 use std::{
     fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
