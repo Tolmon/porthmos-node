@@ -81,7 +81,7 @@ impl Secrets {
 
     /// Stores `value` as a new version of the secret and returns that version. Versions are never reused,
     /// so a changed number always means a changed secret. Earlier versions stay until the secret is deleted.
-    pub fn set(&mut self, reference: &str, value: &[u8], by: &Subject) -> Result<u64, Error> {
+    pub fn set(&self, reference: &str, value: &[u8], by: &Subject) -> Result<u64, Error> {
         check(reference)?;
         let mut nonce = [0; 24];
         getrandom::fill(&mut nonce).map_err(failed)?;
@@ -110,9 +110,20 @@ impl Secrets {
         Ok(version as u64)
     }
 
+    /// What a module's engine gets instead of the store: it reads the secrets listed here and no others, and
+    /// writes nothing. It is the only way to read a value. An entry is a whole reference, never a pattern, and
+    /// covers every version of that secret.
+    ///
+    /// shortcut: this limits an engine that is handed only the reader; other code in this process can open the
+    /// store. A module's own process is kept from the key by `sandbox` and is sent no secret yet.
+    pub fn reader(self: &Arc<Self>, granted: &[&str]) -> Result<SecretReader, Error> {
+        granted.iter().try_for_each(|reference| check(reference))?;
+        let granted = granted.iter().map(|&reference| reference.to_owned()).collect();
+        Ok(SecretReader { secrets: self.clone(), granted })
+    }
+
     /// The value of `version`, or of the newest one.
-    pub fn get(&self, reference: &str, version: Option<u64>) -> Result<SecretValue, Error> {
-        check(reference)?;
+    fn get(&self, reference: &str, version: Option<u64>) -> Result<SecretValue, Error> {
         let version = version.map(|version| i64::try_from(version).map_err(|_| not_found())).transpose()?;
         let (version, nonce, sealed): (i64, Vec<u8>, Vec<u8>) = self
             .lock()
@@ -134,12 +145,30 @@ impl Secrets {
     }
 
     /// Removes every version of the secret.
-    pub fn delete(&mut self, reference: &str) -> Result<(), Error> {
+    pub fn delete(&self, reference: &str) -> Result<(), Error> {
         check(reference)?;
         match self.lock().execute("DELETE FROM secret WHERE path = ?1", [reference]).map_err(failed)? {
             0 => Err(not_found()),
             _ => Ok(()),
         }
+    }
+}
+
+/// Reading for one module, limited to what it was granted; see `Secrets::reader`.
+#[derive(Debug)]
+pub struct SecretReader {
+    secrets: Arc<Secrets>,
+    granted: Vec<String>,
+}
+
+impl SecretReader {
+    /// The value of `version`, or of the newest one.
+    pub fn get(&self, reference: &str, version: Option<u64>) -> Result<SecretValue, Error> {
+        check(reference)?;
+        if !self.granted.iter().any(|granted| granted == reference) {
+            return Err(Error::new("node.secret_not_granted"));
+        }
+        self.secrets.get(reference, version)
     }
 }
 
