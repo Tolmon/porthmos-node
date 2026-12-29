@@ -1,7 +1,7 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use porthmos_audit::AuditLog;
-use porthmos_node::{CONNECTION_LIMIT, bridge, secrets::Secrets};
+use porthmos_node::{CONNECTION_LIMIT, bridge, bus, secrets::Secrets};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -60,5 +60,6 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    porthmos_node::serve(listener, CONNECTION_LIMIT, secrets.database(), log).await
+    // Nothing publishes yet: there are no modules.
+    porthmos_node::serve(listener, CONNECTION_LIMIT, secrets.database(), log, bus::new()).await
 }

@@ -22,8 +22,9 @@ use std::{
     time::Duration,
 };
 
+use bus::Bus;
 use nix::unistd::{Uid, User};
-use porthmos_api::{API_VERSIONS, Hello, MAX_MESSAGE_BYTES, Message, decode, encode, negotiate};
+use porthmos_api::{API_VERSIONS, EVENTS_CAPABILITY, Hello, MAX_MESSAGE_BYTES, Message, decode, encode, negotiate};
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
 use porthmos_ops::{Subject, SubjectKind};
@@ -34,7 +35,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::Semaphore,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 
 /// The longest the service lets a connection stay open.
@@ -43,6 +44,8 @@ pub const CONNECTION_LIMIT: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 64;
 /// How long a peer that does not read may hold up our `refused`.
 const REFUSAL_LIMIT: Duration = Duration::from_secs(1);
+/// Left of a connection when a waiting read is answered, to get the answer out.
+const ANSWER_MARGIN: Duration = Duration::from_secs(1);
 
 /// Listens at `path`, open to our own user and group only. The directory must be ours and closed to others,
 /// so nobody can connect before the mode is set, or swap the socket afterwards.
@@ -68,18 +71,20 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
 }
 
 /// Accepts connections for ever.
-pub async fn serve<T>(listener: UnixListener, limit: Duration, db: Arc<Mutex<Connection>>, log: AuditLog) -> T {
+pub async fn serve<T>(
+    listener: UnixListener, limit: Duration, db: Arc<Mutex<Connection>>, log: AuditLog, bus: Bus,
+) -> T {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let log = Refusals::new(log);
     loop {
         let slot = slots.clone().acquire_owned().await.expect("the semaphore is never closed");
         match listener.accept().await {
             Ok((stream, _)) => {
-                let (db, log) = (db.clone(), log.clone());
+                let (db, log, bus) = (db.clone(), log.clone(), bus.clone());
                 tokio::spawn(async move {
                     let uid = stream.peer_cred().map(|peer| peer.uid()).ok();
                     // Only the code: the rest of an error can repeat what the peer sent.
-                    if let Err(error) = handle(stream, limit, &db, &log).await {
+                    if let Err(error) = handle(stream, limit, &db, &log, &bus).await {
                         eprintln!("refused uid {uid:?}: {}", error.code);
                     }
                     drop(slot);
@@ -95,12 +100,16 @@ pub async fn serve<T>(listener: UnixListener, limit: Duration, db: Arc<Mutex<Con
 
 /// Serves one connection, which lasts at most `limit`. A peer we refuse is told the code before the close.
 /// A refused request, claim or unknown peer is audited, as far as `log` allows one peer.
+/// A successful read of events is not audited: a desktop asks every few seconds and would bury the log.
 /// shortcut: one deadline for the whole connection; needs idle and per-message limits once there are operations.
-pub async fn handle(stream: UnixStream, limit: Duration, db: &Mutex<Connection>, log: &Refusals) -> Result<(), Error> {
+pub async fn handle(
+    stream: UnixStream, limit: Duration, db: &Mutex<Connection>, log: &Refusals, bus: &Bus,
+) -> Result<(), Error> {
+    let answer_by = Instant::now() + limit.saturating_sub(ANSWER_MARGIN);
     let mut stream = BufReader::new(stream);
     let uid = stream.get_ref().peer_cred().map(|peer| peer.uid()).ok();
     let mut pending = None;
-    let end = timeout(limit, converse(&mut stream, db, &mut pending)).await;
+    let end = timeout(limit, converse(&mut stream, db, bus, answer_by, &mut pending)).await;
     let end = end.unwrap_or_else(|_| Err(Error::new("node.timeout")));
     if let Err(error) = &end {
         if pending.is_some() || error.code == "node.unknown_peer" {
@@ -143,7 +152,8 @@ fn audit_refusal(log: &Refusals, uid: Option<u32>, pending: Option<&Pending>, co
 }
 
 async fn converse(
-    stream: &mut BufReader<UnixStream>, db: &Mutex<Connection>, pending: &mut Option<Pending>,
+    stream: &mut BufReader<UnixStream>, db: &Mutex<Connection>, bus: &Bus, answer_by: Instant,
+    pending: &mut Option<Pending>,
 ) -> Result<(), Error> {
     let uid = stream.get_ref().peer_cred().map_err(io_error)?.uid();
     let user = User::from_uid(Uid::from_raw(uid)).ok().flatten().ok_or_else(|| Error::new("node.unknown_peer"))?;
@@ -155,7 +165,9 @@ async fn converse(
         _ => return Err(Error::new("node.hello_expected")),
     };
     // Ours goes out before the versions are compared, so the peer can tell which side to update.
-    send(stream, &Message::Hello(Hello::new(concat!("porthmos-node ", env!("CARGO_PKG_VERSION"))))).await?;
+    let mut hello = Hello::new(concat!("porthmos-node ", env!("CARGO_PKG_VERSION")));
+    hello.capabilities.push(EVENTS_CAPABILITY.into());
+    send(stream, &Message::Hello(hello)).await?;
     negotiate(&API_VERSIONS, &peer)?;
 
     while let Some(message) = read(stream).await? {
@@ -180,8 +192,18 @@ async fn converse(
                 store::accept(&mut db.lock().expect("no holder of the lock panics"), &operation_id, epoch)?;
                 *pending = None;
             }
+            // The answer ends the connection: the client asks again on a new one.
+            Message::Events { subject, boot, after } => {
+                let action = "node.events".into();
+                let asked =
+                    pending.insert(Pending { action, operation_id: None, claim: subject, user: user.name.clone() });
+                check_claim(&asked.claim, &user.name)?;
+                *pending = None;
+                let until = answer_by.min(Instant::now() + bus::MAX_WAIT);
+                return send(stream, &bus.read(boot.as_deref(), after, until).await).await;
+            }
             Message::Refused { .. } => break,
-            Message::Hello(_) => return Err(Error::new("node.unexpected_message")),
+            Message::Hello(_) | Message::EventBatch { .. } => return Err(Error::new("node.unexpected_message")),
         }
     }
     Ok(())
