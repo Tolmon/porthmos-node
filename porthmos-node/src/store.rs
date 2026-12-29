@@ -43,6 +43,18 @@ pub const MIGRATIONS: &[&str] = &[
         revision INTEGER NOT NULL,
         PRIMARY KEY (kind, name)
     );",
+    // Scheduler (see `tasks`): queued work and what came of it.
+    "CREATE TABLE task (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        queued_at INTEGER NOT NULL,
+        queued_by TEXT NOT NULL,
+        operation TEXT NOT NULL,
+        state TEXT NOT NULL,
+        finished_at INTEGER,
+        result TEXT,
+        code TEXT
+    );
+    CREATE INDEX task_state ON task (state, id);",
 ];
 
 /// shortcut: only the newest ids are kept, so an older one could run again; expire them by age once requests

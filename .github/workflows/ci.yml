@@ -92,7 +92,10 @@ jobs:
           echo '{"replicas":2}' | node set desired shop/prod/web
           sudo systemctl restart porthmos-node
           node status | jq -e '.revision == 1 and .desired["shop/prod/web"].body.replicas == 2'
-          sleep 2
+          # queued work is run by the hardened service, with no client connected
+          node queue control.summary
+          sleep 3
+          sudo sqlite3 /var/lib/porthmos-node/node.db 'SELECT state, result FROM task' | grep -F 'done|{'
           systemctl is-active porthmos-node
       - name: Memory budget
         # The base Node stays under 50 MB resident (48828 KiB). PSS: a page shared between processes is counted once.

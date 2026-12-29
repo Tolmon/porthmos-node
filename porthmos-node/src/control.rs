@@ -1,7 +1,8 @@
 //! The control plane's store, single copy: the inventory and the desired state, in the Node's database.
 //!
 //! Every change gets the next revision and one entry in a change log, written together with what it changes,
-//! so that replicas can later be fed the same entries. Nothing acts on the data yet.
+//! so that replicas can later be fed the same entries. Nothing reconciles the data yet; the scheduler (see
+//! `tasks`) only reads it.
 //!
 //! A body is a JSON object the control plane does not read into. It must hold no secret value, only
 //! `secret://` references: it is stored as it is.
@@ -9,13 +10,14 @@
 use std::{env, ffi::OsString, io, io::Read, path::Path};
 
 use nix::unistd::{Uid, User};
+use porthmos_api::control::{Item, ItemKey, ItemKind, MAX_PER_PAGE};
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
 use porthmos_ops::Subject;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 
-use crate::{handler, store};
+use crate::{handler, store, tasks};
 
 /// The longest name, as for text in an API message.
 const MAX_NAME_BYTES: usize = 128;
@@ -105,12 +107,68 @@ pub fn status(db: &mut Connection) -> Result<Value, Error> {
     Ok(json!({ "revision": revision(&read)?, "servers": servers, "desired": desired }))
 }
 
-/// `porthmos-node control <database> status | set <server|desired> <name> | remove <server|desired> <name>`,
-/// run on the server as the Node's own user; `set` reads the body from stdin, which keeps it out of the
+/// The newest revision, and the items after `after` in kind and name order: at most a page, and as many as
+/// fit in `budget` bytes, but at least one. The last value is set when there are more.
+pub fn page(
+    db: &mut Connection, after: Option<&ItemKey>, budget: usize,
+) -> Result<(u64, Vec<Item>, Option<ItemKey>), Error> {
+    let word = |kind| match kind {
+        ItemKind::Server => Kind::Server.word(),
+        ItemKind::Desired => Kind::Desired.word(),
+    };
+    // No name is empty, so this is before the first.
+    let (kind, name) = after.map_or(("", ""), |key| (word(key.kind), key.name.as_str()));
+    let read = db.transaction().map_err(failed)?;
+    let newest = revision(&read)?;
+    let mut query = read
+        .prepare(
+            "SELECT kind, name, body, revision FROM item WHERE (kind, name) > (?1, ?2)
+             ORDER BY kind, name LIMIT ?3",
+        )
+        .map_err(failed)?;
+    let mut rows = query.query(params![kind, name, MAX_PER_PAGE as i64 + 1]).map_err(failed)?;
+    let (mut items, mut used) = (Vec::<Item>::new(), 0);
+    while let Some(row) = rows.next().map_err(failed)? {
+        let kind = match row.get::<_, String>(0).map_err(failed)?.as_str() {
+            "server" => ItemKind::Server,
+            _ => ItemKind::Desired,
+        };
+        let body: String = row.get(2).map_err(failed)?;
+        let item = Item {
+            kind,
+            name: row.get(1).map_err(failed)?,
+            revision: row.get::<_, i64>(3).map_err(failed)? as u64,
+            body: serde_json::from_str(&body).map_err(failed)?,
+        };
+        used += serde_json::to_vec(&item).map_err(failed)?.len() + 1;
+        if items.len() == MAX_PER_PAGE || (used > budget && !items.is_empty()) {
+            let next = items.last().map(|last| ItemKey { kind: last.kind, name: last.name.clone() });
+            return Ok((newest, items, next));
+        }
+        items.push(item);
+    }
+    Ok((newest, items, None))
+}
+
+/// The counts a `control.summary` task returns.
+pub(crate) fn summary(db: &Connection) -> Result<Value, Error> {
+    let count = |kind: Kind| {
+        db.query_row("SELECT count(*) FROM item WHERE kind = ?1", [kind.word()], |row| row.get::<_, i64>(0))
+            .map_err(failed)
+    };
+    Ok(json!({ "revision": revision(db)?, "servers": count(Kind::Server)?, "desired": count(Kind::Desired)? }))
+}
+
+/// `porthmos-node control <database> status | set <server|desired> <name> | remove <server|desired> <name>
+/// | queue <operation>`, run on the server as the Node's own user; `set` reads the body from stdin, which keeps it out of the
 /// process list and shell history. Returns what to print.
 pub fn command(args: Vec<OsString>) -> Result<String, Error> {
-    let usage =
-        || invalid("usage: control <database> status | set <server|desired> <name> | remove <server|desired> <name>");
+    let usage = || {
+        invalid(
+            "usage: control <database> status | set <server|desired> <name> | remove <server|desired> <name> \
+             | queue <operation>",
+        )
+    };
     let mut args = args.into_iter();
     let database = args.next().ok_or_else(usage)?;
     let database = Path::new(&database);
@@ -122,6 +180,11 @@ pub fn command(args: Vec<OsString>) -> Result<String, Error> {
     };
     let (kind, name, set) = match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["status"] => return Ok(status(&mut open(database)?)?.to_string()),
+        ["queue", operation] => {
+            let mut db = open(database)?;
+            let id = tasks::queue(&mut db, &audit(database)?, &operator()?, operation)?;
+            return Ok(json!({ "task": id }).to_string());
+        }
         ["set", word, name] => (kind(word)?, name, true),
         ["remove", word, name] => (kind(word)?, name, false),
         _ => return Err(usage()),
@@ -134,9 +197,12 @@ pub fn command(args: Vec<OsString>) -> Result<String, Error> {
     });
     let body = body.transpose()?;
     let mut db = open(database)?;
-    let log = AuditLog::open(&database.with_file_name("audit.jsonl"), chrono::Utc::now).map_err(failed)?;
-    let revision = change(&mut db, &log, &operator()?, kind, name, body.as_deref())?;
+    let revision = change(&mut db, &audit(database)?, &operator()?, kind, name, body.as_deref())?;
     Ok(json!({ "revision": revision }).to_string())
+}
+
+fn audit(database: &Path) -> Result<AuditLog, Error> {
+    AuditLog::open(&database.with_file_name("audit.jsonl"), chrono::Utc::now).map_err(failed)
 }
 
 /// Only an existing database: a mistyped path must not read as an empty control plane.
@@ -162,7 +228,12 @@ fn object(body: &str) -> Result<String, Error> {
         return Err(invalid("the body is over 32 KiB"));
     }
     let value: Map<String, Value> = serde_json::from_str(body).map_err(|_| invalid("the body is not a JSON object"))?;
-    Ok(Value::Object(value).to_string())
+    let stored = Value::Object(value).to_string();
+    // Numbers can grow when written back, and a reply nests the body a few levels deeper: both must still fit.
+    if stored.len() > MAX_BODY_BYTES || serde_json::from_str::<Value>(&format!("[[[[{stored}]]]]")).is_err() {
+        return Err(invalid("the body is too long or too deeply nested"));
+    }
+    Ok(stored)
 }
 
 /// The newest revision handed out; 0 before the first.
