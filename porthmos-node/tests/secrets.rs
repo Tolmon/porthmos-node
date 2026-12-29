@@ -34,8 +34,8 @@ fn open(database: &Path) -> Arc<Secrets> {
     Arc::new(Secrets::open(database).unwrap())
 }
 
-fn read(secrets: &Arc<Secrets>, reference: &str, version: Option<u64>) -> Result<SecretValue, Error> {
-    secrets.reader(&[reference])?.get(reference, version)
+fn read(secrets: &Arc<Secrets>, reference: &str) -> Result<SecretValue, Error> {
+    secrets.reader(&[reference])?.get(reference)
 }
 
 fn ann() -> Subject {
@@ -46,10 +46,10 @@ fn ann() -> Subject {
 fn a_secret_is_stored_encrypted_read_by_reference_and_survives_a_restart() {
     let (dir, database) = node();
     let secrets = open(&database);
-    let version = secrets.set(REF, VALUE, &ann()).unwrap();
-    assert_eq!(read(&secrets, REF, None).unwrap().expose(), VALUE);
+    secrets.set(REF, VALUE, &ann()).unwrap();
+    assert_eq!(read(&secrets, REF).unwrap().expose(), VALUE);
     drop(secrets);
-    assert_eq!(read(&open(&database), REF, Some(version)).unwrap().expose(), VALUE);
+    assert_eq!(read(&open(&database), REF).unwrap().expose(), VALUE);
 
     let key = fs::read(dir.path().join("node.key")).unwrap();
     assert_eq!(key.len(), 32);
@@ -71,8 +71,7 @@ fn a_new_value_is_a_new_version_with_its_own_nonce_and_who_set_it() {
     let second = secrets.set(REF, VALUE, &Subject::agent("ops").on_behalf_of("ann")).unwrap();
     let third = secrets.set(REF, b"new", &ann()).unwrap();
     assert!(first < second && second < third);
-    assert_eq!(read(&secrets, REF, None).unwrap().expose(), b"new");
-    assert_eq!(read(&secrets, REF, Some(first)).unwrap().expose(), VALUE);
+    assert_eq!(read(&secrets, REF).unwrap().expose(), b"new");
 
     let db = Connection::open(&database).unwrap();
     let column = |name: &str, version: u64| -> String {
@@ -102,10 +101,9 @@ fn delete_removes_every_version_and_a_later_one_is_not_reused() {
         .unwrap();
 
     secrets.delete(REF).unwrap();
-    assert_eq!(read(&secrets, REF, None).unwrap_err().code, "node.secret_not_found");
-    assert_eq!(read(&secrets, REF, Some(last)).unwrap_err().code, "node.secret_not_found");
+    assert_eq!(read(&secrets, REF).unwrap_err().code, "node.secret_not_found");
     assert_eq!(secrets.delete(REF).unwrap_err().code, "node.secret_not_found");
-    assert_eq!(read(&secrets, "secret://shop/prod/other", None).unwrap().expose(), b"kept");
+    assert_eq!(read(&secrets, "secret://shop/prod/other").unwrap().expose(), b"kept");
     // Gone from the file, not only from the table.
     assert!(!contains(&fs::read(&database).unwrap(), &ciphertext));
     assert!(secrets.set(REF, VALUE, &ann()).unwrap() > last);
@@ -131,7 +129,7 @@ fn a_tampered_row_is_refused() {
         secrets.set(REF, VALUE, &ann()).unwrap();
         Connection::open(&database).unwrap().execute_batch(change).unwrap();
         let name = if change.contains("admin") { "secret://shop/prod/admin" } else { REF };
-        assert_eq!(read(&secrets, name, None).unwrap_err().code, "node.secret_tampered", "{change}");
+        assert_eq!(read(&secrets, name).unwrap_err().code, "node.secret_tampered", "{change}");
     }
 }
 
@@ -141,13 +139,13 @@ fn a_value_never_shows_in_debug_output_or_errors() {
     let secrets = open(&database);
     let text = std::str::from_utf8(VALUE).unwrap();
     secrets.set(REF, VALUE, &ann()).unwrap();
-    let mut seen = format!("{secrets:?} {:?}", read(&secrets, REF, None).unwrap());
+    let mut seen = format!("{secrets:?} {:?}", read(&secrets, REF).unwrap());
 
     // A value handed in where the reference goes is not repeated back.
     for wrong in [text, "secret://shop/prod/Hunter2-correct-horse-battery", "secret://shop/prod"] {
         for error in [
             secrets.set(wrong, VALUE, &ann()).unwrap_err(),
-            read(&secrets, wrong, None).unwrap_err(),
+            read(&secrets, wrong).unwrap_err(),
             secrets.delete(wrong).unwrap_err(),
         ] {
             assert_eq!(error.code, "node.secret_ref");
@@ -156,17 +154,13 @@ fn a_value_never_shows_in_debug_output_or_errors() {
     }
     let reader = secrets.reader(&[REF]).unwrap();
     seen += &format!("{reader:?}");
-    for (asked, version, code) in [
-        (text, None, "node.secret_ref"),
-        ("secret://shop/prod/absent", None, "node.secret_not_granted"),
-        (REF, Some(u64::MAX), "node.secret_not_found"),
-    ] {
-        let error = reader.get(asked, version).unwrap_err();
+    for (asked, code) in [(text, "node.secret_ref"), ("secret://shop/prod/absent", "node.secret_not_granted")] {
+        let error = reader.get(asked).unwrap_err();
         assert_eq!(error.code, code);
         seen += &format!("{error} {error:?}");
     }
     Connection::open(&database).unwrap().execute_batch("UPDATE secret SET nonce = zeroblob(24)").unwrap();
-    let error = reader.get(REF, None).unwrap_err();
+    let error = reader.get(REF).unwrap_err();
     seen += &format!("{error} {error:?}");
 
     let bytes = format!("{VALUE:?}");
@@ -203,7 +197,7 @@ fn a_missing_or_damaged_key_stops_the_node_instead_of_being_replaced() {
 
     // Another Node's key opens nothing.
     fs::write(&key, [7; 32]).unwrap();
-    assert_eq!(read(&open(&database), REF, None).unwrap_err().code, "node.secret_tampered");
+    assert_eq!(read(&open(&database), REF).unwrap_err().code, "node.secret_tampered");
 }
 
 #[test]
@@ -223,13 +217,13 @@ fn a_reader_reads_only_the_references_it_was_granted() {
     secrets.set("secret://shop/prod/other", b"not yours", &ann()).unwrap();
 
     let reader = secrets.reader(&[REF, "secret://shop/prod/later"]).unwrap();
-    assert_eq!(reader.get(REF, None).unwrap().expose(), VALUE);
-    assert_eq!(reader.get("secret://shop/prod/later", None).unwrap_err().code, "node.secret_not_found");
+    assert_eq!(reader.get(REF).unwrap().expose(), VALUE);
+    assert_eq!(reader.get("secret://shop/prod/later").unwrap_err().code, "node.secret_not_found");
     // The same answer whether it exists or not: a grant is not a way to look around.
     for other in ["secret://shop/prod/other", "secret://shop/prod/absent", "secret://shop/dev/db-password"] {
-        assert_eq!(reader.get(other, None).unwrap_err().code, "node.secret_not_granted", "{other}");
+        assert_eq!(reader.get(other).unwrap_err().code, "node.secret_not_granted", "{other}");
     }
-    assert_eq!(secrets.reader(&[]).unwrap().get(REF, None).unwrap_err().code, "node.secret_not_granted");
+    assert_eq!(secrets.reader(&[]).unwrap().get(REF).unwrap_err().code, "node.secret_not_granted");
     // Another project, another environment, a longer and a shorter name: none of them is the granted one.
     for near in [
         "secret://shops/prod/db-password",
@@ -238,11 +232,8 @@ fn a_reader_reads_only_the_references_it_was_granted() {
         "secret://shop/prod/db",
     ] {
         secrets.set(near, b"not yours either", &ann()).unwrap();
-        assert_eq!(reader.get(near, None).unwrap_err().code, "node.secret_not_granted", "{near}");
+        assert_eq!(reader.get(near).unwrap_err().code, "node.secret_not_granted", "{near}");
     }
-    // A version of the granted secret is not a way to another one's: versions are numbered across all secrets.
-    let other = secrets.set("secret://shop/prod/other", b"not yours", &ann()).unwrap();
-    assert_eq!(reader.get(REF, Some(other)).unwrap_err().code, "node.secret_not_found");
     // A grant names whole secrets, never a pattern.
     assert_eq!(secrets.reader(&["secret://shop/prod/*"]).unwrap_err().code, "node.secret_ref");
     assert!(!format!("{reader:?}").contains("hunter2"));
@@ -254,11 +245,11 @@ fn the_store_can_be_written_while_a_module_holds_its_reader() {
     let secrets = open(&database);
     let reader = secrets.reader(&[REF]).unwrap();
     secrets.set(REF, VALUE, &ann()).unwrap();
-    assert_eq!(reader.get(REF, None).unwrap().expose(), VALUE);
+    assert_eq!(reader.get(REF).unwrap().expose(), VALUE);
     secrets.set(REF, b"rotated", &ann()).unwrap();
-    assert_eq!(reader.get(REF, None).unwrap().expose(), b"rotated");
+    assert_eq!(reader.get(REF).unwrap().expose(), b"rotated");
     secrets.delete(REF).unwrap();
-    assert_eq!(reader.get(REF, None).unwrap_err().code, "node.secret_not_found");
+    assert_eq!(reader.get(REF).unwrap_err().code, "node.secret_not_found");
 }
 
 /// A module that reads the reference it is asked about, and carelessly puts the value in its error.
@@ -274,7 +265,7 @@ impl Engine for Leaky {
     }
 
     async fn run(&self, operation: &Operation) -> Result<Value, Error> {
-        let value = self.0.get(&operation.resource, None)?;
+        let value = self.0.get(&operation.resource)?;
         Err(Error::new("module.failed").cause(String::from_utf8_lossy(value.expose())))
     }
 }

@@ -112,7 +112,7 @@ impl Secrets {
 
     /// What a module's engine gets instead of the store: it reads the secrets listed here and no others, and
     /// writes nothing. It is the only way to read a value. An entry is a whole reference, never a pattern, and
-    /// covers every version of that secret.
+    /// covers the newest value only: a rotated-away one is not readable.
     ///
     /// shortcut: this limits an engine that is handed only the reader; other code in this process can open the
     /// store. A module's own process is kept from the key by `sandbox` and is sent no secret yet.
@@ -122,15 +122,14 @@ impl Secrets {
         Ok(SecretReader { secrets: self.clone(), granted })
     }
 
-    /// The value of `version`, or of the newest one.
-    fn get(&self, reference: &str, version: Option<u64>) -> Result<SecretValue, Error> {
-        let version = version.map(|version| i64::try_from(version).map_err(|_| not_found())).transpose()?;
+    /// The newest value.
+    fn get(&self, reference: &str) -> Result<SecretValue, Error> {
         let (version, nonce, sealed): (i64, Vec<u8>, Vec<u8>) = self
             .lock()
             .query_row(
                 "SELECT version, nonce, ciphertext FROM secret
-                 WHERE path = ?1 AND (?2 IS NULL OR version = ?2) ORDER BY version DESC LIMIT 1",
-                params![reference, version],
+                 WHERE path = ?1 ORDER BY version DESC LIMIT 1",
+                params![reference],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
@@ -162,13 +161,13 @@ pub struct SecretReader {
 }
 
 impl SecretReader {
-    /// The value of `version`, or of the newest one.
-    pub fn get(&self, reference: &str, version: Option<u64>) -> Result<SecretValue, Error> {
+    /// The newest value.
+    pub fn get(&self, reference: &str) -> Result<SecretValue, Error> {
         check(reference)?;
         if !self.granted.iter().any(|granted| granted == reference) {
             return Err(Error::new("node.secret_not_granted"));
         }
-        self.secrets.get(reference, version)
+        self.secrets.get(reference)
     }
 }
 
