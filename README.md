@@ -14,7 +14,7 @@ The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks 
 - A message is at most 64 KiB, a connection lasts at most 10 seconds, and 64 run at once.
 - The socket is mode 0660 in a directory that must be closed to other users.
 - Data is one SQLite file, mode 0600 in a directory closed to everyone but the Node (the service uses `/var/lib/porthmos-node/node.db`). Starting a newer Node upgrades it, whole or not at all; a database from a newer Node is refused.
-- Secrets (`secret://project/environment/name`) are encrypted in that file with `node.key`, made beside it at the first start. Back up the database without the key, and keep a copy of the key somewhere else: without it the secrets cannot be read, and the Node does not start rather than make a new one. Inside the Node, a value is read only through a reader limited to an exact list of references. Nothing can set a secret over the socket yet, and no module is sent one.
+- Secrets (`secret://project/environment/name`) are encrypted in that file with `node.key`, made beside it at the first start. Back up the database without the key, and keep a copy of the key somewhere else: without it the secrets cannot be read, and the Node does not start rather than make a new one. Inside the Node, a value is read only through a reader limited to an exact list of references, and only the newest value. Nothing can set a secret over the socket yet, and no module is sent one.
 
 ## Supported systems
 
