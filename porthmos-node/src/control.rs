@@ -1,0 +1,181 @@
+//! The control plane's store, single copy: the inventory and the desired state, in the Node's database.
+//!
+//! Every change gets the next revision and one entry in a change log, written together with what it changes,
+//! so that replicas can later be fed the same entries. Nothing acts on the data yet.
+//!
+//! A body is a JSON object the control plane does not read into. It must hold no secret value, only
+//! `secret://` references: it is stored as it is.
+
+use std::{env, ffi::OsString, io, io::Read, path::Path};
+
+use nix::unistd::{Uid, User};
+use porthmos_audit::{AuditLog, Outcome};
+use porthmos_error::Error;
+use porthmos_ops::Subject;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde_json::{Map, Value, json};
+
+use crate::{handler, store};
+
+/// The longest name, as for text in an API message.
+const MAX_NAME_BYTES: usize = 128;
+/// The longest body, so that one still fits in an API message with its name.
+pub const MAX_BODY_BYTES: usize = 32 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// The inventory: a server the control plane looks after, by its logical host name.
+    Server,
+    /// Something that should exist.
+    Desired,
+}
+
+impl Kind {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Server => "server",
+            Self::Desired => "desired",
+        }
+    }
+}
+
+/// Records `body` under `name`, or removes it when `body` is `None`, and returns the revision this made.
+/// A body already recorded makes none: the current revision is returned. The change, its log entry and its
+/// audit entry are on disk together before this returns, or it did not happen.
+///
+/// shortcut: the change log is never trimmed; snapshot and trim it once it is replicated.
+pub fn change(
+    db: &mut Connection, log: &AuditLog, by: &Subject, kind: Kind, name: &str, body: Option<&str>,
+) -> Result<u64, Error> {
+    if name.is_empty() || name.len() > MAX_NAME_BYTES || name.chars().any(char::is_control) {
+        return Err(invalid("a name is 1 to 128 bytes without control characters"));
+    }
+    let body = body.map(object).transpose()?;
+    let kind = kind.word();
+
+    let entry = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
+    let current: Option<String> = entry
+        .query_row("SELECT body FROM item WHERE kind = ?1 AND name = ?2", [kind, name], |row| row.get(0))
+        .optional()
+        .map_err(failed)?;
+    if current == body {
+        return match body {
+            Some(_) => revision(&entry),
+            None => Err(Error::new("node.control_not_found")),
+        };
+    }
+    let changed_by = serde_json::to_string(by).map_err(failed)?;
+    entry
+        .execute(
+            "INSERT INTO change (at, changed_by, kind, name, body) VALUES (unixepoch(), ?1, ?2, ?3, ?4)",
+            params![changed_by, kind, name, body],
+        )
+        .map_err(failed)?;
+    let made = entry.last_insert_rowid();
+    match &body {
+        Some(body) => entry.execute(
+            "INSERT OR REPLACE INTO item (kind, name, body, revision) VALUES (?1, ?2, ?3, ?4)",
+            params![kind, name, body, made],
+        ),
+        None => entry.execute("DELETE FROM item WHERE kind = ?1 AND name = ?2", [kind, name]),
+    }
+    .map_err(failed)?;
+    let action = if body.is_some() { "node.control_set" } else { "node.control_remove" };
+    let payload = json!({ "subject": by.label(), "resource": format!("{kind}/{name}"), "revision": made });
+    handler::append(log, by, action, Outcome::Ok, payload)?;
+    entry.commit().map_err(failed)?;
+    Ok(made as u64)
+}
+
+/// The status report: the current revision, the inventory and the desired state, read at one moment.
+pub fn status(db: &mut Connection) -> Result<Value, Error> {
+    let read = db.transaction().map_err(failed)?;
+    let mut servers = Map::new();
+    let mut desired = Map::new();
+    let mut query = read.prepare("SELECT kind, name, body, revision FROM item").map_err(failed)?;
+    let mut rows = query.query([]).map_err(failed)?;
+    while let Some(row) = rows.next().map_err(failed)? {
+        let kind: String = row.get(0).map_err(failed)?;
+        let body: String = row.get(2).map_err(failed)?;
+        let body: Value = serde_json::from_str(&body).map_err(failed)?;
+        let item = json!({ "revision": row.get::<_, i64>(3).map_err(failed)?, "body": body });
+        let list = if kind == Kind::Server.word() { &mut servers } else { &mut desired };
+        list.insert(row.get(1).map_err(failed)?, item);
+    }
+    Ok(json!({ "revision": revision(&read)?, "servers": servers, "desired": desired }))
+}
+
+/// `porthmos-node control <database> status | set <server|desired> <name> | remove <server|desired> <name>`,
+/// run on the server as the Node's own user; `set` reads the body from stdin, which keeps it out of the
+/// process list and shell history. Returns what to print.
+pub fn command(args: Vec<OsString>) -> Result<String, Error> {
+    let usage =
+        || invalid("usage: control <database> status | set <server|desired> <name> | remove <server|desired> <name>");
+    let mut args = args.into_iter();
+    let database = args.next().ok_or_else(usage)?;
+    let database = Path::new(&database);
+    let words: Vec<String> = args.map(OsString::into_string).collect::<Result<_, _>>().map_err(|_| usage())?;
+    let kind = |word: &str| match word {
+        "server" => Ok(Kind::Server),
+        "desired" => Ok(Kind::Desired),
+        _ => Err(usage()),
+    };
+    let (kind, name, set) = match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["status"] => return Ok(status(&mut open(database)?)?.to_string()),
+        ["set", word, name] => (kind(word)?, name, true),
+        ["remove", word, name] => (kind(word)?, name, false),
+        _ => return Err(usage()),
+    };
+    let body = set.then(|| {
+        let mut body = String::new();
+        // One byte past the limit is enough to refuse it.
+        let read = io::stdin().take(MAX_BODY_BYTES as u64 + 1).read_to_string(&mut body);
+        read.map(|_| body).map_err(|_| invalid("the body cannot be read as text"))
+    });
+    let body = body.transpose()?;
+    let mut db = open(database)?;
+    let log = AuditLog::open(&database.with_file_name("audit.jsonl"), chrono::Utc::now).map_err(failed)?;
+    let revision = change(&mut db, &log, &operator()?, kind, name, body.as_deref())?;
+    Ok(json!({ "revision": revision }).to_string())
+}
+
+/// Only an existing database: a mistyped path must not read as an empty control plane.
+fn open(database: &Path) -> Result<Connection, Error> {
+    if !database.is_file() {
+        return Err(Error::new("node.control_no_database").cause("no Node database at this path"));
+    }
+    store::open(database, store::MIGRATIONS)
+}
+
+/// Who to record: the person behind `sudo`, else the user we run as.
+fn operator() -> Result<Subject, Error> {
+    let name = match env::var("SUDO_USER") {
+        Ok(name) => name,
+        Err(_) => User::from_uid(Uid::effective()).map_err(failed)?.ok_or_else(|| failed("unknown user"))?.name,
+    };
+    Ok(Subject::user(&name))
+}
+
+/// The body as it is stored: a JSON object, written one way so that the same one compares equal.
+fn object(body: &str) -> Result<String, Error> {
+    if body.len() > MAX_BODY_BYTES {
+        return Err(invalid("the body is over 32 KiB"));
+    }
+    let value: Map<String, Value> = serde_json::from_str(body).map_err(|_| invalid("the body is not a JSON object"))?;
+    Ok(Value::Object(value).to_string())
+}
+
+/// The newest revision handed out; 0 before the first.
+fn revision(db: &Connection) -> Result<u64, Error> {
+    db.query_row("SELECT COALESCE(MAX(revision), 0) FROM change", [], |row| row.get::<_, i64>(0))
+        .map(|revision| revision as u64)
+        .map_err(failed)
+}
+
+fn invalid(why: &str) -> Error {
+    Error::new("node.control_invalid").cause(why)
+}
+
+fn failed(error: impl std::fmt::Display) -> Error {
+    Error::new("node.store_failed").cause(error)
+}

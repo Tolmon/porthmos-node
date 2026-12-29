@@ -27,6 +27,22 @@ pub const MIGRATIONS: &[&str] = &[
     "CREATE TABLE operation (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE);
      CREATE TABLE epoch (highest INTEGER NOT NULL);
      INSERT INTO epoch VALUES (0);",
+    // Control plane (see `control`): every change under its revision, and what they add up to.
+    "CREATE TABLE change (
+        revision INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        changed_by TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        body TEXT
+    );
+    CREATE TABLE item (
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        body TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        PRIMARY KEY (kind, name)
+    );",
 ];
 
 /// shortcut: only the newest ids are kept, so an older one could run again; expire them by age once requests

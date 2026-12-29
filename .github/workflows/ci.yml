@@ -85,6 +85,15 @@ jobs:
           pid=$(systemctl show -p MainPID --value porthmos-node)
           ports=$(sudo nsenter -t "$pid" -n ss -Hltun)
           test -z "$ports"
+      - name: A desired state change survives a restart and shows in the status report
+        run: |
+          node() { sudo -u porthmos porthmos-node control /var/lib/porthmos-node/node.db "$@"; }
+          # written while the service has the database open
+          echo '{"replicas":2}' | node set desired shop/prod/web
+          sudo systemctl restart porthmos-node
+          node status | jq -e '.revision == 1 and .desired["shop/prod/web"].body.replicas == 2'
+          sleep 2
+          systemctl is-active porthmos-node
       - name: Memory budget
         # The base Node stays under 50 MB resident (48828 KiB). PSS: a page shared between processes is counted once.
         # shortcut: measured idle after one Hello; drive a typical server's load here once there is one.
