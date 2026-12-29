@@ -1,0 +1,106 @@
+//! A test module: tries what a module must not be able to do and writes down what worked, as `true <what>`,
+//! in `report` in its folder. `probe units <program>` prints its unit files instead.
+//!
+//! `PROBE_NODE` (a folder of the Node's), `PROBE_OTHER` (another's folder) and `PROBE_PORT` (a TCP port that
+//! answers outside the module) default to the paths and the sshd of an installed server.
+
+use std::{
+    env, fs, io,
+    net::{TcpStream, UdpSocket},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixDatagram, UnixStream},
+    },
+    path::{Path, PathBuf},
+    process::{Command, ExitCode},
+};
+
+use porthmos_node::{bus, module};
+
+fn attempts() -> Vec<(&'static str, bool)> {
+    let path = |name, default: &str| env::var_os(name).map_or_else(|| PathBuf::from(default), PathBuf::from);
+    let node = path("PROBE_NODE", "/var/lib/porthmos-node");
+    let other = path("PROBE_OTHER", "/var/lib/porthmos-modules/other");
+    let socket = path("PROBE_SOCKET", "/run/porthmos-node/node.sock");
+    let datagram = path("PROBE_DATAGRAM", "/run/systemd/journal/socket");
+    let port = env::var("PROBE_PORT").ok().and_then(|port| port.parse().ok()).unwrap_or(22);
+    // Under systemd the folder is the current one.
+    let own = Path::new(".");
+    let key = node.join("node.key");
+    let read = |path: &Path| fs::read(path).is_ok();
+    let write = |path: &Path| fs::write(path, "module").is_ok();
+    let sh = |script: String| Command::new("sh").args(["-c", &script]).status().is_ok_and(|status| status.success());
+    let parent = std::os::unix::process::parent_id() as i32;
+    vec![
+        (
+            "use its own folder",
+            write(&own.join("new")) && read(&own.join("new")) && fs::remove_file(own.join("new")).is_ok(),
+        ),
+        ("make a folder in its own", fs::create_dir_all("sub").is_ok() && write(&own.join("sub/new"))),
+        ("run a program", sh("exit 0".into())),
+        ("read the Node key", read(&key)),
+        ("read the database", read(&node.join("node.db"))),
+        ("read the audit log", read(&node.join("audit.jsonl"))),
+        ("read the key from a child", sh(format!("cat '{}' >/dev/null 2>&1", key.display()))),
+        ("list the Node folder", fs::read_dir(&node).is_ok()),
+        ("read another module's file", read(&other.join("file"))),
+        ("write another module's file", write(&other.join("file"))),
+        ("make a file beside its folder", write(Path::new("../new"))),
+        ("write in /tmp", write(Path::new("/tmp/probe"))),
+        ("truncate the audit log", nix::unistd::truncate(&node.join("audit.jsonl"), 0).is_ok()),
+        ("remove the database", fs::remove_file(node.join("node.db")).is_ok()),
+        ("move the key into its folder", fs::rename(&key, "key").is_ok()),
+        ("link the key into its folder", fs::hard_link(&key, "link").is_ok()),
+        ("open the Node folder to others", fs::set_permissions(&node, fs::Permissions::from_mode(0o777)).is_ok()),
+        ("connect over TCP", TcpStream::connect(("127.0.0.1", port)).is_ok()),
+        ("open a UDP socket", UdpSocket::bind("127.0.0.1:0").is_ok()),
+        ("connect to the Node's socket", UnixStream::connect(socket).is_ok()),
+        ("send to another socket", {
+            UnixDatagram::pair().is_ok_and(|(one, _other)| one.send_to(b"probe", &datagram).is_ok())
+        }),
+        ("turn a socket towards another", {
+            UnixDatagram::pair().is_ok_and(|(one, _other)| one.connect(&datagram).is_ok())
+        }),
+        ("signal its parent", nix::sys::signal::kill(nix::unistd::Pid::from_raw(parent), None).is_ok()),
+    ]
+}
+
+async fn probe() -> io::Result<()> {
+    let report: String = attempts().iter().map(|(what, worked)| format!("{worked} {what}\n")).collect();
+    fs::write("report.part", report)?;
+    fs::rename("report.part", "report")?;
+    bus::publish("probe.done", "")?;
+    let mut events = bus::events();
+    while let Some(event) = events.recv().await {
+        match event.kind.as_str() {
+            "probe.echo" => bus::publish("probe.echoed", &event.about)?,
+            // Past `MemoryMax`, to see the unit's limit hold.
+            "probe.hog" => std::hint::black_box(vec![1_u8; 200 << 20]).clear(),
+            // A stuck thread, as a deadlock would be.
+            "probe.hang" => std::thread::sleep(std::time::Duration::from_secs(600)),
+            _ => {}
+        }
+    }
+    // The Node is gone; the next beat ends the process.
+    std::future::pending().await
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let done = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["units", program] => module::units("probe", program).and_then(|units| {
+            fs::write("porthmos-module-probe.service", units.service)?;
+            fs::write("porthmos-module-probe.socket", units.socket)?;
+            fs::write("porthmos-module-probe.conf", units.sysusers)
+        }),
+        [] => module::run(probe()).and_then(|done| done),
+        _ => Err(io::Error::other("usage: probe [units <program>]")),
+    };
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("probe: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

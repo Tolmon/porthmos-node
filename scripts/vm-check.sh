@@ -1,11 +1,11 @@
 #!/bin/bash
 # The package on a distribution's own kernel, in a throwaway VM booted from its official cloud image:
-#   scripts/vm-check.sh <debian-13|ubuntu-26.04|ubuntu-24.04> <node.deb> <sandbox test binary>
+#   scripts/vm-check.sh <debian-13|ubuntu-26.04|ubuntu-24.04> <node.deb> <sandbox test binary> <probe binary>
 # A container would only test the kernel of the machine running it. Needs KVM, qemu and genisoimage.
 # ubuntu-24.04 is not supported: its kernel is too old, and the Node has to say so.
 set -euo pipefail
 
-distro=$1 deb=$2 sandbox_test=$3
+distro=$1 deb=$2 sandbox_test=$3 probe=$4
 case $distro in
     debian-13)
         base=https://cloud.debian.org/images/cloud/trixie/latest
@@ -68,22 +68,18 @@ guest '. /etc/os-release; echo "$PRETTY_NAME, Linux $(uname -r)"'
 
 cp "$deb" "$tmp/node.deb"
 cp "$sandbox_test" "$tmp/sandbox-test"
-scp "${options[@]}" -P "$port" "$tmp/node.deb" "$tmp/sandbox-test" "$here/sshd-check.sh" "$here/hello.py" check@127.0.0.1:
+cp "$probe" "$tmp/probe"
+scp "${options[@]}" -P "$port" "$tmp/node.deb" "$tmp/sandbox-test" "$tmp/probe" \
+    "$here/module-check.sh" "$here/sshd-check.sh" "$here/hello.py" check@127.0.0.1:
 guest 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./node.deb'
 guest 'sleep 2'
 
 if [ "$expect" = supported ]; then
     guest 'systemctl is-active porthmos-node && sudo ./sshd-check.sh'
-    echo "== a module starts confined"
-    guest './sandbox-test'
-    echo "== and under the service's own restrictions"
-    # All but the network ones: the test listens on TCP to see that the module cannot reach it.
-    guest 'sudo install -m 755 sandbox-test /usr/local/bin/ &&
-        unit=$(systemctl show -p FragmentPath --value porthmos-node) && properties=() &&
-        while read -r line; do properties+=(-p "$line"); done < <(grep -E \
-            "^(SystemCallFilter|SystemCallArchitectures|NoNewPrivileges|CapabilityBoundingSet|Protect|ProcSubset|Private(Tmp|Devices)|Restrict(Namespaces|Realtime|SUIDSGID)|LockPersonality|MemoryDenyWriteExecute|TasksMax|User|Group|UMask)[A-Za-z]*=" "$unit") &&
-        [[ "${properties[*]}" == *SystemCallFilter* ]] &&
-        sudo systemd-run --wait --pipe --quiet "${properties[@]}" /usr/local/bin/sandbox-test'
+    echo "== a module shuts itself in"
+    guest 'PROBE=$PWD/probe ./sandbox-test'
+    echo "== and systemd holds it to its unit"
+    guest 'sudo ./module-check.sh ./probe'
 else
     echo "== an older kernel is refused, and told why"
     guest '! systemctl is-active porthmos-node'

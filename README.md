@@ -21,17 +21,23 @@ The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks 
 - Debian 13
 - Ubuntu Server 26.04
 
-CI boots each one's official cloud image (x86_64), installs the `.deb`, reaches the Node through sshd and checks what a confined module cannot do, also under the service's own systemd restrictions. It boots Ubuntu 24.04 too, to see that its older kernel is refused. arm64 is built and not run.
+CI boots each one's official cloud image (x86_64), installs the `.deb`, reaches the Node through sshd and checks what a test module cannot do, by its own sandbox and by its systemd unit. It boots Ubuntu 24.04 too, to see that its older kernel is refused. arm64 is built and not run.
 
 The Node needs Linux 6.12 or later with Landlock enabled, and refuses to start without it, saying so (`journalctl -u porthmos-node`); there is no weaker sandbox for older kernels. Other distributions may work and are not tested. A container has its host's kernel, so it is the host's that counts.
 
 ## Modules
 
-The supervisor (`supervisor` in the library) runs each module as its own process, with no environment and no channel to another module. It restarts a module that exits or says nothing on its stdout for 10 seconds, after a pause that doubles from 100 ms to 30 seconds. There are no modules yet, so the service starts none.
+There are no modules yet, so the Node starts and connects to none. Each will be a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
 
-A module runs as the Node's user but is shut in by Landlock and seccomp, which need no privilege: it reads and writes its own folder, reads and runs what is under `/usr`, and has no socket at all, so it cannot read the Node's key, database or audit log, or connect to anything. Nor can it signal the Node or another module. There are no per-module users, cgroups or resource limits.
+- **User and files:** its own system user, and one folder, `/var/lib/porthmos-modules/<name>`, closed to everyone else. It cannot read the Node's key, database or audit log, or another module's folder.
+- **Network:** none. No access beyond this can be declared yet, and nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module.
+- **Limits:** 64 MiB of memory and no swap, 32 tasks, a quarter of one CPU.
+- **Itself:** at its start (`module::run`) it also applies Landlock and seccomp: it writes only its folder, reads and runs what is under `/usr`, and can open no socket.
+- **Restarts:** systemd restarts a module that fails, or whose watchdog stops for 10 seconds, after a pause that grows from 100 ms to 30 seconds.
 
-Modules tell each other what happened over the event bus (`bus` in the library): an event has a `kind` such as `service.stopped` and what it is `about`, each at most 128 bytes. A module writes it on its stdout and gets the others' on its stdin; the supervisor stamps the sender, and announces `module.stopped` itself when it replaces one. A subscriber more than 256 events behind loses the oldest.
+The Node connects to `/run/porthmos-modules/<name>.sock`, which only the `porthmos` user can, and that starts the module (`supervisor` in the library). It publishes `module.stopped` when it loses one.
+
+Modules tell each other what happened over the event bus (`bus` in the library): an event has a `kind` such as `service.stopped` and what it is `about`, each at most 128 bytes. A module writes it on its stdout and gets the others' on its stdin, both the Node's connection; the Node stamps the sender and announces `module.stopped` itself. A subscriber more than 256 events behind loses the oldest.
 
 A client reads events with `events` (the capability `events` in `hello`), and gets at most 64 at once with a cursor for the next request. With nothing new the Node waits up to 7 seconds, unless 32 requests are waiting already, then answers and closes. It keeps the newest 512 events, at most 128 from one source, in memory: a restart forgets them, and `lost` in the answer tells the client to re-read the current state. Everyone who can open the socket sees every event, so `about` is a name, never a path with credentials, a command or a value.
 

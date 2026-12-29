@@ -6,13 +6,13 @@
 pub mod bridge;
 pub mod bus;
 pub mod handler;
+pub mod module;
 pub mod refusals;
-mod sandbox;
 pub mod secrets;
 pub mod store;
 pub mod supervisor;
 
-pub use sandbox::check_kernel;
+pub use module::check_kernel;
 
 use std::{
     fs, io,
