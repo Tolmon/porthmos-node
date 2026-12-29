@@ -16,6 +16,20 @@ The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks 
 - Data is one SQLite file, mode 0600 in a directory closed to everyone but the Node (the service uses `/var/lib/porthmos-node/node.db`). Starting a newer Node upgrades it, whole or not at all; a database from a newer Node is refused.
 - Secrets (`secret://project/environment/name`) are encrypted in that file with `node.key`, made beside it at the first start. Back up the database without the key, and keep a copy of the key somewhere else: without it the secrets cannot be read, and the Node does not start rather than make a new one. Inside the Node, a value is read only through a reader limited to an exact list of references, and only the newest value. Every read, set and delete goes into the audit log with who, the reference and the outcome, never the value, and fails if it cannot be written. Past 10 reads of one secret by one reader in an hour, further reads are only counted (`node.reads_suppressed`); refusals are counted as above. Nothing can set a secret over the socket yet, and no module is sent one.
 
+## Control plane
+
+A single copy of the inventory and the desired state, in the Node's database, on whichever server you record them on. Nothing acts on them yet, and the desktop cannot reach them yet; on the server:
+
+```sh
+db=/var/lib/porthmos-node/node.db
+echo '{"address":"10.0.0.2"}' | sudo -u porthmos porthmos-node control $db set server web-1
+echo '{"replicas":2}' | sudo -u porthmos porthmos-node control $db set desired shop/prod/web
+sudo -u porthmos porthmos-node control $db status    # the current revision, the inventory and the desired state
+sudo -u porthmos porthmos-node control $db remove desired shop/prod/web
+```
+
+A body is a JSON object of at most 32 KiB, stored as it is: put `secret://` references in it, never a secret. Each change gets the next revision and an entry in a change log (what later replicas will be fed), and is written to `audit.jsonl` with who ran it; if that fails, nothing changes. Recording the same body again changes nothing. It opens no port and needs no running Node.
+
 ## Supported systems
 
 - Debian 13

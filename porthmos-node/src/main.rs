@@ -1,7 +1,7 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use porthmos_audit::AuditLog;
-use porthmos_node::{CONNECTION_LIMIT, bridge, bus, secrets::Secrets};
+use porthmos_node::{CONNECTION_LIMIT, bridge, bus, control, secrets::Secrets};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -25,10 +25,24 @@ async fn main() -> ExitCode {
             }
         };
     }
+    if args.next_if(|arg| arg == "control").is_some() {
+        return match control::command(args.collect()) {
+            Ok(out) => {
+                println!("{out}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let (Some(path), Some(database), None) =
         (args.next().map(PathBuf::from), args.next().map(PathBuf::from), args.next())
     else {
-        eprintln!("usage: porthmos-node <socket path> <database path> | bridge [socket path]");
+        eprintln!(
+            "usage: porthmos-node <socket path> <database path> | bridge [socket path] | control <database path> ..."
+        );
         return ExitCode::from(2);
     };
     if let Err(error) = porthmos_node::check_kernel() {

@@ -5,6 +5,7 @@
 
 pub mod bridge;
 pub mod bus;
+pub mod control;
 pub mod handler;
 pub mod module;
 pub mod refusals;
