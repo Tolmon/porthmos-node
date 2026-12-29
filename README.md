@@ -1,6 +1,6 @@
 # porthmos-node
 
-The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it answers Hello, checks who is asking and records requests; it has no operations yet.
+The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it answers Hello, checks who is asking, records requests, serves the control plane for reading and runs queued tasks; no request over the socket changes anything yet.
 
 ## What it does
 
@@ -9,7 +9,7 @@ The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks 
 - One JSON message per line, from [`porthmos-api`](https://github.com/Tolmon/porthmos-common/tree/main/porthmos-api). The client sends Hello, the Node answers with its own, and closes if they share no version.
 - Who is asking comes from the socket's peer credentials. A later `asking` message must name that same user, with no roles, device or `on_behalf_of`; it gets no reply.
 - A `request` must pass the same check, carry an `operation_id` not used before and an `epoch` no lower than the highest seen. Both are kept in the database, so a restart does not forget them; only the newest 100000 ids are kept. No operation exists yet: an accepted request does nothing and gets no reply. `revision` is not checked.
-- A refused claim, request or unknown peer (but not a successful read of events) is written to `audit.jsonl` beside the database: a hash-chained log that rotates at 10 MiB and keeps five old files. So that nobody can rotate older entries away, at most 10 refusals per user are written in an hour; the rest are counted, and the count is written as `node.refusals_suppressed` when the hour ends (it is lost if the Node stops first). A module's handler (no module exists yet) also checks the caller's roles and the input, limits time and concurrency, answers `node.unavailable` while a module keeps failing, and audits each call before and after.
+- A refused claim, request or unknown peer (but not a successful read) is written to `audit.jsonl` beside the database: a hash-chained log that rotates at 10 MiB and keeps five old files. So that nobody can rotate older entries away, at most 10 refusals per user are written in an hour; the rest are counted, and the count is written as `node.refusals_suppressed` when the hour ends (it is lost if the Node stops first). A module's handler (no module exists yet) also checks the caller's roles and the input, limits time and concurrency, answers `node.unavailable` while a module keeps failing, and audits each call before and after.
 - Anything else gets `refused` with the error code (and the `operation_id`, for a request) and the connection closes. A peer's `refused` is not answered.
 - A message is at most 64 KiB, a connection lasts at most 10 seconds, and 64 run at once.
 - The socket is mode 0660 in a directory that must be closed to other users.
@@ -18,7 +18,7 @@ The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks 
 
 ## Control plane
 
-A single copy of the inventory and the desired state, in the Node's database, on whichever server you record them on. Nothing acts on them yet, and the desktop cannot reach them yet; on the server:
+A single copy of the inventory and the desired state, in the Node's database, on whichever server you record them on. Nothing reconciles them yet. They are written on the server:
 
 ```sh
 db=/var/lib/porthmos-node/node.db
@@ -26,9 +26,14 @@ echo '{"address":"10.0.0.2"}' | sudo -u porthmos porthmos-node control $db set s
 echo '{"replicas":2}' | sudo -u porthmos porthmos-node control $db set desired shop/prod/web
 sudo -u porthmos porthmos-node control $db status    # the current revision, the inventory and the desired state
 sudo -u porthmos porthmos-node control $db remove desired shop/prod/web
+sudo -u porthmos porthmos-node control $db queue control.summary   # a task for the running Node
 ```
 
 A body is a JSON object of at most 32 KiB, stored as it is: put `secret://` references in it, never a secret. Each change gets the next revision and an entry in a change log (what later replicas will be fed), and is written to `audit.jsonl` with who ran it; if that fails, nothing changes. Recording the same body again changes nothing. It opens no port and needs no running Node.
+
+A client reads them over the socket (capability `control` in `hello`): `control` gives the inventory and the desired state, `tasks` the queued work and its results, one page per connection. Everyone who can open the socket can read all of it. Nothing can be changed or queued over the socket.
+
+The running Node runs queued tasks one at a time, whether or not a client is connected, and keeps the result. So far the only operation is `control.summary` (the revision and how many items there are). No role is granted to a task, so only operations that read are allowed. A task runs at most once: one cut off by a restart is marked failed (`node.task_interrupted`). At most 100 wait; the newest 1000 are kept.
 
 ## Supported systems
 

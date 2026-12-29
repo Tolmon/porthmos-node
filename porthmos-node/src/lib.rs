@@ -12,6 +12,7 @@ pub mod refusals;
 pub mod secrets;
 pub mod store;
 pub mod supervisor;
+pub mod tasks;
 
 pub use module::check_kernel;
 
@@ -25,7 +26,9 @@ use std::{
 
 use bus::Bus;
 use nix::unistd::{Uid, User};
-use porthmos_api::{API_VERSIONS, EVENTS_CAPABILITY, Hello, MAX_MESSAGE_BYTES, Message, decode, encode, negotiate};
+use porthmos_api::{
+    API_VERSIONS, CONTROL_CAPABILITY, EVENTS_CAPABILITY, Hello, MAX_MESSAGE_BYTES, Message, decode, encode, negotiate,
+};
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
 use porthmos_ops::{Subject, SubjectKind};
@@ -45,6 +48,8 @@ pub const CONNECTION_LIMIT: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 64;
 /// How long a peer that does not read may hold up our `refused`.
 const REFUSAL_LIMIT: Duration = Duration::from_secs(1);
+/// Room for the items of a page, leaving the rest of the message for its frame.
+const PAGE_BYTES: usize = MAX_MESSAGE_BYTES - 1024;
 /// Left of a connection when a waiting read is answered, to get the answer out.
 const ANSWER_MARGIN: Duration = Duration::from_secs(1);
 
@@ -101,7 +106,7 @@ pub async fn serve<T>(
 
 /// Serves one connection, which lasts at most `limit`. A peer we refuse is told the code before the close.
 /// A refused request, claim or unknown peer is audited, as far as `log` allows one peer.
-/// A successful read of events is not audited: a desktop asks every few seconds and would bury the log.
+/// A successful read is not audited: a desktop asks every few seconds and would bury the log.
 /// shortcut: one deadline for the whole connection; needs idle and per-message limits once there are operations.
 pub async fn handle(
     stream: UnixStream, limit: Duration, db: &Mutex<Connection>, log: &Refusals, bus: &Bus,
@@ -167,7 +172,7 @@ async fn converse(
     };
     // Ours goes out before the versions are compared, so the peer can tell which side to update.
     let mut hello = Hello::new(concat!("porthmos-node ", env!("CARGO_PKG_VERSION")));
-    hello.capabilities.push(EVENTS_CAPABILITY.into());
+    hello.capabilities.extend([EVENTS_CAPABILITY.into(), CONTROL_CAPABILITY.into()]);
     send(stream, &Message::Hello(hello)).await?;
     negotiate(&API_VERSIONS, &peer)?;
 
@@ -203,8 +208,31 @@ async fn converse(
                 let until = answer_by.min(Instant::now() + bus::MAX_WAIT);
                 return send(stream, &bus.read(boot.as_deref(), after, until).await).await;
             }
+            // As for events: one page, then the connection ends.
+            Message::Control { subject, after } => {
+                let action = "node.control_read".into();
+                let asked =
+                    pending.insert(Pending { action, operation_id: None, claim: subject, user: user.name.clone() });
+                check_claim(&asked.claim, &user.name)?;
+                *pending = None;
+                let (revision, items, next) =
+                    control::page(&mut db.lock().expect("no holder of the lock panics"), after.as_ref(), PAGE_BYTES)?;
+                return send(stream, &Message::ControlPage { revision, items, next }).await;
+            }
+            Message::Tasks { subject, after } => {
+                let action = "node.tasks_read".into();
+                let asked =
+                    pending.insert(Pending { action, operation_id: None, claim: subject, user: user.name.clone() });
+                check_claim(&asked.claim, &user.name)?;
+                *pending = None;
+                let (tasks, next) =
+                    tasks::page(&db.lock().expect("no holder of the lock panics"), after.unwrap_or(0), PAGE_BYTES)?;
+                return send(stream, &Message::TaskPage { tasks, next }).await;
+            }
             Message::Refused { .. } => break,
-            Message::Hello(_) | Message::EventBatch { .. } => return Err(Error::new("node.unexpected_message")),
+            Message::Hello(_) | Message::EventBatch { .. } | Message::ControlPage { .. } | Message::TaskPage { .. } => {
+                return Err(Error::new("node.unexpected_message"));
+            }
         }
     }
     Ok(())
