@@ -43,20 +43,20 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Held for as long as we run; no module reads a secret yet. Makes the Node key at the first start.
-    let secrets = match Secrets::open(&database) {
-        Ok(secrets) => secrets,
-        Err(error) => {
-            eprintln!("cannot open {}: {error}", database.display());
-            return ExitCode::FAILURE;
-        }
-    };
-    // Beside the database, in the directory `Secrets::open` found closed to others.
+    // Beside the database. Nothing is written to it before `Secrets::open` has found the directory closed.
     let audit = database.with_file_name("audit.jsonl");
     let log = match AuditLog::open(&audit, chrono::Utc::now) {
         Ok(log) => log,
         Err(error) => {
             eprintln!("cannot open {}: {error}", audit.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    // Held for as long as we run; no module reads a secret yet. Makes the Node key at the first start.
+    let secrets = match Secrets::open(&database, log.clone()) {
+        Ok(secrets) => secrets,
+        Err(error) => {
+            eprintln!("cannot open {}: {error}", database.display());
             return ExitCode::FAILURE;
         }
     };

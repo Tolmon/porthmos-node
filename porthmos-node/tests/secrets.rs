@@ -6,13 +6,13 @@ use std::{
     time::Duration,
 };
 
-use porthmos_audit::AuditLog;
+use porthmos_audit::{AuditLog, Outcome, Record};
 use porthmos_error::Error;
 use porthmos_node::{
     handler::{Engine, Handler, Limits},
     secrets::{SecretReader, SecretValue, Secrets},
 };
-use porthmos_ops::{CommandRules, Grant, Grants, Mode, Operation, Policy, Risk, Subject};
+use porthmos_ops::{CommandRules, Grant, Grants, Mode, Operation, Policy, Risk, Subject, SubjectKind};
 use rusqlite::Connection;
 use serde_json::Value;
 
@@ -30,20 +30,28 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|window| window == needle)
 }
 
+fn audit_log(database: &Path) -> AuditLog {
+    AuditLog::open(&database.with_file_name("audit.jsonl"), chrono::Utc::now).unwrap()
+}
+
 fn open(database: &Path) -> Arc<Secrets> {
-    Arc::new(Secrets::open(database).unwrap())
+    Arc::new(Secrets::open(database, audit_log(database)).unwrap())
 }
 
 fn read(secrets: &Arc<Secrets>, reference: &str) -> Result<SecretValue, Error> {
-    secrets.reader(&[reference])?.get(reference)
+    secrets.reader(module(), &[reference])?.get(reference)
+}
+
+fn module() -> Subject {
+    Subject::new(SubjectKind::System, "deploy")
 }
 
 fn ann() -> Subject {
     Subject::user("ann")
 }
 
-#[test]
-fn a_secret_is_stored_encrypted_read_by_reference_and_survives_a_restart() {
+#[tokio::test]
+async fn a_secret_is_stored_encrypted_read_by_reference_and_survives_a_restart() {
     let (dir, database) = node();
     let secrets = open(&database);
     secrets.set(REF, VALUE, &ann()).unwrap();
@@ -63,8 +71,8 @@ fn a_secret_is_stored_encrypted_read_by_reference_and_survives_a_restart() {
     }
 }
 
-#[test]
-fn a_new_value_is_a_new_version_with_its_own_nonce_and_who_set_it() {
+#[tokio::test]
+async fn a_new_value_is_a_new_version_with_its_own_nonce_and_who_set_it() {
     let (_dir, database) = node();
     let secrets = open(&database);
     let first = secrets.set(REF, VALUE, &ann()).unwrap();
@@ -88,8 +96,8 @@ fn a_new_value_is_a_new_version_with_its_own_nonce_and_who_set_it() {
     assert_eq!(serde_json::from_str::<Subject>(&by).unwrap(), Subject::agent("ops").on_behalf_of("ann"));
 }
 
-#[test]
-fn delete_removes_every_version_and_a_later_one_is_not_reused() {
+#[tokio::test]
+async fn delete_removes_every_version_and_a_later_one_is_not_reused() {
     let (_dir, database) = node();
     let secrets = open(&database);
     secrets.set(REF, VALUE, &ann()).unwrap();
@@ -100,17 +108,17 @@ fn delete_removes_every_version_and_a_later_one_is_not_reused() {
         .query_row("SELECT ciphertext FROM secret WHERE version = ?1", [last as i64], |row| row.get(0))
         .unwrap();
 
-    secrets.delete(REF).unwrap();
+    secrets.delete(REF, &ann()).unwrap();
     assert_eq!(read(&secrets, REF).unwrap_err().code, "node.secret_not_found");
-    assert_eq!(secrets.delete(REF).unwrap_err().code, "node.secret_not_found");
+    assert_eq!(secrets.delete(REF, &ann()).unwrap_err().code, "node.secret_not_found");
     assert_eq!(read(&secrets, "secret://shop/prod/other").unwrap().expose(), b"kept");
     // Gone from the file, not only from the table.
     assert!(!contains(&fs::read(&database).unwrap(), &ciphertext));
     assert!(secrets.set(REF, VALUE, &ann()).unwrap() > last);
 }
 
-#[test]
-fn a_tampered_row_is_refused() {
+#[tokio::test]
+async fn a_tampered_row_is_refused() {
     let changes = [
         // a flipped byte
         "UPDATE secret SET ciphertext = CAST(x'00' || substr(ciphertext, 2) AS BLOB) WHERE hex(substr(ciphertext, 1, 1)) != '00';
@@ -133,8 +141,8 @@ fn a_tampered_row_is_refused() {
     }
 }
 
-#[test]
-fn a_value_never_shows_in_debug_output_or_errors() {
+#[tokio::test]
+async fn a_value_never_shows_in_debug_output_or_errors() {
     let (_dir, database) = node();
     let secrets = open(&database);
     let text = std::str::from_utf8(VALUE).unwrap();
@@ -146,13 +154,13 @@ fn a_value_never_shows_in_debug_output_or_errors() {
         for error in [
             secrets.set(wrong, VALUE, &ann()).unwrap_err(),
             read(&secrets, wrong).unwrap_err(),
-            secrets.delete(wrong).unwrap_err(),
+            secrets.delete(wrong, &ann()).unwrap_err(),
         ] {
             assert_eq!(error.code, "node.secret_ref");
             seen += &format!("{error} {error:?}");
         }
     }
-    let reader = secrets.reader(&[REF]).unwrap();
+    let reader = secrets.reader(module(), &[REF]).unwrap();
     seen += &format!("{reader:?}");
     for (asked, code) in [(text, "node.secret_ref"), ("secret://shop/prod/absent", "node.secret_not_granted")] {
         let error = reader.get(asked).unwrap_err();
@@ -169,30 +177,30 @@ fn a_value_never_shows_in_debug_output_or_errors() {
     }
 }
 
-#[test]
-fn a_missing_or_damaged_key_stops_the_node_instead_of_being_replaced() {
+#[tokio::test]
+async fn a_missing_or_damaged_key_stops_the_node_instead_of_being_replaced() {
     let (dir, database) = node();
     let key = dir.path().join("node.key");
     open(&database).set(REF, VALUE, &ann()).unwrap();
     let good = fs::read(&key).unwrap();
 
     fs::remove_file(&key).unwrap();
-    assert_eq!(Secrets::open(&database).unwrap_err().code, "node.key_missing");
+    assert_eq!(Secrets::open(&database, audit_log(&database)).unwrap_err().code, "node.key_missing");
     assert!(!key.exists());
 
     fs::write(&key, &good[..31]).unwrap();
-    assert_eq!(Secrets::open(&database).unwrap_err().code, "node.key_unusable");
+    assert_eq!(Secrets::open(&database, audit_log(&database)).unwrap_err().code, "node.key_unusable");
 
     fs::write(dir.path().join("elsewhere"), &good).unwrap();
     fs::remove_file(&key).unwrap();
     std::os::unix::fs::symlink(dir.path().join("elsewhere"), &key).unwrap();
-    assert_eq!(Secrets::open(&database).unwrap_err().code, "node.key_unusable");
+    assert_eq!(Secrets::open(&database, audit_log(&database)).unwrap_err().code, "node.key_unusable");
 
     // A copy or a restore left it open: closed again.
     fs::remove_file(&key).unwrap();
     fs::write(&key, &good).unwrap();
     fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
-    Secrets::open(&database).unwrap();
+    Secrets::open(&database, audit_log(&database)).unwrap();
     assert_eq!(fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
 
     // Another Node's key opens nothing.
@@ -200,30 +208,30 @@ fn a_missing_or_damaged_key_stops_the_node_instead_of_being_replaced() {
     assert_eq!(read(&open(&database), REF).unwrap_err().code, "node.secret_tampered");
 }
 
-#[test]
-fn a_key_half_written_at_a_crash_does_not_block_the_first_start() {
+#[tokio::test]
+async fn a_key_half_written_at_a_crash_does_not_block_the_first_start() {
     let (dir, database) = node();
     fs::write(dir.path().join("node.key.new"), b"half").unwrap();
-    Secrets::open(&database).unwrap();
+    Secrets::open(&database, audit_log(&database)).unwrap();
     assert_eq!(fs::read(dir.path().join("node.key")).unwrap().len(), 32);
     assert!(!Path::new(&dir.path().join("node.key.new")).exists());
 }
 
-#[test]
-fn a_reader_reads_only_the_references_it_was_granted() {
+#[tokio::test]
+async fn a_reader_reads_only_the_references_it_was_granted() {
     let (_dir, database) = node();
     let secrets = open(&database);
     secrets.set(REF, VALUE, &ann()).unwrap();
     secrets.set("secret://shop/prod/other", b"not yours", &ann()).unwrap();
 
-    let reader = secrets.reader(&[REF, "secret://shop/prod/later"]).unwrap();
+    let reader = secrets.reader(module(), &[REF, "secret://shop/prod/later"]).unwrap();
     assert_eq!(reader.get(REF).unwrap().expose(), VALUE);
     assert_eq!(reader.get("secret://shop/prod/later").unwrap_err().code, "node.secret_not_found");
     // The same answer whether it exists or not: a grant is not a way to look around.
     for other in ["secret://shop/prod/other", "secret://shop/prod/absent", "secret://shop/dev/db-password"] {
         assert_eq!(reader.get(other).unwrap_err().code, "node.secret_not_granted", "{other}");
     }
-    assert_eq!(secrets.reader(&[]).unwrap().get(REF).unwrap_err().code, "node.secret_not_granted");
+    assert_eq!(secrets.reader(module(), &[]).unwrap().get(REF).unwrap_err().code, "node.secret_not_granted");
     // Another project, another environment, a longer and a shorter name: none of them is the granted one.
     for near in [
         "secret://shops/prod/db-password",
@@ -235,20 +243,20 @@ fn a_reader_reads_only_the_references_it_was_granted() {
         assert_eq!(reader.get(near).unwrap_err().code, "node.secret_not_granted", "{near}");
     }
     // A grant names whole secrets, never a pattern.
-    assert_eq!(secrets.reader(&["secret://shop/prod/*"]).unwrap_err().code, "node.secret_ref");
+    assert_eq!(secrets.reader(module(), &["secret://shop/prod/*"]).unwrap_err().code, "node.secret_ref");
     assert!(!format!("{reader:?}").contains("hunter2"));
 }
 
-#[test]
-fn the_store_can_be_written_while_a_module_holds_its_reader() {
+#[tokio::test]
+async fn the_store_can_be_written_while_a_module_holds_its_reader() {
     let (_dir, database) = node();
     let secrets = open(&database);
-    let reader = secrets.reader(&[REF]).unwrap();
+    let reader = secrets.reader(module(), &[REF]).unwrap();
     secrets.set(REF, VALUE, &ann()).unwrap();
     assert_eq!(reader.get(REF).unwrap().expose(), VALUE);
     secrets.set(REF, b"rotated", &ann()).unwrap();
     assert_eq!(reader.get(REF).unwrap().expose(), b"rotated");
-    secrets.delete(REF).unwrap();
+    secrets.delete(REF, &ann()).unwrap();
     assert_eq!(reader.get(REF).unwrap_err().code, "node.secret_not_found");
 }
 
@@ -280,7 +288,7 @@ async fn neither_a_refused_read_nor_a_failing_module_puts_a_value_in_the_audit_l
     let path = dir.path().join("audit.jsonl");
     let log = AuditLog::open(&path, chrono::Utc::now).unwrap();
     let limits = Limits { time: Duration::from_secs(5), concurrent: 1, failures: 5, cooldown: Duration::ZERO };
-    let engine = Leaky(secrets.reader(&[REF]).unwrap());
+    let engine = Leaky(secrets.reader(module(), &[REF]).unwrap());
     let grant = Grant { mode: Mode::Allow, rules: CommandRules::default() };
     let grants = Grants([("admin".to_string(), grant)].into());
     let handler = Handler::new("leaky", engine, grants, Policy::default(), limits, log);
@@ -293,4 +301,109 @@ async fn neither_a_refused_read_nor_a_failing_module_puts_a_value_in_the_audit_l
     let written = fs::read_to_string(path).unwrap();
     assert!(written.contains("module.failed") && written.contains("node.secret_not_granted"), "{written}");
     assert!(!written.contains("hunter2"), "{written}");
+}
+
+fn records(database: &Path) -> Vec<Record> {
+    let mut records = porthmos_audit::read(&database.with_file_name("audit.jsonl"), 1000).unwrap().0;
+    records.reverse();
+    records
+}
+
+/// Action, outcome, who, reference and code of each entry.
+fn audited(database: &Path) -> Vec<(String, Outcome, Value, Value, Value)> {
+    records(database)
+        .into_iter()
+        .map(|r| {
+            let field = |name: &str| r.payload[name].clone();
+            (r.action.clone(), r.outcome, field("subject"), field("resource"), field("code"))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn every_read_set_and_delete_is_audited_without_the_value() {
+    let (_dir, database) = node();
+    let secrets = open(&database);
+    let text = std::str::from_utf8(VALUE).unwrap();
+    let reader = secrets.reader(module(), &[REF]).unwrap();
+
+    secrets.set(REF, VALUE, &ann()).unwrap();
+    reader.get(REF).unwrap();
+    reader.get("secret://shop/prod/other").unwrap_err();
+    reader.get(text).unwrap_err();
+    secrets.set(text, VALUE, &ann()).unwrap_err();
+    secrets.delete(REF, &ann()).unwrap();
+    secrets.delete(REF, &ann()).unwrap_err();
+    reader.get(REF).unwrap_err();
+
+    let (ann, module) = (Value::from(ann().label()), Value::from(module().label()));
+    let entry = |action: &str, outcome, who: &Value, reference: Option<&str>, code: Option<&str>| {
+        (action.to_string(), outcome, who.clone(), Value::from(reference), Value::from(code))
+    };
+    let other = Some("secret://shop/prod/other");
+    assert_eq!(
+        audited(&database),
+        [
+            entry("node.secret_set", Outcome::Ok, &ann, Some(REF), None),
+            entry("node.secret_read", Outcome::Ok, &module, Some(REF), None),
+            entry("node.secret_read", Outcome::Denied, &module, other, Some("node.secret_not_granted")),
+            entry("node.secret_read", Outcome::Denied, &module, None, Some("node.secret_ref")),
+            entry("node.secret_set", Outcome::Denied, &ann, None, Some("node.secret_ref")),
+            entry("node.secret_delete", Outcome::Ok, &ann, Some(REF), None),
+            entry("node.secret_delete", Outcome::Failed, &ann, Some(REF), Some("node.secret_not_found")),
+            entry("node.secret_read", Outcome::Failed, &module, Some(REF), Some("node.secret_not_found")),
+        ]
+    );
+    let written = fs::read_to_string(database.with_file_name("audit.jsonl")).unwrap();
+    assert!(!written.contains("hunter2"), "{written}");
+}
+
+#[tokio::test]
+async fn nothing_is_read_or_changed_that_cannot_be_audited() {
+    let (_dir, database) = node();
+    let secrets = open(&database);
+    secrets.set(REF, VALUE, &ann()).unwrap();
+    let reader = secrets.reader(module(), &[REF]).unwrap();
+    let path = database.with_file_name("audit.jsonl");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+
+    // More often than the hourly share: failed writes do not use it up.
+    for _ in 0..25 {
+        assert_eq!(reader.get(REF).unwrap_err().code, "audit.io");
+    }
+    assert_eq!(secrets.set(REF, b"new", &ann()).unwrap_err().code, "audit.io");
+    assert_eq!(secrets.delete(REF, &ann()).unwrap_err().code, "audit.io");
+
+    fs::remove_dir(&path).unwrap();
+    assert_eq!(read(&secrets, REF).unwrap().expose(), VALUE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flood_of_reads_is_counted_and_keeps_older_entries() {
+    let (_dir, database) = node();
+    let secrets = open(&database);
+    secrets.set(REF, VALUE, &ann()).unwrap();
+    let reader = secrets.reader(module(), &[REF]).unwrap();
+    for n in 0..100 {
+        reader.get(REF).unwrap();
+        reader.get(&format!("secret://shop/prod/guess-{n}")).unwrap_err();
+    }
+    // The set, then ten allowed and ten refused reads.
+    assert_eq!(records(&database).len(), 21);
+
+    tokio::time::sleep(Duration::from_secs(60 * 60 + 1)).await;
+    let counted: Vec<_> = records(&database)
+        .into_iter()
+        .skip(21)
+        .map(|r| (r.action.clone(), r.outcome, r.payload["peer"].clone(), r.payload["suppressed"].clone()))
+        .collect();
+    assert_eq!(counted.len(), 2, "{counted:?}");
+    let who = module().label();
+    for expected in [
+        ("node.reads_suppressed".to_string(), Outcome::Ok, Value::from(format!("{who} {REF}")), Value::from(90)),
+        ("node.refusals_suppressed".to_string(), Outcome::Denied, Value::from(who.clone()), Value::from(90)),
+    ] {
+        assert!(counted.contains(&expected), "{counted:?}");
+    }
 }

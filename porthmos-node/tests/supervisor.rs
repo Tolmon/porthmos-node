@@ -110,7 +110,8 @@ async fn a_module_gets_no_environment_and_no_open_file_of_the_secret_store() {
     let store = dir.path().join("node");
     fs::DirBuilder::new().create(&store).unwrap();
     fs::set_permissions(&store, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let _secrets = Secrets::open(&store.join("node.db")).unwrap();
+    let log = porthmos_audit::AuditLog::open(&store.join("audit.jsonl"), chrono::Utc::now).unwrap();
+    let _secrets = Secrets::open(&store.join("node.db"), log).unwrap();
     let (starts, seen) = (dir.path().join("starts"), dir.path().join("seen"));
     let script = format!("echo \"home=$HOME\" > '{}'; {HEALTHY}", seen.display());
     let mut command = module(&starts, &script);
