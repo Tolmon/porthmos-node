@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use porthmos_api::{MAX_PER_PAGE, Task, TaskState};
+use porthmos_api::control::{MAX_PER_PAGE, Task, TaskState};
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
 use porthmos_ops::{Grants, Operation, Policy, Risk, Subject};

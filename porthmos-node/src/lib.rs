@@ -27,7 +27,7 @@ use std::{
 use bus::Bus;
 use nix::unistd::{Uid, User};
 use porthmos_api::{
-    API_VERSIONS, CONTROL_CAPABILITY, EVENTS_CAPABILITY, Hello, MAX_MESSAGE_BYTES, Message, decode, encode, negotiate,
+    API_VERSIONS, EVENTS_CAPABILITY, Hello, MAX_MESSAGE_BYTES, Message, control as wire, decode, encode, negotiate,
 };
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
@@ -165,18 +165,45 @@ async fn converse(
     let user = User::from_uid(Uid::from_raw(uid)).ok().flatten().ok_or_else(|| Error::new("node.unknown_peer"))?;
 
     let peer = match read(stream).await? {
-        Some(Message::Hello(peer)) => peer,
+        Some(Incoming::Node(Message::Hello(peer))) => peer,
         // A refusal is never answered.
-        Some(Message::Refused { .. }) => return Ok(()),
+        Some(Incoming::Node(Message::Refused { .. })) => return Ok(()),
         _ => return Err(Error::new("node.hello_expected")),
     };
     // Ours goes out before the versions are compared, so the peer can tell which side to update.
     let mut hello = Hello::new(concat!("porthmos-node ", env!("CARGO_PKG_VERSION")));
-    hello.capabilities.extend([EVENTS_CAPABILITY.into(), CONTROL_CAPABILITY.into()]);
+    hello.capabilities.extend([EVENTS_CAPABILITY.into(), wire::CAPABILITY.into()]);
     send(stream, &Message::Hello(hello)).await?;
     negotiate(&API_VERSIONS, &peer)?;
 
-    while let Some(message) = read(stream).await? {
+    while let Some(incoming) = read(stream).await? {
+        let message = match incoming {
+            Incoming::Node(message) => message,
+            // As for events: one page, then the connection ends.
+            Incoming::Control(wire::Message::Control { subject, after }) => {
+                let action = "node.control_read".into();
+                let asked =
+                    pending.insert(Pending { action, operation_id: None, claim: subject, user: user.name.clone() });
+                check_claim(&asked.claim, &user.name)?;
+                *pending = None;
+                let (revision, items, next) =
+                    control::page(&mut db.lock().expect("no holder of the lock panics"), after.as_ref(), PAGE_BYTES)?;
+                return send_control(stream, &wire::Message::ControlPage { revision, items, next }).await;
+            }
+            Incoming::Control(wire::Message::Tasks { subject, after }) => {
+                let action = "node.tasks_read".into();
+                let asked =
+                    pending.insert(Pending { action, operation_id: None, claim: subject, user: user.name.clone() });
+                check_claim(&asked.claim, &user.name)?;
+                *pending = None;
+                let (tasks, next) =
+                    tasks::page(&db.lock().expect("no holder of the lock panics"), after.unwrap_or(0), PAGE_BYTES)?;
+                return send_control(stream, &wire::Message::TaskPage { tasks, next }).await;
+            }
+            Incoming::Control(wire::Message::ControlPage { .. } | wire::Message::TaskPage { .. }) => {
+                return Err(Error::new("node.unexpected_message"));
+            }
+        };
         match message {
             Message::Asking { subject } => {
                 let action = "node.asking".into();
@@ -208,38 +235,22 @@ async fn converse(
                 let until = answer_by.min(Instant::now() + bus::MAX_WAIT);
                 return send(stream, &bus.read(boot.as_deref(), after, until).await).await;
             }
-            // As for events: one page, then the connection ends.
-            Message::Control { subject, after } => {
-                let action = "node.control_read".into();
-                let asked =
-                    pending.insert(Pending { action, operation_id: None, claim: subject, user: user.name.clone() });
-                check_claim(&asked.claim, &user.name)?;
-                *pending = None;
-                let (revision, items, next) =
-                    control::page(&mut db.lock().expect("no holder of the lock panics"), after.as_ref(), PAGE_BYTES)?;
-                return send(stream, &Message::ControlPage { revision, items, next }).await;
-            }
-            Message::Tasks { subject, after } => {
-                let action = "node.tasks_read".into();
-                let asked =
-                    pending.insert(Pending { action, operation_id: None, claim: subject, user: user.name.clone() });
-                check_claim(&asked.claim, &user.name)?;
-                *pending = None;
-                let (tasks, next) =
-                    tasks::page(&db.lock().expect("no holder of the lock panics"), after.unwrap_or(0), PAGE_BYTES)?;
-                return send(stream, &Message::TaskPage { tasks, next }).await;
-            }
             Message::Refused { .. } => break,
-            Message::Hello(_) | Message::EventBatch { .. } | Message::ControlPage { .. } | Message::TaskPage { .. } => {
-                return Err(Error::new("node.unexpected_message"));
-            }
+            Message::Hello(_) | Message::EventBatch { .. } => return Err(Error::new("node.unexpected_message")),
         }
     }
     Ok(())
 }
 
 async fn send(stream: &mut BufReader<UnixStream>, message: &Message) -> Result<(), Error> {
-    let mut line = encode(message)?;
+    send_line(stream, encode(message)?).await
+}
+
+async fn send_control(stream: &mut BufReader<UnixStream>, message: &wire::Message) -> Result<(), Error> {
+    send_line(stream, wire::encode(message)?).await
+}
+
+async fn send_line(stream: &mut BufReader<UnixStream>, mut line: Vec<u8>) -> Result<(), Error> {
     line.push(b'\n');
     stream.write_all(&line).await.map_err(io_error)
 }
@@ -254,7 +265,7 @@ fn check_claim(claim: &Subject, user: &str) -> Result<(), Error> {
 }
 
 /// The next message, or `None` when the peer has finished. Reads no further than the size cap.
-async fn read(stream: &mut BufReader<UnixStream>) -> Result<Option<Message>, Error> {
+async fn read(stream: &mut BufReader<UnixStream>) -> Result<Option<Incoming>, Error> {
     let mut line = Vec::new();
     let mut capped = stream.take(MAX_MESSAGE_BYTES as u64 + 1);
     capped.read_until(b'\n', &mut line).await.map_err(io_error)?;
@@ -266,7 +277,17 @@ async fn read(stream: &mut BufReader<UnixStream>) -> Result<Option<Message>, Err
     } else if line.len() <= MAX_MESSAGE_BYTES {
         return Err(Error::new("api.invalid_message").cause("the message has no end"));
     }
-    decode(&line).map(Some)
+    match decode(&line) {
+        Ok(message) => Ok(Some(Incoming::Node(message))),
+        // Neither set reads it: the first reason stands.
+        Err(error) => wire::decode(&line).map(|message| Some(Incoming::Control(message))).map_err(|_| error),
+    }
+}
+
+/// A message of either set.
+enum Incoming {
+    Node(Message),
+    Control(wire::Message),
 }
 
 fn io_error(error: io::Error) -> Error {

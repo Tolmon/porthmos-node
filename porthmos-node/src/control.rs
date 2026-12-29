@@ -10,7 +10,7 @@
 use std::{env, ffi::OsString, io, io::Read, path::Path};
 
 use nix::unistd::{Uid, User};
-use porthmos_api::{Item, ItemKey, ItemKind, MAX_PER_PAGE};
+use porthmos_api::control::{Item, ItemKey, ItemKind, MAX_PER_PAGE};
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
 use porthmos_ops::Subject;

@@ -11,7 +11,11 @@ use std::{
 };
 
 use nix::unistd::{Uid, User};
-use porthmos_api::{CONTROL_CAPABILITY, Hello, ItemKind, Message, TaskState, decode, encode};
+use porthmos_api::{
+    Hello, Message,
+    control::{self, ItemKind, TaskState},
+    decode, encode,
+};
 use porthmos_node::{control::MAX_BODY_BYTES, store};
 use porthmos_ops::Subject;
 use serde_json::json;
@@ -34,17 +38,21 @@ fn control(database: &Path, words: &[&str], stdin: &str) -> bool {
 }
 
 /// One connection: hello, one question, one answer.
-fn ask(socket: &Path, question: &Message) -> Message {
+fn ask(socket: &Path, question: &control::Message) -> Vec<u8> {
     let mut stream = UnixStream::connect(socket).unwrap();
-    for message in [&Message::Hello(Hello::new("porthmos 0.1.0")), question] {
-        let mut line = encode(message).unwrap();
+    let hello = encode(&Message::Hello(Hello::new("porthmos 0.1.0"))).unwrap();
+    for mut line in [hello, control::encode(question).unwrap()] {
         line.push(b'\n');
         stream.write_all(&line).unwrap();
     }
-    let mut lines = BufReader::new(stream).split(b'\n').map(|line| decode(&line.unwrap()).unwrap());
-    let Some(Message::Hello(hello)) = lines.next() else { panic!("no hello") };
-    assert!(hello.capabilities.iter().any(|capability| capability == CONTROL_CAPABILITY));
+    let mut lines = BufReader::new(stream).split(b'\n').map(Result::unwrap);
+    let Ok(Message::Hello(hello)) = decode(&lines.next().unwrap()) else { panic!("no hello") };
+    assert!(hello.capabilities.iter().any(|capability| capability == control::CAPABILITY));
     lines.next().unwrap()
+}
+
+fn page(socket: &Path, question: &control::Message) -> control::Message {
+    control::decode(&ask(socket, question)).unwrap()
 }
 
 #[test]
@@ -81,8 +89,8 @@ fn a_task_queued_with_no_client_runs_and_its_result_is_read_later() {
     let user = User::from_uid(Uid::current()).unwrap().unwrap().name;
     let subject = Subject::user(&user);
     let task = loop {
-        let Message::TaskPage { mut tasks, next: None } =
-            ask(&socket, &Message::Tasks { subject: subject.clone(), after: None })
+        let control::Message::TaskPage { mut tasks, next: None } =
+            page(&socket, &control::Message::Tasks { subject: subject.clone(), after: None })
         else {
             panic!("no task page")
         };
@@ -97,8 +105,8 @@ fn a_task_queued_with_no_client_runs_and_its_result_is_read_later() {
 
     let (mut after, mut names) = (None, Vec::new());
     for _ in 0..3 {
-        let Message::ControlPage { revision, items, next } =
-            ask(&socket, &Message::Control { subject: subject.clone(), after })
+        let control::Message::ControlPage { revision, items, next } =
+            page(&socket, &control::Message::Control { subject: subject.clone(), after })
         else {
             panic!("no control page")
         };
@@ -112,6 +120,8 @@ fn a_task_queued_with_no_client_runs_and_its_result_is_read_later() {
     let desired = |name: &str| (ItemKind::Desired, name.to_string());
     assert_eq!(names, [desired("a"), desired("b"), (ItemKind::Server, "web-1".into())]);
 
-    let other = Message::Control { subject: Subject::user("somebody-else"), after: None };
-    assert!(matches!(ask(&socket, &other), Message::Refused { code, .. } if code == "node.identity_mismatch"));
+    let other = control::Message::Control { subject: Subject::user("somebody-else"), after: None };
+    assert!(
+        matches!(decode(&ask(&socket, &other)).unwrap(), Message::Refused { code, .. } if code == "node.identity_mismatch")
+    );
 }
