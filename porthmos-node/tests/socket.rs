@@ -9,7 +9,12 @@ use nix::unistd::{Uid, User};
 use porthmos_api::{Hello, MAX_MESSAGE_BYTES, Message, decode, encode};
 use porthmos_audit::{Actor, AuditLog, Entry, Outcome, Record, Rotation};
 use porthmos_error::Error;
-use porthmos_node::{refusals::Refusals, store};
+use porthmos_node::{
+    CONNECTION_LIMIT,
+    bus::{self, Bus, Event},
+    refusals::Refusals,
+    store,
+};
 use porthmos_ops::{Subject, SubjectKind};
 use rusqlite::Connection;
 use tokio::{
@@ -54,7 +59,7 @@ async fn exchange_with(db: &Arc<Mutex<Connection>>, log: &Refusals, bytes: &[u8]
     let (mut peer, node) = UnixStream::pair().unwrap();
     let db = db.clone();
     let log = log.clone();
-    let task = tokio::spawn(async move { porthmos_node::handle(node, LIMIT, &db, &log).await });
+    let task = tokio::spawn(async move { porthmos_node::handle(node, LIMIT, &db, &log, &bus::new()).await });
     // The Node may close before it has read everything.
     let _ = peer.write_all(bytes).await;
     let _ = peer.shutdown().await;
@@ -252,7 +257,7 @@ async fn a_silent_or_slow_peer_is_cut_off() {
         let (dir, db) = node_store();
         let (mut peer, node) = UnixStream::pair().unwrap();
         peer.write_all(&sent).await.unwrap();
-        let end = porthmos_node::handle(node, Duration::from_millis(50), &db, &audit(&dir)).await;
+        let end = porthmos_node::handle(node, Duration::from_millis(50), &db, &audit(&dir), &bus::new()).await;
         assert_eq!(end.unwrap_err().code, "node.timeout");
         let mut reply = Vec::new();
         let _ = peer.read_to_end(&mut reply).await;
@@ -339,7 +344,13 @@ async fn a_served_socket_answers_after_refusing_a_peer() {
     let dir = private_dir(0o700);
     let path = dir.path().join("node.sock");
     let (data, db) = node_store();
-    tokio::spawn(porthmos_node::serve::<()>(porthmos_node::bind(&path).unwrap(), LIMIT, db, open_audit(&data)));
+    tokio::spawn(porthmos_node::serve::<()>(
+        porthmos_node::bind(&path).unwrap(),
+        LIMIT,
+        db,
+        open_audit(&data),
+        bus::new(),
+    ));
     for (sent, answered) in [(b"junk\n".to_vec(), "refused"), (hello(), "hello")] {
         let mut peer = UnixStream::connect(&path).await.unwrap();
         peer.write_all(&sent).await.unwrap();
@@ -388,4 +399,190 @@ async fn suppressed_refusals_are_counted_in_the_log() {
     assert_eq!(records[0].outcome, Outcome::Denied);
     assert_eq!(records[0].payload["peer"], format!("uid:{}", Uid::effective()));
     assert_eq!(records[0].payload["suppressed"], 40);
+}
+
+fn publish(bus: &Bus, source: &str, about: &str) {
+    // Nobody subscribes here; the event is kept all the same.
+    let _ = bus.send(Event { source: source.into(), kind: "module.stopped".into(), about: about.into() });
+}
+
+fn events(boot: Option<&str>, after: Option<u64>) -> Vec<u8> {
+    let subject = Subject::user(me());
+    [hello(), line(&Message::Events { subject, boot: boot.map(Into::into), after })].concat()
+}
+
+/// A served socket with its own bus. The directories live as long as it is needed.
+struct Served {
+    dir: tempfile::TempDir,
+    data: tempfile::TempDir,
+    bus: Bus,
+}
+
+fn served() -> Served {
+    let (dir, bus) = (private_dir(0o700), bus::new());
+    let listener = porthmos_node::bind(&dir.path().join("node.sock")).unwrap();
+    let (data, db) = node_store();
+    tokio::spawn(porthmos_node::serve::<()>(listener, CONNECTION_LIMIT, db, open_audit(&data), bus.clone()));
+    Served { dir, data, bus }
+}
+
+struct Batch {
+    boot: String,
+    next: u64,
+    lost: bool,
+    events: Vec<porthmos_api::Event>,
+}
+
+impl Served {
+    /// Sends one `events` and reads until the Node closes, with our side still open.
+    async fn read(&self, boot: Option<&str>, after: Option<u64>) -> Batch {
+        let mut peer = UnixStream::connect(self.dir.path().join("node.sock")).await.unwrap();
+        peer.write_all(&events(boot, after)).await.unwrap();
+        let mut reply = Vec::new();
+        peer.read_to_end(&mut reply).await.unwrap();
+        match &messages(&reply)[..] {
+            [Message::Hello(hello), Message::EventBatch { boot, next, lost, events }] => {
+                assert_eq!(hello.capabilities, ["events"]);
+                Batch { boot: boot.clone(), next: *next, lost: *lost, events: events.clone() }
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+fn abouts(batch: &Batch) -> Vec<&str> {
+    batch.events.iter().map(|event| event.about.as_str()).collect()
+}
+
+#[tokio::test]
+async fn kept_events_are_read_from_a_cursor_in_batches_and_not_audited() {
+    let node = served();
+    for number in 1..=70 {
+        publish(&node.bus, "proxy", &number.to_string());
+    }
+    let first = node.read(None, None).await;
+    assert_eq!((first.next, first.lost, first.events.len()), (64, false, 64));
+    assert_eq!((first.events[0].seq, first.events[0].source.as_str()), (1, "proxy"));
+    assert!(first.events[0].at > 0);
+    let rest = node.read(Some(&first.boot), Some(first.next)).await;
+    assert_eq!((rest.next, rest.lost), (70, false));
+    assert_eq!(abouts(&rest), ["65", "66", "67", "68", "69", "70"]);
+    assert!(records(&node.data).is_empty());
+}
+
+#[tokio::test]
+async fn a_read_with_nothing_new_waits_for_the_next_event() {
+    let node = served();
+    publish(&node.bus, "proxy", "old");
+    let first = node.read(None, None).await;
+    let bus = node.bus.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        publish(&bus, "proxy", "new");
+    });
+    let began = std::time::Instant::now();
+    let batch = node.read(Some(&first.boot), Some(first.next)).await;
+    assert!(began.elapsed() >= Duration::from_millis(300));
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert_eq!((abouts(&batch), batch.next, batch.lost), (vec!["new"], 2, false));
+}
+
+#[tokio::test]
+async fn a_read_waits_seven_seconds_at_most() {
+    let node = served();
+    let began = std::time::Instant::now();
+    let batch = node.read(None, None).await;
+    let waited = began.elapsed();
+    assert!(waited >= Duration::from_secs(7) && waited < Duration::from_secs(9), "{waited:?}");
+    assert_eq!((batch.next, batch.lost, batch.events.len()), (0, false, 0));
+}
+
+#[tokio::test]
+async fn a_late_read_is_answered_before_the_connection_ends() {
+    let (dir, db) = node_store();
+    let (mut peer, node) = UnixStream::pair().unwrap();
+    peer.write_all(&events(None, None)).await.unwrap();
+    let limit = Duration::from_secs(2);
+    porthmos_node::handle(node, limit, &db, &audit(&dir), &bus::new()).await.unwrap();
+    let mut reply = Vec::new();
+    peer.read_to_end(&mut reply).await.unwrap();
+    assert!(matches!(messages(&reply)[..], [Message::Hello(_), Message::EventBatch { .. }]));
+}
+
+#[tokio::test]
+async fn only_so_many_reads_wait_at_once() {
+    let node = std::sync::Arc::new(served());
+    let mut waiting = tokio::task::JoinSet::new();
+    for _ in 0..32 {
+        let node = node.clone();
+        waiting.spawn(async move { node.read(None, None).await.events.len() });
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let began = std::time::Instant::now();
+    assert!(node.read(None, None).await.events.is_empty());
+    assert!(began.elapsed() < Duration::from_secs(2));
+    assert!(waiting.try_join_next().is_none());
+    publish(&node.bus, "proxy", "x");
+    assert_eq!(waiting.join_all().await, [1; 32]);
+}
+
+#[tokio::test]
+async fn a_flooding_source_loses_only_its_own_events_and_the_reader_is_told() {
+    let node = served();
+    publish(&node.bus, "deploy", "quiet");
+    let first = node.read(None, None).await;
+    for number in 0..1000 {
+        publish(&node.bus, "proxy", &number.to_string());
+    }
+    let batch = node.read(Some(&first.boot), Some(first.next)).await;
+    assert!(batch.lost);
+    assert_eq!((batch.events[0].seq, batch.events[0].about.as_str()), (874, "872"));
+    let all = node.read(None, None).await;
+    assert_eq!((abouts(&all)[0], all.lost), ("quiet", false));
+}
+
+#[tokio::test]
+async fn the_oldest_of_all_go_once_the_ring_is_full() {
+    let node = served();
+    for source in ["a", "b", "c", "d", "e"] {
+        for _ in 0..128 {
+            publish(&node.bus, source, "x");
+        }
+    }
+    let first = node.read(None, None).await;
+    assert_eq!((first.events[0].seq, first.events[0].source.as_str()), (129, "b"));
+}
+
+#[tokio::test]
+async fn a_cursor_from_another_boot_or_beyond_the_newest_is_lost_and_answered_at_once() {
+    let node = served();
+    let began = std::time::Instant::now();
+    let other = node.read(Some("before"), Some(5)).await;
+    assert_eq!((other.lost, other.next, other.events.len()), (true, 0, 0));
+    publish(&node.bus, "proxy", "x");
+    let beyond = node.read(Some(&other.boot), Some(99)).await;
+    assert_eq!((beyond.lost, beyond.next, abouts(&beyond)), (true, 1, vec!["x"]));
+    assert!(began.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn an_event_no_message_can_hold_is_not_kept() {
+    let node = served();
+    publish(&node.bus, "", "x");
+    publish(&node.bus, "proxy", &"a".repeat(129));
+    publish(&node.bus, "proxy", "fits");
+    let batch = node.read(None, None).await;
+    assert_eq!((abouts(&batch), batch.next), (vec!["fits"], 1));
+}
+
+#[tokio::test]
+async fn reading_events_in_another_name_is_refused_and_audited() {
+    let (dir, db) = node_store();
+    let forged = Subject::user(format!("not-{}", me()));
+    let asked = Message::Events { subject: forged, boot: None, after: None };
+    let (reply, end) = exchange_with(&db, &audit(&dir), &[hello(), line(&asked)].concat()).await;
+    assert_eq!(end.unwrap_err().code, "node.identity_mismatch");
+    assert_eq!(messages(&reply).last(), Some(&refused("node.identity_mismatch", None)));
+    assert_eq!(records(&dir)[0].action, "node.events");
+    assert_eq!(records(&dir)[0].outcome, Outcome::Denied);
 }

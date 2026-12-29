@@ -6,6 +6,7 @@ use std::{
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::Path,
     process::{Child, Command, Output, Stdio},
+    sync::{Arc, Mutex},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -183,4 +184,36 @@ fn does_not_outlast_the_limit_when_nobody_reads_stdout() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let mut some = [0; 1];
     unread.read_exact(&mut some).unwrap();
+}
+
+#[tokio::test]
+async fn events_are_read_through_the_bridge() {
+    let dir = private_dir();
+    let socket = dir.path().join("node.sock");
+    // The binary has no module to publish anything, so the Node here is served in this process.
+    let listener = porthmos_node::bind(&socket).unwrap();
+    let db = porthmos_node::store::open(&dir.path().join("node.db"), porthmos_node::store::MIGRATIONS).unwrap();
+    let log = porthmos_audit::AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
+    let bus = porthmos_node::bus::new();
+    let limit = porthmos_node::CONNECTION_LIMIT;
+    tokio::spawn(porthmos_node::serve::<()>(listener, limit, Arc::new(Mutex::new(db)), log, bus.clone()));
+
+    let mut child = bridge(&socket);
+    let subject = Subject::user(User::from_uid(Uid::effective()).unwrap().unwrap().name);
+    let mut input = line(&Message::Hello(Hello::new("test")));
+    input.extend(line(&Message::Events { subject, boot: None, after: None }));
+    // Kept open: the answer has to arrive while the client is still there.
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&input).unwrap();
+    // Published while the read waits.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let about = "nginx".into();
+    let _ = bus.send(porthmos_node::bus::Event { source: "proxy".into(), kind: "service.stopped".into(), about });
+    let output = tokio::task::spawn_blocking(move || ended(child, Duration::from_secs(5))).await.unwrap();
+    drop(stdin);
+
+    assert!(output.status.success(), "{output:?}");
+    let replies: Vec<_> = output.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty()).collect();
+    let Ok(Message::EventBatch { events, next: 1, lost: false, .. }) = decode(replies[1]) else { panic!("{output:?}") };
+    assert_eq!(events[0].about, "nginx");
 }

@@ -2,18 +2,34 @@
 //!
 //! A module writes an event as one JSON line on its stdout and reads the others' on its stdin. The supervisor
 //! stamps who sent it and passes it to every other module; the Node's own parts subscribe to the `Bus`.
-//! Nothing is kept: a subscriber that falls more than `CAPACITY` events behind loses the oldest.
+//! A subscriber that falls more than `CAPACITY` events behind loses the oldest. For clients, the `Bus` also
+//! keeps the newest events in memory, numbered; a restart forgets them.
 
-use std::io::{self, BufRead, Write};
+use std::{
+    collections::VecDeque,
+    io::{self, BufRead, Write},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
 
-use porthmos_api::MAX_TEXT_BYTES;
+use porthmos_api::{MAX_EVENTS_PER_BATCH, MAX_TEXT_BYTES, Message, encode};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc};
+use tokio::{
+    sync::{Semaphore, broadcast, mpsc, watch},
+    time::{Instant, timeout_at},
+};
 
 /// The longest line of an event, either way. Holds the longest `kind` and `about` with every byte escaped.
 pub(crate) const MAX_EVENT_BYTES: usize = 1024;
 /// The most events waiting for one subscriber.
 const CAPACITY: usize = 256;
+/// The most events kept for clients, and the most of them from one source.
+const KEPT: usize = 512;
+const KEPT_PER_SOURCE: usize = 128;
+/// The longest a client's read waits for an event.
+pub(crate) const MAX_WAIT: Duration = Duration::from_secs(7);
+/// The most reads waiting at once, so that they cannot take every connection.
+const MAX_WAITING: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
@@ -26,12 +42,106 @@ pub struct Event {
     pub about: String,
 }
 
-/// shortcut: one queue for all, so a module that floods it pushes out the others' events; limit each source
-/// once there is a module that can.
-pub type Bus = broadcast::Sender<Event>;
+/// Where events are published. Clones share everything.
+#[derive(Clone)]
+pub struct Bus(Arc<Shared>);
+
+struct Shared {
+    live: broadcast::Sender<Event>,
+    /// New at each start, so that a cursor from before it is recognised.
+    boot: String,
+    ring: Mutex<Ring>,
+    /// The newest `seq`, to wake the reads that wait.
+    newest: watch::Sender<u64>,
+    waiting: Semaphore,
+}
+
+#[derive(Default)]
+struct Ring {
+    events: VecDeque<porthmos_api::Event>,
+    last: u64,
+    /// The newest `seq` no longer kept; a cursor below it has missed something.
+    dropped: u64,
+}
 
 pub fn new() -> Bus {
-    broadcast::Sender::new(CAPACITY)
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    Bus(Arc::new(Shared {
+        live: broadcast::Sender::new(CAPACITY),
+        boot: format!("{:x}", started.as_nanos()),
+        ring: Mutex::default(),
+        newest: watch::Sender::new(0),
+        waiting: Semaphore::new(MAX_WAITING),
+    }))
+}
+
+impl Bus {
+    /// Keeps the event and passes it on. The error means nobody is subscribed; it is kept all the same.
+    pub fn send(&self, event: Event) -> Result<usize, broadcast::error::SendError<Event>> {
+        self.keep(&event);
+        self.0.live.send(event)
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.0.live.subscribe()
+    }
+
+    fn ring(&self) -> MutexGuard<'_, Ring> {
+        self.0.ring.lock().expect("no holder of the lock panics")
+    }
+
+    fn keep(&self, event: &Event) {
+        let mut ring = self.ring();
+        let Event { source, kind, about } = event.clone();
+        let at = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
+        let kept = porthmos_api::Event { seq: ring.last + 1, at, source, kind, about };
+        // One that no message can hold would make every read fail for as long as it is kept.
+        let (boot, events) = (self.0.boot.clone(), vec![kept.clone()]);
+        if encode(&Message::EventBatch { boot, next: kept.seq, lost: false, events }).is_err() {
+            eprintln!("an event breaks the bounds of a message and is not kept");
+            return;
+        }
+        let mut of_source = ring.events.iter().enumerate().filter(|(_, old)| old.source == kept.source);
+        let oldest = of_source.next().map(|(index, _)| index);
+        let dropped = match oldest {
+            Some(index) if of_source.count() + 1 >= KEPT_PER_SOURCE => ring.events.remove(index),
+            _ if ring.events.len() >= KEPT => ring.events.pop_front(),
+            _ => None,
+        };
+        if let Some(dropped) = dropped {
+            ring.dropped = ring.dropped.max(dropped.seq);
+        }
+        ring.last = kept.seq;
+        ring.events.push_back(kept);
+        self.0.newest.send_replace(ring.last);
+    }
+
+    /// The `event_batch` that answers a cursor, at once.
+    fn since(&self, boot: Option<&str>, after: Option<u64>) -> Message {
+        let ring = self.ring();
+        let (after, lost) = match (boot, after) {
+            (Some(boot), Some(after)) if boot == self.0.boot && after <= ring.last => (after, after < ring.dropped),
+            (None, None) => (0, false),
+            _ => (0, true),
+        };
+        let newer = ring.events.iter().filter(|event| event.seq > after);
+        let events: Vec<_> = newer.take(MAX_EVENTS_PER_BATCH).cloned().collect();
+        let next = events.last().map_or(ring.last, |event| event.seq);
+        Message::EventBatch { boot: self.0.boot.clone(), next, lost, events }
+    }
+
+    /// As `since`, but with nothing to tell it waits until `until` for an event, if not too many already do.
+    pub(crate) async fn read(&self, boot: Option<&str>, after: Option<u64>, until: Instant) -> Message {
+        // Subscribed first, so an event between the look and the wait still wakes us.
+        let mut newest = self.0.newest.subscribe();
+        let batch = self.since(boot, after);
+        if !matches!(&batch, Message::EventBatch { lost: false, events, .. } if events.is_empty()) {
+            return batch;
+        }
+        let Ok(_waiting) = self.0.waiting.try_acquire() else { return batch };
+        let _ = timeout_at(until, newest.changed()).await;
+        self.since(boot, after)
+    }
 }
 
 /// The event in a module's line, or `None` if it is not one or breaks the bounds.
