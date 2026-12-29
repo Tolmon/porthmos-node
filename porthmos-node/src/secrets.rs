@@ -3,6 +3,9 @@
 //! The key is a file next to the database, readable by the Node's user only. That protects a copy of the
 //! database, not a stolen host. A backup or snapshot of the database must never take the key with it.
 //! No value goes into a log line, an error or `Debug` output.
+//!
+//! Every read, set and delete is audited, allowed or not: who, which reference and the outcome. Nothing is read
+//! or changed that cannot be recorded. Repeated reads and refusals are counted instead (see `refusals`).
 
 use std::{
     fmt, fs, io,
@@ -17,14 +20,20 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use hmac::{Hmac, KeyInit, Mac};
+use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
 use porthmos_manifest::SecretRef;
 use porthmos_ops::Subject;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use crate::store;
+use crate::{handler, refusals::Refusals, store};
+
+const READ: &str = "node.secret_read";
+const SET: &str = "node.secret_set";
+const DELETE: &str = "node.secret_delete";
 
 /// A decrypted value, wiped when dropped. It has no `Display`, and `Debug` shows nothing of it.
 pub struct SecretValue(Zeroizing<Vec<u8>>);
@@ -48,6 +57,9 @@ pub struct Secrets {
     cipher: XChaCha20Poly1305,
     /// Keys the fingerprint: a plain hash of a weak password could be guessed back.
     fingerprints: Zeroizing<[u8; 32]>,
+    log: AuditLog,
+    /// The same log, for what is written only so often.
+    limited: Refusals,
 }
 
 impl fmt::Debug for Secrets {
@@ -58,7 +70,8 @@ impl fmt::Debug for Secrets {
 
 impl Secrets {
     /// Opens the database at `database` and the key `node.key` beside it, which is made at the first start.
-    pub fn open(database: &Path) -> Result<Self, Error> {
+    /// Reading a secret must happen inside a Tokio runtime, as must a refused change.
+    pub fn open(database: &Path, log: AuditLog) -> Result<Self, Error> {
         let db = store::open(database, store::MIGRATIONS)?;
         // A deleted secret is overwritten in the file, not only unlinked.
         db.pragma_update(None, "secure_delete", true).map_err(failed)?;
@@ -67,7 +80,8 @@ impl Secrets {
         let key = node_key(&database.with_file_name("node.key"), in_use)?;
         let cipher = XChaCha20Poly1305::new_from_slice(&*key).map_err(|_| unusable("wrong length"))?;
         let fingerprints = Zeroizing::new(hmac(&*key, &[b"porthmos-node secret fingerprint v1"]));
-        Ok(Self { db: Arc::new(Mutex::new(db)), cipher, fingerprints })
+        let limited = Refusals::new(log.clone());
+        Ok(Self { db: Arc::new(Mutex::new(db)), cipher, fingerprints, log, limited })
     }
 
     /// The Node's database, for the other modules to share.
@@ -82,11 +96,15 @@ impl Secrets {
     /// Stores `value` as a new version of the secret and returns that version. Versions are never reused,
     /// so a changed number always means a changed secret. Earlier versions stay until the secret is deleted.
     pub fn set(&self, reference: &str, value: &[u8], by: &Subject) -> Result<u64, Error> {
+        self.insert(reference, value, by).inspect_err(|error| self.audit_failure(by, SET, reference, error))
+    }
+
+    fn insert(&self, reference: &str, value: &[u8], by: &Subject) -> Result<u64, Error> {
         check(reference)?;
         let mut nonce = [0; 24];
         getrandom::fill(&mut nonce).map_err(failed)?;
         let fingerprint = hmac(&*self.fingerprints, &[reference.as_bytes(), b"\0", value]);
-        let by = serde_json::to_string(by).map_err(failed)?;
+        let created_by = serde_json::to_string(by).map_err(failed)?;
 
         let mut db = self.lock();
         let change = db.transaction().map_err(failed)?;
@@ -94,7 +112,7 @@ impl Secrets {
             .execute(
                 "INSERT INTO secret (path, ciphertext, nonce, created_by, created_at, fingerprint)
                  VALUES (?1, x'', ?2, ?3, unixepoch(), ?4)",
-                params![reference, nonce, by, &fingerprint[..8]],
+                params![reference, nonce, created_by, &fingerprint[..8]],
             )
             .map_err(failed)?;
         // The version is part of what is sealed, and the database hands it out.
@@ -106,20 +124,22 @@ impl Secrets {
         change
             .execute("UPDATE secret SET ciphertext = ?1 WHERE version = ?2", params![sealed, version])
             .map_err(failed)?;
+        self.audit_change(by, SET, reference)?;
         change.commit().map_err(failed)?;
         Ok(version as u64)
     }
 
     /// What a module's engine gets instead of the store: it reads the secrets listed here and no others, and
-    /// writes nothing. It is the only way to read a value. An entry is a whole reference, never a pattern, and
+    /// writes nothing. It is the only way to read a value. `who` is named in the audit log.
+    /// An entry is a whole reference, never a pattern, and
     /// covers the newest value only: a rotated-away one is not readable.
     ///
     /// shortcut: this limits an engine that is handed only the reader; other code in this process can open the
     /// store. A module's own process is kept from the key by `sandbox` and is sent no secret yet.
-    pub fn reader(self: &Arc<Self>, granted: &[&str]) -> Result<SecretReader, Error> {
+    pub fn reader(self: &Arc<Self>, who: Subject, granted: &[&str]) -> Result<SecretReader, Error> {
         granted.iter().try_for_each(|reference| check(reference))?;
         let granted = granted.iter().map(|&reference| reference.to_owned()).collect();
-        Ok(SecretReader { secrets: self.clone(), granted })
+        Ok(SecretReader { secrets: self.clone(), who, granted })
     }
 
     /// The newest value.
@@ -144,25 +164,76 @@ impl Secrets {
     }
 
     /// Removes every version of the secret.
-    pub fn delete(&self, reference: &str) -> Result<(), Error> {
+    pub fn delete(&self, reference: &str, by: &Subject) -> Result<(), Error> {
+        self.remove(reference, by).inspect_err(|error| self.audit_failure(by, DELETE, reference, error))
+    }
+
+    fn remove(&self, reference: &str, by: &Subject) -> Result<(), Error> {
         check(reference)?;
-        match self.lock().execute("DELETE FROM secret WHERE path = ?1", [reference]).map_err(failed)? {
-            0 => Err(not_found()),
-            _ => Ok(()),
+        let mut db = self.lock();
+        let change = db.transaction().map_err(failed)?;
+        if change.execute("DELETE FROM secret WHERE path = ?1", [reference]).map_err(failed)? == 0 {
+            return Err(not_found());
+        }
+        self.audit_change(by, DELETE, reference)?;
+        change.commit().map_err(failed)
+    }
+
+    /// Written in full, and before the change is committed.
+    ///
+    /// shortcut: a loop of successful changes can rotate older entries away; only this process can change a
+    /// secret so far. Bound it when something outside can.
+    fn audit_change(&self, by: &Subject, action: &str, reference: &str) -> Result<(), Error> {
+        handler::append(&self.log, by, action, Outcome::Ok, entry(by, reference, None))
+    }
+
+    /// The failure stands whether or not it could be written down.
+    fn audit_failure(&self, who: &Subject, action: &str, reference: &str, error: &Error) {
+        let outcome = match error.code.as_ref() {
+            "node.secret_ref" | "node.secret_not_granted" => Outcome::Denied,
+            _ => Outcome::Failed,
+        };
+        let payload = entry(who, reference, Some(&error.code));
+        if let Err(unwritten) = self.limited.append(&who.label(), who, action, outcome, payload) {
+            eprintln!("audit of a refused secret operation failed: {}", unwritten.code);
         }
     }
+}
+
+/// A text that is not a reference may be a value handed in by mistake, so it is left out.
+fn entry(who: &Subject, reference: &str, code: Option<&str>) -> Value {
+    json!({
+        "subject": who.label(),
+        "on_behalf_of": who.on_behalf_of,
+        "device": who.device,
+        "resource": SecretRef::parse(reference).map(|_| reference),
+        "code": code,
+    })
 }
 
 /// Reading for one module, limited to what it was granted; see `Secrets::reader`.
 #[derive(Debug)]
 pub struct SecretReader {
     secrets: Arc<Secrets>,
+    who: Subject,
     granted: Vec<String>,
 }
 
 impl SecretReader {
-    /// The newest value.
+    /// The newest value. A reader's repeated reads of one secret are counted past the hourly share.
     pub fn get(&self, reference: &str) -> Result<SecretValue, Error> {
+        let Self { secrets, who, .. } = self;
+        self.granted_value(reference)
+            .and_then(|value| {
+                // Recorded before the value is handed out.
+                let share = format!("{} {reference}", who.label());
+                secrets.limited.append(&share, who, READ, Outcome::Ok, entry(who, reference, None))?;
+                Ok(value)
+            })
+            .inspect_err(|error| secrets.audit_failure(who, READ, reference, error))
+    }
+
+    fn granted_value(&self, reference: &str) -> Result<SecretValue, Error> {
         check(reference)?;
         if !self.granted.iter().any(|granted| granted == reference) {
             return Err(Error::new("node.secret_not_granted"));
