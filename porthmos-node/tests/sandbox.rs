@@ -124,21 +124,32 @@ fn a_module_not_started_by_systemd_does_not_run() {
 
 #[test]
 fn a_module_with_outbound_access_connects_out_and_takes_no_port() {
+    outbound("outbound", &["connect over TCP", "resolve a name"]);
+}
+
+#[test]
+fn a_fetching_module_may_also_run_ssh_with_a_key_in_its_folder_in_memory() {
+    let also = ["read the user names", "use the folder in memory", "run ssh"];
+    outbound("fetch", &[&["connect over TCP", "resolve a name"][..], &also].concat());
+}
+
+fn outbound(mode: &str, may: &[&str]) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    for name in ["own", "other"] {
+    for name in ["own", "other", "runtime"] {
         fs::DirBuilder::new().mode(0o700).create(root.join(name)).unwrap();
     }
     fs::write(root.join("other/file"), "kept").unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let _node = UnixListener::bind(root.join("node.sock")).unwrap();
-    let abstracted = format!("porthmos-probe-{}", std::process::id());
+    let abstracted = format!("porthmos-probe-{}-{mode}", std::process::id());
     let _abstract = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&abstracted).unwrap()).unwrap();
     let _systemd = UnixDatagram::bind(root.join("notify.sock")).unwrap();
     let module = UnixListener::bind(root.join("module.sock")).unwrap();
 
     let mut command = Command::new(probe());
-    command.arg("outbound").env_clear().env("PATH", "/usr/bin:/bin");
+    command.arg(mode).env_clear().env("PATH", "/usr/bin:/bin");
+    command.env("RUNTIME_DIRECTORY", root.join("runtime"));
     command.env("STATE_DIRECTORY", root.join("own")).env("NOTIFY_SOCKET", root.join("notify.sock"));
     command.env("PROBE_OTHER", root.join("other")).env("PROBE_SOCKET", root.join("node.sock"));
     command.env("PROBE_PORT", tcp.local_addr().unwrap().port().to_string()).env("PROBE_ABSTRACT", abstracted);
@@ -152,5 +163,5 @@ fn a_module_with_outbound_access_connects_out_and_takes_no_port() {
 
     let report = fs::read_to_string(root.join("own/report")).unwrap();
     let worked: Vec<&str> = report.lines().filter_map(|line| line.strip_prefix("true ")).collect();
-    assert_eq!(worked, ["connect over TCP", "resolve a name"], "{report}");
+    assert_eq!(worked, may, "{report}");
 }

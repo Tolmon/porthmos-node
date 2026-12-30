@@ -36,7 +36,7 @@ fn main() -> ExitCode {
                     Ok(scrape) => recorder.scraped(scrape),
                     Err(error) => tracing::warn!("a scrape cannot be read: {}", error.code),
                 },
-                // Proxy's and notify's, never ours.
+                // Proxy's, notify's and repo's, never ours.
                 Told::Routes(_) | Told::Config(_) | Told::Event(_) => {}
                 Told::Asked(id, question) => {
                     // An empty answer tells the Node there is none, without making it wait.

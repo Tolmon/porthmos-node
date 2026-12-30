@@ -12,6 +12,7 @@ pub mod helper;
 pub mod module;
 pub mod notify;
 pub mod refusals;
+pub mod repo;
 pub mod roles;
 pub mod routes;
 pub mod secrets;
@@ -20,13 +21,14 @@ pub mod supervisor;
 pub mod tasks;
 
 /// The modules the package ships, each with its units in `debian/`.
-pub const MODULES: [&str; 6] = [DISCOVERY, METRICS, PROXY, SCRAPE, NOTIFY, CHECKS];
+pub const MODULES: [&str; 7] = [DISCOVERY, METRICS, PROXY, SCRAPE, NOTIFY, CHECKS, REPO];
 const DISCOVERY: &str = "discovery";
 const METRICS: &str = "metrics";
 const PROXY: &str = "proxy";
 const SCRAPE: &str = "scrape";
 const NOTIFY: &str = "notify";
 const CHECKS: &str = "checks";
+const REPO: &str = "repo";
 
 pub use module::check_kernel;
 

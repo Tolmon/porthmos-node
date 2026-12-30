@@ -72,8 +72,8 @@ cp "$probe" "$tmp/probe"
 cp "$discovery_probe" "$tmp/discovery_probe"
 scp "${options[@]}" -P "$port" "$tmp/node.deb" "$tmp/sandbox-test" "$tmp/probe" "$tmp/discovery_probe" \
     "$here/helper-check.sh" "$here/module-check.sh" "$here/sshd-check.sh" "$here/roles-check.sh" "$here/hello.py" \
-    "$here/discovery-check.py" "$here/metrics-check.py" "$here/notify-check.sh" "$here/notify-check.py" "$here/checks-check.sh" "$here/checks-check.py" "$here/scrape-check.sh" check@127.0.0.1:
-guest 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./node.deb'
+    "$here/discovery-check.py" "$here/metrics-check.py" "$here/notify-check.sh" "$here/notify-check.py" "$here/checks-check.sh" "$here/checks-check.py" "$here/repo-check.sh" "$here/scrape-check.sh" check@127.0.0.1:
+guest 'sudo apt-get update -q && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./node.deb'
 guest 'sleep 2'
 
 if [ "$expect" = supported ]; then
@@ -134,6 +134,9 @@ if [ "$expect" = supported ]; then
     guest 'sudo ./notify-check.sh'
     echo "== HTTP, TCP and certificate checks run, group their failures and can be silenced"
     guest 'sudo ./checks-check.sh'
+    echo "== a private manifest repository is read over SSH, and its deploy key is written nowhere"
+    # The image's own sshd is what the repository is served by, on a port of its own.
+    guest 'sudo ./repo-check.sh'
 else
     echo "== an older kernel is refused, and told why"
     guest '! systemctl is-active porthmos-node'

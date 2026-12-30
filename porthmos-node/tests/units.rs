@@ -107,6 +107,19 @@ fn outbound_access_opens_the_network_but_link_local_and_multicast() {
     assert!(!out.contains("PrivateNetwork") && !out.contains("IPAddressAllow"));
 }
 
+#[test]
+fn fetch_access_is_outbound_with_a_folder_in_memory_and_a_file_limit() {
+    let program = "/usr/lib/porthmos-node/probe";
+    let out = units("probe", program, Access::Outbound).unwrap().service;
+    let fetch = units("probe", program, Access::Fetch).unwrap().service;
+    let added: Vec<&str> = fetch.lines().filter(|line| !out.lines().any(|other| other == *line)).collect();
+    assert_eq!(
+        added,
+        ["RuntimeDirectory=porthmos-module-probe", "RuntimeDirectoryMode=0700", "LimitFSIZE=32M", "OOMPolicy=continue"]
+    );
+    assert!(out.lines().all(|line| fetch.lines().any(|other| other == line)));
+}
+
 /// The package ships these files; they must say what `units` says.
 #[test]
 fn the_packaged_units_are_the_ones_units_writes() {
@@ -117,6 +130,7 @@ fn the_packaged_units_are_the_ones_units_writes() {
         ("scrape", Access::Loopback),
         ("notify", Access::Outbound),
         ("checks", Access::Outbound),
+        ("repo", Access::Fetch),
     ];
     assert_eq!(access.map(|(name, _)| name), porthmos_node::MODULES);
     for (name, access) in access {
