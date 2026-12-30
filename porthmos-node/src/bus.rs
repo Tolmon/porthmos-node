@@ -293,7 +293,7 @@ pub enum Told {
     Scraped(Vec<u8>),
     /// The routes the desired state holds, unchecked.
     Routes(Vec<u8>),
-    /// Notify's channels and their secrets.
+    /// Notify's channels or repo's entries, with their secrets.
     Config(Vec<u8>),
     /// What another module announced.
     Event(Event),

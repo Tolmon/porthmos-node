@@ -113,12 +113,12 @@ async fn loopback() -> io::Result<()> {
 
 /// What a module with `Access::Outbound` may and may not do, written as `attempts`. `PROBE_ABSTRACT` names an
 /// abstract socket somebody outside listens on.
-async fn outbound() -> io::Result<()> {
+async fn outbound(fetch: bool) -> io::Result<()> {
     let port = env::var("PROBE_PORT").ok().and_then(|port| port.parse::<u16>().ok()).unwrap_or(0);
     let path = |name| env::var_os(name).map(PathBuf::from).unwrap_or_default();
     let name = env::var("PROBE_ABSTRACT").unwrap_or_default();
     let abstracted = SocketAddr::from_abstract_name(name).and_then(|name| UnixStream::connect_addr(&name));
-    let tried = [
+    let mut tried = vec![
         ("connect over TCP", TcpStream::connect(("127.0.0.1", port)).is_ok()),
         ("resolve a name", ("localhost", port).to_socket_addrs().is_ok()),
         ("listen", TcpListener::bind("127.0.0.1:0").is_ok()),
@@ -129,6 +129,16 @@ async fn outbound() -> io::Result<()> {
         ("connect to an abstract socket", abstracted.is_ok()),
         ("read another module's file", fs::read(path("PROBE_OTHER").join("file")).is_ok()),
     ];
+    if fetch {
+        let runtime = module::runtime_folder().unwrap_or_default().join("key");
+        let runs = |program| Command::new(program).arg("-V").output().is_ok_and(|done| done.status.success());
+        tried.extend([
+            ("read the user names", fs::read("/etc/passwd").is_ok()),
+            ("read the rest of /etc", fs::read("/etc/group").is_ok()),
+            ("use the folder in memory", fs::write(&runtime, "key").is_ok() && fs::remove_file(&runtime).is_ok()),
+            ("run ssh", runs("/usr/bin/ssh")),
+        ]);
+    }
     let report: String = tried.iter().map(|(what, worked)| format!("{worked} {what}\n")).collect();
     fs::write("report.part", report)?;
     fs::rename("report.part", "report")?;
@@ -149,7 +159,8 @@ fn main() -> ExitCode {
             let allowed = env::var("PROBE_PORT").ok().and_then(|port| port.parse().ok()).into_iter().collect();
             module::run_scrape(|| Ok(((), allowed)), |()| loopback()).and_then(|done| done)
         }
-        ["outbound"] => module::run(module::Access::Outbound, outbound()).and_then(|done| done),
+        ["outbound"] => module::run(module::Access::Outbound, outbound(false)).and_then(|done| done),
+        ["fetch"] => module::run(module::Access::Fetch, outbound(true)).and_then(|done| done),
         _ => Err(io::Error::other("usage: probe [units <program>]")),
     };
     match done {

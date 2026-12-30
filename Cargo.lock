@@ -752,6 +752,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "porthmos-module-repo"
+version = "0.1.0"
+dependencies = [
+ "nix",
+ "porthmos-manifest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "porthmos-module-scrape"
 version = "0.1.0"
 dependencies = [
@@ -798,6 +812,7 @@ dependencies = [
  "porthmos-module-metrics",
  "porthmos-module-notify",
  "porthmos-module-proxy",
+ "porthmos-module-repo",
  "porthmos-module-scrape",
  "porthmos-monitor",
  "porthmos-net",

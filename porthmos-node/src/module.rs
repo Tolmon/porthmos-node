@@ -4,8 +4,8 @@
 //! its socket and hands it over as stdin. `run` takes the Node's connection from it and then applies Landlock
 //! and seccomp, so the module speaks on stdin and stdout and can reach nothing else.
 //!
-//! The further accesses that can be declared are `Access::ReadHost`, `Access::Loopback`, `Access::Caddy` and
-//! `Access::Outbound`. What is
+//! The further accesses that can be declared are `Access::ReadHost`, `Access::Loopback`, `Access::Caddy`,
+//! `Access::Outbound` and `Access::Fetch`. What is
 //! root-equivalent (Docker, packages, services) never is: the discovery module alone holds a connection to the
 //! helper, which only lists (containers and what they use, services, interface addresses) and changes nothing.
 
@@ -59,6 +59,10 @@ pub enum Access {
     /// it cannot be narrower: that it connects only to what is configured is a rule of its code. Only notify
     /// and checks have it.
     Outbound,
+    /// `Outbound`, for running `git` over `ssh`: it may also read `/etc/passwd` (`ssh` insists on the user
+    /// names) and has a folder in memory for a key while it is used (`RuntimeDirectory=`). No file it or what it
+    /// starts writes may be over 32 MiB. Only repo has it.
+    Fetch,
 }
 
 /// The files that declare one module, to be shipped in the package as they are.
@@ -85,6 +89,13 @@ pub fn units(name: &str, program: &str, access: Access) -> io::Result<Units> {
         return refuse("a module's program is a plain path under /usr");
     }
     let unit = format!("porthmos-module-{name}");
+    // One of what it starts running out of memory or outgrowing a file is a failed fetch, not the module's end.
+    let fetch = match access {
+        Access::Fetch => {
+            format!("RuntimeDirectory={unit}\nRuntimeDirectoryMode=0700\nLimitFSIZE=32M\nOOMPolicy=continue\n")
+        }
+        _ => String::new(),
+    };
     let (mut allowed, mut families, mut denied, mut core) = ("", "AF_UNIX", "any", "");
     let mut umask = "0077";
     let (network, home, hostname, processes) = match access {
@@ -107,7 +118,7 @@ pub fn units(name: &str, program: &str, access: Access) -> io::Result<Units> {
                             PrivateNetwork=yes\n";
             (declared, "yes", "yes", "ProcSubset=pid")
         }
-        Access::Outbound => {
+        Access::Outbound | Access::Fetch => {
             (families, denied) = ("AF_UNIX AF_INET AF_INET6", "link-local multicast");
             // Notify holds secrets in memory: none of it goes to disk in a dump.
             core = "LimitCORE=0\n";
@@ -151,7 +162,7 @@ Group={unit}
 StateDirectory=porthmos-modules/{name}
 StateDirectoryMode=0700
 UMask={umask}
-
+{fetch}
 MemoryMax=64M
 MemorySwapMax=0
 {core}TasksMax=32
@@ -265,12 +276,21 @@ fn enter<C, T, W: Future<Output = T>>(
     let (made, ports) = connect()?;
 
     env::set_current_dir(&folder)?;
-    confine_files(&folder, access, &ports).map_err(io::Error::other)?;
+    let runtime = match access {
+        Access::Fetch => Some(runtime_folder().ok_or_else(|| missing("no RUNTIME_DIRECTORY"))?),
+        _ => None,
+    };
+    confine_files(&folder, runtime.as_deref(), access, &ports).map_err(io::Error::other)?;
     confine_calls(access).map_err(io::Error::other)?;
     systemd.send(b"READY=1")?;
 
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     Ok(runtime.block_on(async { beat(work(made), &systemd).await }))
+}
+
+/// The folder in memory that systemd makes for a module with `Access::Fetch`.
+pub fn runtime_folder() -> Option<PathBuf> {
+    env::var_os("RUNTIME_DIRECTORY").map(PathBuf::from).filter(|path| path.is_absolute())
 }
 
 async fn beat<T>(work: impl Future<Output = T>, systemd: &UnixDatagram) -> T {
@@ -303,11 +323,29 @@ pub fn check_kernel() -> io::Result<()> {
     })
 }
 
+/// What `Access::Outbound` reads of the host.
+const RESOLVING: [&str; 7] = [
+    "/etc/resolv.conf",
+    "/run/systemd/resolve",
+    "/etc/hosts",
+    "/etc/host.conf",
+    "/etc/nsswitch.conf",
+    "/etc/gai.conf",
+    "/etc/ssl/certs",
+];
+/// What `Access::Fetch` reads of it.
+const FETCHING: [&str; 8] = {
+    let [a, b, c, d, e, f, g] = RESOLVING;
+    [a, b, c, d, e, f, g, "/etc/passwd"]
+};
+
 /// The file rights the sandbox decides on, truncating included.
 const FILES: ABI = ABI::V3;
 
 /// A module reads and writes its own folder, reads and runs what is under `/usr`, and reads what it declared.
-fn confine_files(folder: &Path, access: Access, ports: &[u16]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn confine_files(
+    folder: &Path, runtime: Option<&Path>, access: Access, ports: &[u16],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let read = AccessFs::ReadFile | AccessFs::ReadDir;
     let run = read | AccessFs::Execute;
     let own = AccessFs::from_all(FILES)
@@ -319,15 +357,10 @@ fn confine_files(folder: &Path, access: Access, ports: &[u16]) -> Result<(), Box
         // What resolving a name and checking a certificate read. systemd-resolved and `update-ca-certificates`
         // replace their files, so their folders are named.
         // shortcut: a replaced /etc/hosts or nsswitch.conf is not read again until the module restarts.
-        Access::Outbound => &[
-            "/etc/resolv.conf",
-            "/run/systemd/resolve",
-            "/etc/hosts",
-            "/etc/host.conf",
-            "/etc/nsswitch.conf",
-            "/etc/gai.conf",
-            "/etc/ssl/certs",
-        ],
+        Access::Outbound => &RESOLVING,
+        // And the user names, which `ssh` insists on. `useradd` replaces that file, and the rule is for the one
+        // there was: repo ends itself then, and the next one is granted the new one.
+        Access::Fetch => &FETCHING,
         // The two KVM modules for `nested` alone; one that is not loaded is left out.
         Access::ReadHost => {
             &["/proc", "/sys/class/net", "/sys/devices", "/sys/module/kvm_intel", "/sys/module/kvm_amd"]
@@ -343,6 +376,9 @@ fn confine_files(folder: &Path, access: Access, ports: &[u16]) -> Result<(), Box
         // Where it replaces the routes file. Skipped while the blueprint has not made it.
         let replace = read | AccessFs::WriteFile | AccessFs::MakeReg | AccessFs::RemoveFile | AccessFs::Truncate;
         rules = rules.add_rules(path_beneath_rules(["/var/lib/porthmos-caddy"], replace))?;
+    }
+    if let Some(runtime) = runtime {
+        rules = rules.add_rule(PathBeneath::new(PathFd::new(runtime)?, own))?;
     }
     rules
         .set_compatibility(CompatLevel::BestEffort)
@@ -370,7 +406,9 @@ fn rules(access: Access) -> Result<RulesetCreated, RulesetError> {
         Access::Caddy => rules = rules.scope(Scope::AbstractUnixSocket)?,
         // It may connect anywhere, but takes no port; nor, sharing the host's network namespace, does it
         // reach the host's abstract Unix sockets.
-        Access::Outbound => rules = rules.handle_access(AccessNet::BindTcp)?.scope(Scope::AbstractUnixSocket)?,
+        Access::Outbound | Access::Fetch => {
+            rules = rules.handle_access(AccessNet::BindTcp)?.scope(Scope::AbstractUnixSocket)?
+        }
         Access::Nothing | Access::ReadHost => {}
     }
     rules.create()
@@ -421,7 +459,7 @@ fn confine_calls(access: Access) -> Result<(), Box<dyn std::error::Error + Send 
         rules.remove(&libc::SYS_connect);
         rules.insert(libc::SYS_socket, all_but_unix_stream()?);
     }
-    if access == Access::Outbound {
+    if matches!(access, Access::Outbound | Access::Fetch) {
         // TCP, and UDP for names; nothing listens. No new Unix datagram socket, to turn towards another.
         // shortcut: resolving a name needs `connect` and `sendmmsg`, which would also turn the socket to systemd
         // towards another local datagram socket; refuse them by descriptor if that ever matters.

@@ -8,7 +8,7 @@ use std::{
 
 use porthmos_audit::AuditLog;
 use porthmos_node::{
-    CONNECTION_LIMIT, bridge, bus, checks, control, helper, notify,
+    CONNECTION_LIMIT, bridge, bus, checks, control, helper, notify, repo,
     roles::{Gate, Groups},
     routes,
     secrets::Secrets,
@@ -123,7 +123,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Owners change secrets over the socket; only notify is sent any. Makes the Node key at the first start.
+    // Owners change secrets over the socket; only notify and repo are sent any. Makes the Node key at the first start.
     let secrets = match Secrets::open(&database, log.clone()) {
         Ok(secrets) => Arc::new(secrets),
         Err(error) => {
@@ -135,6 +135,7 @@ async fn main() -> ExitCode {
     let bus = bus::new();
     tokio::spawn(notify::run(secrets.clone(), bus.clone()));
     tokio::spawn(checks::run(secrets.clone(), bus.clone()));
+    tokio::spawn(repo::run(secrets.clone(), bus.clone()));
     for name in porthmos_node::MODULES {
         let socket = PathBuf::from(format!("/run/porthmos-modules/{name}.sock"));
         tokio::spawn(supervise(name, socket, Limits::default(), bus.clone()));
