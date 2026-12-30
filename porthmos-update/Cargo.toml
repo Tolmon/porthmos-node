@@ -18,6 +18,10 @@ http = ["dep:reqwest", "dep:tokio"]
 # Download another program at a version and checksum fixed by the caller.
 pinned = ["http"]
 
+[[example]]
+name = "self_update"
+required-features = ["http"]
+
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true

@@ -33,6 +33,7 @@ impl Product {
 
 /// Which releases a user follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Channel {
     /// Releases without a pre-release tag, or with one other than `dev`.
     Stable,
