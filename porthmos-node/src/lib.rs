@@ -43,7 +43,7 @@ use porthmos_error::Error;
 use porthmos_ops::{Subject, SubjectKind};
 use refusals::Refusals;
 use roles::{Gate, Role};
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction};
 use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -228,9 +228,9 @@ fn permit(incoming: &Incoming) -> Option<(Role, Pending)> {
     match incoming {
         Incoming::Node(Message::Asking { subject }) => asked(Viewer, "node.asking", subject, None, None),
         Incoming::Node(Message::Events { subject, .. }) => asked(Viewer, "node.events", subject, None, None),
-        // Not a read: it can raise the epoch, which fences every later write out.
+        // Not a read: it takes an operation id. The action is ours, so a peer cannot write what it likes there.
         Incoming::Node(Message::Request { operation_id, operation, subject, .. }) => {
-            asked(Owner, operation, subject, Some(operation_id), None)
+            asked(Owner, "node.request", subject, Some(operation_id), Some(operation.clone()))
         }
         Incoming::Discovery(discovery::Message::Discovery { subject }) => {
             asked(Viewer, "node.discovery_read", subject, None, None)
@@ -295,8 +295,16 @@ async fn converse(
         match incoming {
             Incoming::Node(Message::Asking { .. }) => *pending = None,
             // No operation exists yet, so an accepted request ends here. `revision` has no rule yet.
-            Incoming::Node(Message::Request { operation_id, epoch, .. }) => {
-                store::accept(&mut database(), &operation_id, epoch)?;
+            Incoming::Node(Message::Request { operation_id, operation, epoch, .. }) => {
+                gate.take_write(uid)?;
+                let by = peer.subject();
+                let payload = json!({
+                    "subject": by.label(), "role": by.roles.first(),
+                    "operation_id": operation_id, "resource": operation,
+                });
+                once(&mut database(), &operation_id, epoch, |_| {
+                    handler::append(&gate.log, &by, "node.request", Outcome::Ok, payload)
+                })?;
                 *pending = None;
             }
             // Each of these answers ends the connection: the client asks again on a new one.
@@ -334,32 +342,35 @@ async fn converse(
     Ok(())
 }
 
-/// Takes a write's `operation_id`. There is no control plane to have a term, and taking one from a user would
-/// fence every later write out.
-fn once(db: &mut Connection, operation_id: &str, epoch: u64) -> Result<(), Error> {
+/// Does `work` once per `operation_id`, in one transaction with taking it. There is no control plane to have
+/// a term, and taking one from a user would fence every later write out.
+fn once<T>(
+    db: &mut Connection, operation_id: &str, epoch: u64, work: impl FnOnce(&Transaction) -> Result<T, Error>,
+) -> Result<T, Error> {
     if epoch != 0 {
         return Err(Error::new("node.epoch_unsupported"));
     }
-    store::accept(db, operation_id, 0)
+    store::accept(db, operation_id, 0, work)
 }
 
 /// Makes the change a permitted `write` message asks for, once per `operation_id`, audited in the same step.
 fn apply(db: &mut Connection, gate: &Gate, by: &Subject, message: write::Message) -> Result<write::Message, Error> {
     match message {
         write::Message::SetItem { operation_id, epoch, kind, name, body, .. } => {
-            once(db, &operation_id, epoch)?;
             let body = serde_json::Value::Object(body).to_string();
-            let revision = control::change(db, &gate.log, by, kind.into(), &name, Some(&body))?;
+            let revision = once(db, &operation_id, epoch, |entry| {
+                control::change_in(entry, &gate.log, by, kind.into(), &name, Some(&body))
+            })?;
             Ok(write::Message::Changed { operation_id, revision })
         }
         write::Message::RemoveItem { operation_id, epoch, kind, name, .. } => {
-            once(db, &operation_id, epoch)?;
-            let revision = control::change(db, &gate.log, by, kind.into(), &name, None)?;
+            let revision = once(db, &operation_id, epoch, |entry| {
+                control::change_in(entry, &gate.log, by, kind.into(), &name, None)
+            })?;
             Ok(write::Message::Changed { operation_id, revision })
         }
         write::Message::QueueTask { operation_id, epoch, operation, .. } => {
-            once(db, &operation_id, epoch)?;
-            let task = tasks::queue(db, &gate.log, by, &operation)?;
+            let task = once(db, &operation_id, epoch, |entry| tasks::queue_in(entry, &gate.log, by, &operation))?;
             Ok(write::Message::TaskQueued { operation_id, task })
         }
         write::Message::Changed { .. } | write::Message::TaskQueued { .. } => {

@@ -12,7 +12,7 @@ use porthmos_api::control::{MAX_PER_PAGE, Task, TaskState};
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
 use porthmos_ops::{Grants, Operation, Policy, Risk, Subject};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
@@ -35,12 +35,19 @@ const LIMITS: Limits =
 /// Queues `operation` for the Node to run and returns the task's id. On disk and audited before this
 /// returns, or not queued.
 pub fn queue(db: &mut Connection, log: &AuditLog, by: &Subject, operation: &str) -> Result<u64, Error> {
+    let entry = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
+    let id = queue_in(&entry, log, by, operation)?;
+    entry.commit().map_err(failed)?;
+    Ok(id)
+}
+
+/// `queue` as part of the caller's transaction, which has to be committed.
+pub(crate) fn queue_in(entry: &Transaction, log: &AuditLog, by: &Subject, operation: &str) -> Result<u64, Error> {
     let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._".contains(&byte);
     if operation.is_empty() || operation.len() > 128 || !operation.bytes().all(plain) {
         return Err(Error::new("node.control_invalid").cause("an operation is lower case, digits, `.` and `_`"));
     }
     let queued_by = serde_json::to_string(by).map_err(failed)?;
-    let entry = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
     let waiting: i64 =
         entry.query_row("SELECT count(*) FROM task WHERE state = 'queued'", [], |row| row.get(0)).map_err(failed)?;
     if waiting >= MAX_QUEUED {
@@ -59,7 +66,6 @@ pub fn queue(db: &mut Connection, log: &AuditLog, by: &Subject, operation: &str)
         "subject": by.label(), "role": by.roles.first(), "resource": format!("task/{id}"), "operation": operation,
     });
     handler::append(log, by, "node.task_queued", Outcome::Ok, payload)?;
-    entry.commit().map_err(failed)?;
     Ok(id as u64)
 }
 

@@ -6,7 +6,7 @@ set -euo pipefail
 
 node=/run/porthmos-node/node.sock
 log=/var/lib/porthmos-node/audit.jsonl
-users="pr-viewer pr-operator pr-owner pr-removed pr-none"
+users="pr-viewer pr-operator pr-owner pr-removed pr-none pr-orphan"
 
 cleanup() { for user in $users; do userdel "$user" 2>/dev/null || true; done; }
 trap cleanup EXIT
@@ -18,6 +18,7 @@ useradd --no-create-home --groups porthmos,porthmos-operator pr-operator
 useradd --no-create-home --groups porthmos,porthmos-owner pr-owner
 useradd --no-create-home --groups porthmos pr-removed
 useradd --no-create-home pr-none
+useradd --no-create-home --groups porthmos-operator,porthmos-owner pr-orphan
 
 # One connection: hello, then `message` with SUBJECT and ID filled in. Prints the last answer.
 client='
@@ -49,6 +50,9 @@ out=$(setpriv --reuid=pr-none --regid=porthmos --clear-groups python3 -c "$clien
 grep -q node.no_role <<<"$out" || fail "an account without a role was not refused: $out"
 if out=$(ask pr-none "$read_state" 2>&1); then fail "an account outside porthmos reached the socket: $out"; fi
 grep -q PermissionError <<<"$out" || fail "it failed for another reason: $out"
+# Owner and operator, but taken out of porthmos: a session that kept the group still gets nothing.
+out=$(setpriv --reuid=pr-orphan --regid=porthmos --clear-groups python3 -c "$client" $node pr-orphan "$read_state")
+grep -q node.no_role <<<"$out" || fail "an owner outside porthmos was not refused: $out"
 
 echo "== a viewer reads and cannot write"
 ask pr-viewer "$read_state" | grep -q '"type":"control_page"' || fail "the viewer cannot read"

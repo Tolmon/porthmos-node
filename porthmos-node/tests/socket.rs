@@ -127,33 +127,51 @@ async fn a_repeated_operation_id_is_refused_also_after_a_restart() {
     assert_eq!(ask(&open_store(&dir), &[request("a", 0)]).await, repeated);
 }
 
+/// Takes `id` at `epoch` as a control plane will, which the socket does not let anyone do yet.
+fn accept(db: &Arc<Mutex<Connection>>, id: &str, epoch: u64) -> Option<String> {
+    store::accept(&mut db.lock().unwrap(), id, epoch, |_| Ok(())).err().map(|error| error.code.into_owned())
+}
+
 #[tokio::test]
 async fn a_stale_epoch_is_refused_also_after_a_restart() {
     let (dir, db) = node_store();
-    assert_eq!(ask(&db, &[request("a", 0), request("b", 7), request("c", 7)]).await, None);
-    let stale = Some(refused("node.epoch_stale", Some("d")));
-    assert_eq!(ask(&db, &[request("d", 6)]).await, stale);
+    for (id, epoch) in [("a", 0), ("b", 7), ("c", 7)] {
+        assert_eq!(accept(&db, id, epoch), None);
+    }
+    let stale = Some("node.epoch_stale".to_owned());
+    assert_eq!(accept(&db, "d", 6), stale);
     drop(db);
     let db = open_store(&dir);
-    assert_eq!(ask(&db, &[request("d", 0)]).await, stale);
+    assert_eq!(accept(&db, "d", 0), stale);
     // The refusal did not use the id up.
-    assert_eq!(ask(&db, &[request("d", 7)]).await, None);
+    assert_eq!(accept(&db, "d", 7), None);
 }
 
 #[tokio::test]
 async fn an_epoch_is_learned_even_from_a_repeated_operation() {
     let (_dir, db) = node_store();
-    assert_eq!(ask(&db, &[request("a", 1)]).await, None);
-    assert!(ask(&db, &[request("a", 2)]).await.is_some());
-    assert_eq!(ask(&db, &[request("b", 1)]).await, Some(refused("node.epoch_stale", Some("b"))));
+    assert_eq!(accept(&db, "a", 1), None);
+    assert!(accept(&db, "a", 2).is_some());
+    assert_eq!(accept(&db, "b", 1).as_deref(), Some("node.epoch_stale"));
 }
 
 #[tokio::test]
-async fn an_epoch_the_database_cannot_hold_is_refused() {
+async fn a_user_cannot_raise_the_epoch() {
     let (_dir, db) = node_store();
-    let too_big = Some(refused("node.epoch_unsupported", Some("a")));
-    assert_eq!(ask(&db, &[request("a", u64::MAX)]).await, too_big);
+    let refusal = Some(refused("node.epoch_unsupported", Some("a")));
+    for epoch in [1, i64::MAX as u64, u64::MAX] {
+        assert_eq!(ask(&db, &[request("a", epoch)]).await, refusal);
+    }
+    // Neither the id nor anyone's later write is held up by it.
     assert_eq!(ask(&db, &[request("a", 0)]).await, None);
+}
+
+#[tokio::test]
+async fn work_that_fails_leaves_its_operation_id_free() {
+    let (_dir, db) = node_store();
+    let failing = |_: &rusqlite::Transaction| Err::<(), _>(Error::new("node.control_not_found"));
+    assert!(store::accept(&mut db.lock().unwrap(), "a", 0, failing).is_err());
+    assert_eq!(accept(&db, "a", 0), None);
 }
 
 #[tokio::test]
@@ -296,18 +314,34 @@ async fn an_unauthorised_peer_is_refused_and_audited() {
     }
     let mut actions: Vec<&str> = records.iter().map(|record| record.action.as_str()).collect();
     actions.sort();
-    assert_eq!(actions, ["logs.search", "node.asking"]);
+    assert_eq!(actions, ["node.asking", "node.request"]);
 }
 
 #[tokio::test]
-async fn a_fenced_request_is_audited_and_an_accepted_one_is_not() {
+async fn an_accepted_request_and_a_refused_one_are_audited_under_our_own_action() {
     let (dir, db) = node_store();
     let log = audit(&dir);
-    let _ = exchange_with(&db, &log, &[hello(), request("a", 0)].concat()).await;
-    assert!(records(&dir).is_empty());
-    let _ = exchange_with(&db, &log, &[hello(), request("a", 0)].concat()).await;
-    assert_eq!(records(&dir)[0].payload["code"], "node.operation_repeated");
-    assert_eq!(records(&dir)[0].payload["operation_id"], "a");
+    for _ in 0..2 {
+        let _ = exchange_with(&db, &log, &[hello(), request("a", 0)].concat()).await;
+    }
+    let seen: Vec<_> = records(&dir).into_iter().map(|r| (r.action, r.outcome, r.payload)).collect();
+    // Newest first.
+    let [(refused, Outcome::Denied, second), (accepted, Outcome::Ok, first)] = &seen[..] else { panic!("{seen:?}") };
+    assert_eq!((accepted.as_str(), refused.as_str()), ("node.request", "node.request"));
+    for payload in [first, second] {
+        assert_eq!((&payload["operation_id"], &payload["resource"]), (&"a".into(), &"logs.search".into()));
+    }
+    assert_eq!(second["code"], "node.operation_repeated");
+}
+
+#[tokio::test]
+async fn an_operator_or_owner_outside_the_viewers_has_no_role() {
+    let (dir, db) = node_store();
+    let without = Groups { viewer: "porthmos-test-nobody".into(), ..groups(Some(Role::Owner)) };
+    let gate = Gate::new(open_audit(&dir), without);
+    let (reply, end) = exchange_with(&db, &gate, &[hello(), request("a", 0)].concat()).await;
+    assert_eq!(end.unwrap_err().code, "node.no_role");
+    assert_eq!(messages(&reply), [refused("node.no_role", None)]);
 }
 
 fn private_dir(mode: u32) -> tempfile::TempDir {

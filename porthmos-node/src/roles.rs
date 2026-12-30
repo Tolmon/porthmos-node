@@ -57,19 +57,26 @@ impl Default for Groups {
 }
 
 impl Groups {
-    /// The highest role of `user`, or `None`. A group that does not exist gives nothing; a failed lookup is an error.
+    /// The highest role of `user`, or `None`. Every role needs the viewer's group, so leaving it takes them all
+    /// away. A group that does not exist gives nothing; a failed lookup is an error.
     fn role(&self, user: &User) -> Result<Option<Role>, Error> {
         let failed = |error: nix::Error| Error::new("node.role_unknown").cause(error);
         let name = CString::new(user.name.as_str()).map_err(|_| Error::new("node.role_unknown"))?;
         let member = getgrouplist(&name, user.gid).map_err(failed)?;
-        for (group, role) in
-            [(&self.owner, Role::Owner), (&self.operator, Role::Operator), (&self.viewer, Role::Viewer)]
-        {
-            if Group::from_name(group).map_err(failed)?.is_some_and(|group| member.contains(&group.gid)) {
-                return Ok(Some(role));
-            }
+        let is_in = |group: &str| {
+            let group = Group::from_name(group).map_err(failed)?;
+            Ok::<_, Error>(group.is_some_and(|group| member.contains(&group.gid)))
+        };
+        if !is_in(&self.viewer)? {
+            return Ok(None);
         }
-        Ok(None)
+        Ok(Some(if is_in(&self.owner)? {
+            Role::Owner
+        } else if is_in(&self.operator)? {
+            Role::Operator
+        } else {
+            Role::Viewer
+        }))
     }
 }
 
