@@ -654,6 +654,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "porthmos-module-proxy"
+version = "0.1.0"
+dependencies = [
+ "porthmos-error 0.12.0",
+ "porthmos-manifest",
+]
+
+[[package]]
 name = "porthmos-module-scrape"
 version = "0.1.0"
 dependencies = [
