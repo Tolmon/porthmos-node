@@ -55,9 +55,9 @@ fn main() -> ExitCode {
 }
 
 fn answer(recorder: &Recorder, question: &[u8]) -> Result<Vec<u8>, String> {
-    let Message::Metrics { from, to, .. } = decode(question).map_err(|error| error.code.to_string())? else {
+    let Message::Metrics { from, to, step, .. } = decode(question).map_err(|error| error.code.to_string())? else {
         return Err("not a question".into());
     };
-    let page = recorder.page(from, to).map_err(|error| error.to_string())?;
+    let page = recorder.page(from, to, step).map_err(|error| error.to_string())?;
     encode(&page).map_err(|error| error.code.to_string())
 }
