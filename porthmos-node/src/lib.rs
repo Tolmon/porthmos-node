@@ -5,6 +5,7 @@
 
 pub mod bridge;
 pub mod bus;
+pub mod checks;
 pub mod control;
 pub mod handler;
 pub mod helper;
@@ -19,12 +20,13 @@ pub mod supervisor;
 pub mod tasks;
 
 /// The modules the package ships, each with its units in `debian/`.
-pub const MODULES: [&str; 5] = [DISCOVERY, METRICS, PROXY, SCRAPE, NOTIFY];
+pub const MODULES: [&str; 6] = [DISCOVERY, METRICS, PROXY, SCRAPE, NOTIFY, CHECKS];
 const DISCOVERY: &str = "discovery";
 const METRICS: &str = "metrics";
 const PROXY: &str = "proxy";
 const SCRAPE: &str = "scrape";
 const NOTIFY: &str = "notify";
+const CHECKS: &str = "checks";
 
 pub use module::check_kernel;
 
@@ -40,7 +42,7 @@ use std::{
 use bus::Bus;
 use nix::unistd::{Uid, User};
 use porthmos_api::{
-    API_VERSIONS, EVENTS_CAPABILITY, Hello, MAX_MESSAGE_BYTES, Message,
+    API_VERSIONS, EVENTS_CAPABILITY, Hello, MAX_MESSAGE_BYTES, Message, checks as checks_wire,
     control::{self as wire, ItemKind},
     decode, discovery, encode, metrics, negotiate, secret as secret_wire, write,
 };
@@ -245,6 +247,9 @@ fn permit(incoming: &Incoming) -> Option<(Role, Pending)> {
         Incoming::Discovery(discovery::Message::Discovery { subject }) => {
             asked(Viewer, "node.discovery_read", subject, None, None)
         }
+        Incoming::Checks(checks_wire::Message::Checks { subject }) => {
+            asked(Viewer, "node.checks_read", subject, None, None)
+        }
         Incoming::Metrics(metrics::Message::Metrics { subject, .. }) => {
             asked(Viewer, "node.metrics_read", subject, None, None)
         }
@@ -272,6 +277,7 @@ fn permit(incoming: &Incoming) -> Option<(Role, Pending)> {
         Incoming::Node(Message::Hello(_) | Message::Refused { .. } | Message::EventBatch { .. })
         | Incoming::Discovery(discovery::Message::DiscoveryReport { .. })
         | Incoming::Metrics(metrics::Message::MetricsPage { .. })
+        | Incoming::Checks(checks_wire::Message::ChecksReport { .. })
         | Incoming::Control(wire::Message::ControlPage { .. } | wire::Message::TaskPage { .. })
         | Incoming::Write(write::Message::Changed { .. } | write::Message::TaskQueued { .. })
         | Incoming::Secret(secret_wire::Message::SecretSet { .. } | secret_wire::Message::SecretDeleted { .. }) => None,
@@ -297,8 +303,14 @@ async fn converse(
     let Some(role) = peer.role else { return Err(Role::Viewer.missing()) };
     // Ours goes out before the versions are compared, so the peer can tell which side to update.
     let mut hello = Hello::new(concat!("porthmos-node ", env!("CARGO_PKG_VERSION")));
-    let capabilities =
-        [EVENTS_CAPABILITY, wire::CAPABILITY, discovery::CAPABILITY, write::CAPABILITY, metrics::CAPABILITY];
+    let capabilities = [
+        EVENTS_CAPABILITY,
+        wire::CAPABILITY,
+        discovery::CAPABILITY,
+        write::CAPABILITY,
+        metrics::CAPABILITY,
+        checks_wire::CAPABILITY,
+    ];
     hello.capabilities.extend(capabilities.map(String::from));
     hello.capabilities.extend(gate.secrets().map(|_| secret_wire::CAPABILITY.into()));
     send(stream, &Message::Hello(hello)).await?;
@@ -340,6 +352,11 @@ async fn converse(
                 *pending = None;
                 let answer = discovery::Message::DiscoveryReport { report: latest_discovery(bus) };
                 return send_line(stream, discovery::encode(&answer)?).await;
+            }
+            Incoming::Checks(_) => {
+                *pending = None;
+                let answer = checks_wire::Message::ChecksReport { report: latest_checks(bus) };
+                return send_line(stream, checks_wire::encode(&answer)?).await;
             }
             Incoming::Control(wire::Message::Control { after, .. }) => {
                 *pending = None;
@@ -447,6 +464,12 @@ fn latest_discovery(bus: &Bus) -> Option<Box<discovery::Report>> {
         .map(Box::new)
 }
 
+/// How the checks module last said its checks stand, checked like `latest_discovery`.
+fn latest_checks(bus: &Bus) -> Option<checks_wire::Report> {
+    let report = checks_wire::decode_report(&bus.report(CHECKS)?);
+    report.map_err(|error| tracing::warn!("module {CHECKS} sent a report we cannot read: {}", error.code)).ok()
+}
+
 /// The metrics module's answer. It runs apart from us, so what it says is checked like a peer's.
 async fn metrics_page(bus: &Bus, question: &metrics::Message, until: Instant) -> Result<metrics::Message, Error> {
     let unavailable = || Error::new("node.metrics_unavailable");
@@ -502,6 +525,7 @@ async fn read(stream: &mut BufReader<UnixStream>) -> Result<Option<Incoming>, Er
             .or_else(|_| write::decode(&line).map(Incoming::Write))
             .or_else(|_| secret_wire::decode(&line).map(Incoming::Secret))
             .or_else(|_| metrics::decode(&line).map(Incoming::Metrics))
+            .or_else(|_| checks_wire::decode(&line).map(Incoming::Checks))
             .map(Some)
             .map_err(|_| error),
     }
@@ -515,6 +539,7 @@ enum Incoming {
     Write(write::Message),
     Secret(secret_wire::Message),
     Metrics(metrics::Message),
+    Checks(checks_wire::Message),
 }
 
 fn io_error(error: io::Error) -> Error {

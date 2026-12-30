@@ -116,6 +116,7 @@ fn the_packaged_units_are_the_ones_units_writes() {
         ("proxy", Access::Caddy),
         ("scrape", Access::Loopback),
         ("notify", Access::Outbound),
+        ("checks", Access::Outbound),
     ];
     assert_eq!(access.map(|(name, _)| name), porthmos_node::MODULES);
     for (name, access) in access {
