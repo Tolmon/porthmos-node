@@ -1,13 +1,18 @@
-//! The privileged helper: it runs as root and does exactly one thing for exactly one user. The discovery
-//! module may ask it which containers Docker has; nothing else can be asked, and nothing is changed.
+//! The privileged helper: it runs as root and answers three questions, without arguments, for exactly one
+//! user. The discovery module may ask which containers Docker has, which services systemd has and which
+//! addresses the interfaces have; nothing else can be asked, and nothing is changed.
 //!
 //! systemd holds its socket, open to that user only, and the kernel's peer credentials are checked again
-//! here. A request is one line, `{"operation":"containers.list"}`; anything else is refused and audited. The
-//! answer is made from one fixed HTTP request on Docker's socket. No program or shell is ever run.
+//! here. A request is one line, `{"operation":"containers.list"}`; anything else is refused and audited. Each
+//! answer is made from fixed requests: one HTTP request on Docker's socket, D-Bus calls (`systemd`) or one
+//! netlink dump (`netlink`). No program or shell is ever run.
 
 use std::{
     io,
-    os::fd::AsFd,
+    os::{
+        fd::{FromRawFd, OwnedFd, RawFd},
+        unix::net::UnixDatagram,
+    },
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -27,18 +32,28 @@ use tokio::{
 
 use crate::refusals::Refusals;
 
+mod netlink;
+mod systemd;
+
+pub use netlink::Address;
+pub use systemd::{Services, Unit, UnitFile};
+
 /// Where the helper listens.
 pub const SOCKET: &str = "/run/porthmos-helper.sock";
 /// The only user it answers.
 pub const CALLER: &str = "porthmos-module-discovery";
 const DOCKER: &str = "/run/docker.sock";
-const OPERATION: &str = "containers.list";
+const CONTAINERS: &str = "containers.list";
+const SERVICES: &str = "services.list";
+const INTERFACES: &str = "interfaces.list";
+/// The first descriptor systemd passes.
+const PASSED: RawFd = 3;
 /// HTTP/1.0, so the answer is not chunked and ends with the connection. No API version: a Docker release
 /// drops old ones, and the fields read here are in all of them.
 const DOCKER_REQUEST: &[u8] = b"GET /containers/json?all=true HTTP/1.0\r\nHost: docker\r\n\r\n";
 /// shortcut: some thousands of containers; page the list if a server ever has more.
 const DOCKER_BYTES: usize = 4 << 20;
-/// Well under the module's watchdog and a handler's deadline.
+/// Well under the module's watchdog and a handler's deadline. systemd is given the same.
 const DOCKER_TIME: Duration = Duration::from_secs(5);
 const REQUEST_BYTES: usize = 256;
 /// The answer is never larger than what Docker sent, give or take the names of the fields.
@@ -77,6 +92,8 @@ struct Request {
 #[serde(rename_all = "lowercase")]
 enum Reply {
     Containers(Vec<Container>),
+    Services(Services),
+    Addresses(Vec<Address>),
     /// A code.
     Error(String),
 }
@@ -123,22 +140,48 @@ impl From<Listed> for Container {
     }
 }
 
-/// Serves on the socket systemd passes as stdin, for ever, writing refusals to `audit`.
+/// Where the answers come from.
+pub struct Sources {
+    /// Docker's socket.
+    pub docker: PathBuf,
+    /// The system D-Bus.
+    pub bus: PathBuf,
+    /// A netlink route socket in the host's network namespace.
+    pub routes: Option<UnixDatagram>,
+}
+
+/// The `count` descriptors systemd passed to this process.
+fn passed() -> io::Result<Vec<OwnedFd>> {
+    let number = |name| std::env::var(name).ok().and_then(|value| value.parse::<u32>().ok());
+    let count = match (number("LISTEN_PID"), number("LISTEN_FDS")) {
+        (Some(pid), Some(count @ 1..=2)) if pid == std::process::id() => count,
+        _ => return Err(io::Error::other("no socket was passed: the helper is started by systemd")),
+    };
+    // SAFETY: systemd opened these for this process alone, and this is called once, at its start.
+    Ok((0..count).map(|at| unsafe { OwnedFd::from_raw_fd(PASSED + at as RawFd) }).collect())
+}
+
+/// Serves on the sockets systemd passes, for ever, writing refusals to `audit`.
 pub async fn run(audit: &Path) -> io::Result<std::convert::Infallible> {
     let caller =
         nix::unistd::User::from_name(CALLER)?.ok_or_else(|| io::Error::other(format!("there is no user {CALLER}")))?;
-    let listener = std::os::unix::net::UnixListener::from(io::stdin().as_fd().try_clone_to_owned()?);
-    listener.local_addr().map_err(|_| io::Error::other("stdin is not a socket: the helper is started by systemd"))?;
+    let mut passed = passed()?.into_iter();
+    let listener = std::os::unix::net::UnixListener::from(passed.next().expect("at least one was passed"));
+    listener.local_addr().map_err(|_| io::Error::other("the first socket passed is not a Unix socket"))?;
     listener.set_nonblocking(true)?;
+    // Missing only while a socket unit from before it is still running; addresses are then unavailable.
+    let routes = passed.next().map(UnixDatagram::from);
     let log = AuditLog::open(audit, chrono::Utc::now).map_err(io::Error::other)?;
     let listener = UnixListener::from_std(listener)?;
-    serve(listener, caller.uid.as_raw(), DOCKER.into(), Refusals::new(log)).await
+    let sources = Sources { docker: DOCKER.into(), bus: systemd::BUS.into(), routes };
+    serve(listener, caller.uid.as_raw(), sources, Refusals::new(log)).await
 }
 
-/// Answers the user `caller` from the Docker at `docker`, and refuses everyone else.
-pub async fn serve<T>(listener: UnixListener, caller: u32, docker: PathBuf, log: Refusals) -> T {
+/// Answers the user `caller` from `sources`, and refuses everyone else.
+pub async fn serve<T>(listener: UnixListener, caller: u32, sources: Sources, log: Refusals) -> T {
+    let sources = Arc::new(sources);
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    // One question to Docker at a time, however often we are asked.
+    // One question at a time, however often we are asked.
     let turn = Arc::new(Semaphore::new(1));
     loop {
         let stream = match listener.accept().await {
@@ -159,16 +202,16 @@ pub async fn serve<T>(listener: UnixListener, caller: u32, docker: PathBuf, log:
             refuse(&log, uid, "helper.busy", None);
             continue;
         };
-        let (docker, log, turn) = (docker.clone(), log.clone(), turn.clone());
+        let (sources, log, turn) = (sources.clone(), log.clone(), turn.clone());
         tokio::spawn(async move {
-            converse(stream, uid, &docker, &turn, &log).await;
+            converse(stream, uid, &sources, &turn, &log).await;
             drop(slot);
         });
     }
 }
 
 /// Answers one request after another until the caller leaves or asks for something else.
-async fn converse(stream: UnixStream, uid: Option<u32>, docker: &Path, turn: &Semaphore, log: &Refusals) {
+async fn converse(stream: UnixStream, uid: Option<u32>, sources: &Sources, turn: &Semaphore, log: &Refusals) {
     let mut stream = BufReader::new(stream);
     loop {
         let mut line = Vec::new();
@@ -179,21 +222,22 @@ async fn converse(stream: UnixStream, uid: Option<u32>, docker: &Path, turn: &Se
         let asked = match serde_json::from_slice::<Request>(&line) {
             // `take` leaves a longer line without its end.
             _ if line.last() != Some(&b'\n') => Err(("helper.bad_request", None)),
-            Ok(request) if request.operation == OPERATION => Ok(()),
-            Ok(request) => Err(("helper.unknown_operation", Some(request.operation))),
+            Ok(request) => match request.operation.as_str() {
+                CONTAINERS => Ok(CONTAINERS),
+                SERVICES => Ok(SERVICES),
+                INTERFACES => Ok(INTERFACES),
+                _ => Err(("helper.unknown_operation", Some(request.operation))),
+            },
             Err(_) => Err(("helper.bad_request", None)),
         };
         let reply = match asked {
-            Ok(()) => {
+            Ok(operation) => {
                 let _turn = turn.acquire().await.expect("the semaphore is never closed");
-                match containers(docker).await {
-                    Ok(containers) => Reply::Containers(containers),
-                    Err(why) => {
-                        tracing::warn!("cannot list containers: {why}");
-                        audit(log, uid, "helper.docker_unavailable", None, Outcome::Failed);
-                        Reply::Error("helper.docker_unavailable".into())
-                    }
-                }
+                answer(operation, sources).await.unwrap_or_else(|(code, why)| {
+                    tracing::warn!("cannot answer {operation}: {why}");
+                    audit(log, uid, code, None, Outcome::Failed);
+                    Reply::Error(code.into())
+                })
             }
             Err((code, operation)) => {
                 refuse(log, uid, code, operation);
@@ -204,6 +248,28 @@ async fn converse(stream: UnixStream, uid: Option<u32>, docker: &Path, turn: &Se
         if send(&mut stream, &reply).await.is_err() {
             return;
         }
+    }
+}
+
+/// The answer to one of the three operations, or the code that says it could not be had.
+async fn answer(operation: &str, sources: &Sources) -> Result<Reply, (&'static str, io::Error)> {
+    match operation {
+        CONTAINERS => {
+            containers(&sources.docker).await.map(Reply::Containers).map_err(|why| ("helper.docker_unavailable", why))
+        }
+        SERVICES => timeout(DOCKER_TIME, systemd::services(&sources.bus))
+            .await
+            .map_err(io::Error::from)
+            .and_then(|listed| listed)
+            .map(Reply::Services)
+            .map_err(|why| ("helper.services_unavailable", why)),
+        _ => sources
+            .routes
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no netlink socket was passed"))
+            .and_then(netlink::addresses)
+            .map(Reply::Addresses)
+            .map_err(|why| ("helper.interfaces_unavailable", why)),
     }
 }
 
@@ -221,8 +287,8 @@ fn refuse(log: &Refusals, uid: Option<u32>, code: &str, operation: Option<String
 fn audit(log: &Refusals, uid: Option<u32>, code: &str, operation: Option<String>, outcome: Outcome) {
     let caller = uid.map_or_else(|| "uid:unknown".into(), |uid| format!("uid:{uid}"));
     let subject = Subject::new(SubjectKind::System, &caller);
-    // Docker being down has a share of its own: it must not use up the one for refusals.
-    let peer = if outcome == Outcome::Failed { "docker" } else { &caller };
+    // A source that is down has a share of its own: it must not use up the one for refusals.
+    let peer = if outcome == Outcome::Failed { code } else { &caller };
     let payload = json!({ "uid": uid, "code": code, "operation": operation });
     if let Err(error) = log.append(peer, &subject, "helper.request", outcome, payload) {
         tracing::error!("audit of a refusal failed: {}", error.code);
@@ -266,10 +332,39 @@ impl Client {
     /// dropped before it ended, it is gone for good (`helper.disconnected`): end the module, and systemd
     /// starts it again with a new one.
     pub async fn containers(&mut self) -> Result<Vec<Container>, Error> {
+        match self.ask(CONTAINERS, "helper.docker_unavailable").await? {
+            Reply::Containers(containers) => Ok(containers),
+            _ => Err(self.lost()),
+        }
+    }
+
+    /// systemd's services. `helper.services_unavailable` leaves the connection usable, as in `containers`.
+    pub async fn services(&mut self) -> Result<Services, Error> {
+        match self.ask(SERVICES, "helper.services_unavailable").await? {
+            Reply::Services(services) => Ok(services),
+            _ => Err(self.lost()),
+        }
+    }
+
+    /// The interfaces' addresses. `helper.interfaces_unavailable` leaves the connection usable.
+    pub async fn addresses(&mut self) -> Result<Vec<Address>, Error> {
+        match self.ask(INTERFACES, "helper.interfaces_unavailable").await? {
+            Reply::Addresses(addresses) => Ok(addresses),
+            _ => Err(self.lost()),
+        }
+    }
+
+    /// The connection is not to be used again.
+    fn lost(&mut self) -> Error {
+        self.0 = None;
+        Error::new("helper.disconnected")
+    }
+
+    async fn ask(&mut self, operation: &str, unavailable: &'static str) -> Result<Reply, Error> {
         let lost = || Error::new("helper.disconnected");
         // Out of `self` while in use, so a half-read answer is never taken for the next one.
         let mut stream = self.0.take().ok_or_else(lost)?;
-        let request = format!("{{\"operation\":\"{OPERATION}\"}}\n");
+        let request = format!("{{\"operation\":\"{operation}\"}}\n");
         stream.write_all(request.as_bytes()).await.map_err(|_| lost())?;
         let mut line = Vec::new();
         let mut capped = (&mut stream).take(REPLY_BYTES as u64);
@@ -278,16 +373,13 @@ impl Client {
             return Err(lost());
         }
         match serde_json::from_slice(&line).map_err(|_| lost())? {
-            Reply::Containers(containers) => {
+            Reply::Error(code) if code != unavailable => Err(lost()),
+            reply => {
                 self.0 = Some(stream);
-                Ok(containers)
-            }
-            Reply::Error(code) => {
-                if code != "helper.docker_unavailable" {
-                    return Err(lost());
+                match reply {
+                    Reply::Error(_) => Err(Error::new(unavailable)),
+                    reply => Ok(reply),
                 }
-                self.0 = Some(stream);
-                Err(Error::new("helper.docker_unavailable"))
             }
         }
     }

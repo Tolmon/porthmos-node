@@ -1,12 +1,11 @@
 [Unit]
-Description=Porthmos privileged helper (lists containers for the discovery module)
+Description=Porthmos privileged helper (lists containers, services and addresses for the discovery module)
 Requires=porthmos-helper.socket
 After=porthmos-helper.socket
 
 [Service]
 ExecStart=/usr/bin/porthmos-node helper /var/lib/porthmos-helper/audit.jsonl
-# The listening socket.
-StandardInput=socket
+# Its sockets come from porthmos-helper.socket.
 StandardOutput=journal
 StandardError=journal
 Restart=on-failure

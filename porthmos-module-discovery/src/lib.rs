@@ -2,8 +2,8 @@
 //! so both show the same figures.
 //!
 //! It runs as a module's unprivileged user, which cannot ask systemd or Docker anything and can open no
-//! socket. So there are no services, no interface addresses and no owners of sockets. Containers come from
-//! whoever calls `work`.
+//! socket. So containers, services and interface addresses come from whoever calls `work` (`Root`), and the
+//! owners of sockets are not read.
 
 use std::{
     convert::Infallible,
@@ -13,49 +13,164 @@ use std::{
 };
 
 use porthmos_api::discovery::{
-    Container, Cpu, Disk, Host, Interface, Listening, Load, MAX_CONTAINERS, MAX_DISKS, MAX_INTERFACES, MAX_LISTENING,
-    MAX_NAME_BYTES, MAX_PORTS, Memory, Protocol, Report, encode_report,
+    Container, Cpu, Disk, Host, Interface, Listening, Load, MAX_ADDRESSES, MAX_CONTAINERS, MAX_DISKS, MAX_INTERFACES,
+    MAX_LISTENING, MAX_NAME_BYTES, MAX_PORTS, MAX_SERVICES, Memory, Protocol, Report, Service, encode_report,
 };
 use porthmos_monitor::{
-    POLL_TIMEOUT, Parsed, ParsedPorts, PortsSnapshot, SHELL_COMMAND, Sample, Section, Snapshot, SocketProtocol, Token,
-    parse, parse_ports, ports_command, probe_command,
+    ActiveState, BootState, POLL_TIMEOUT, Parsed, ParsedPorts, ParsedServices, PortsSnapshot, SHELL_COMMAND, Sample,
+    Section, Snapshot, SocketProtocol, Token, parse, parse_ports, parse_services, ports_command, probe_command,
 };
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 /// The pause between readings; the CPU and network rates are measured over it.
 const PAUSE: Duration = Duration::from_secs(5);
-/// Readings without asking again once there is no Docker to ask, so a server without it does not fill the log.
+/// Readings without asking again once something cannot be had, so a server without Docker does not fill the log.
 const ASK_AGAIN_AFTER: u32 = 12;
 
 /// The last reading's counters, and when they were taken.
 pub type Previous = Option<(Sample, Instant)>;
 
-/// Reads the server for ever, handing each report to `send`. A failed reading is logged and tried again.
-///
-/// `containers` gives `None` while Docker cannot be asked. Its error means it can never be asked again, and
-/// ends the work.
-pub async fn work(
-    mut containers: impl AsyncFnMut() -> io::Result<Option<Vec<Container>>>, send: impl Fn(&[u8]) -> io::Result<()>,
-) -> io::Result<Infallible> {
-    let mut previous = None;
-    let mut wait = 0;
-    loop {
-        let listed = if wait > 0 {
-            wait -= 1;
+/// What only root can read. Each gives `None` while it cannot be had. An error means nothing can ever be
+/// asked again, and ends the work.
+#[allow(async_fn_in_trait)]
+pub trait Root {
+    async fn containers(&mut self) -> io::Result<Option<Vec<Container>>>;
+    async fn services(&mut self) -> io::Result<Option<Units>>;
+    /// Each interface's number with an address and its prefix.
+    async fn addresses(&mut self) -> io::Result<Option<Vec<(u32, String)>>>;
+}
+
+/// What systemd lists, as `systemctl` words it.
+pub struct Units {
+    /// Name, load, active, sub and description.
+    pub units: Vec<[String; 5]>,
+    /// Name and state.
+    pub files: Vec<[String; 2]>,
+}
+
+/// Waits `ASK_AGAIN_AFTER` readings after `None`.
+macro_rules! unless_waiting {
+    ($wait:ident, $ask:expr) => {
+        if $wait > 0 {
+            $wait -= 1;
             None
         } else {
-            let listed = containers().await?;
+            let listed = $ask.await?;
             if listed.is_none() {
-                wait = ASK_AGAIN_AFTER - 1;
+                $wait = ASK_AGAIN_AFTER - 1;
             }
             listed
+        }
+    };
+}
+
+/// Reads the server for ever, handing each report to `send`. A failed reading is logged and tried again.
+pub async fn work(mut root: impl Root, send: impl Fn(&[u8]) -> io::Result<()>) -> io::Result<Infallible> {
+    let mut previous = None;
+    let (mut no_docker, mut no_services, mut no_addresses) = (0, 0, 0);
+    loop {
+        let containers = unless_waiting!(no_docker, root.containers());
+        let services = unless_waiting!(no_services, root.services());
+        let addresses = unless_waiting!(no_addresses, root.addresses());
+        let complete = |report| {
+            let report = with_services(with_containers(report, containers), services);
+            encoded(with_addresses(report, addresses, interface_index))
         };
-        match read(&mut previous).await.map(|report| with_containers(report, listed)).and_then(encoded) {
+        match read(&mut previous).await.and_then(complete) {
             // A connection that is gone is noticed by the beat.
             Ok(report) => drop(send(&report)),
             Err(error) => tracing::warn!("cannot read the server: {error}"),
         }
         tokio::time::sleep(PAUSE).await;
+    }
+}
+
+fn interface_index(name: &str) -> Option<u32> {
+    std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex")).ok()?.trim().parse().ok()
+}
+
+fn with_addresses(
+    mut report: Report, listed: Option<Vec<(u32, String)>>, index_of: impl Fn(&str) -> Option<u32>,
+) -> Report {
+    let Some(listed) = listed else {
+        report.problems.push("addresses".into());
+        return report;
+    };
+    for interface in &mut report.interfaces {
+        let index = index_of(&interface.name);
+        let mine = listed.iter().filter(|(of, _)| Some(*of) == index).map(|(_, address)| address);
+        interface.addresses = mine.clone().take(MAX_ADDRESSES).cloned().collect();
+        report.truncated |= mine.count() > MAX_ADDRESSES;
+    }
+    report
+}
+
+/// The list as the desktop's parser makes it from what `systemctl` prints, which is put together here.
+fn with_services(mut report: Report, listed: Option<Units>) -> Report {
+    let token = Token::new();
+    let parsed = listed.map(|listed| {
+        let mut text = String::new();
+        let mut section = |name: &str, lines: Vec<String>| {
+            text.push_str(&format!("@@{}:{name}\n", token.as_str()));
+            for line in lines {
+                text.push_str(&line.replace(['\n', '\r'], " "));
+                text.push('\n');
+            }
+        };
+        section("os", vec!["Linux".into()]);
+        section("systemd", vec!["yes".into()]);
+        section("units", listed.units.iter().map(|unit| unit.join(" ")).collect());
+        section("files", listed.files.iter().map(|file| file.join(" ")).collect());
+        section("end", Vec::new());
+        parse_services(text.as_bytes(), &token)
+    });
+    let Some(ParsedServices::Linux(snapshot)) = parsed else {
+        report.problems.push("services".into());
+        return report;
+    };
+    let fits = |text: &str| text.len() <= MAX_NAME_BYTES && !text.chars().any(char::is_control);
+    let all = snapshot.units.len();
+    let mut services: Vec<Service> = snapshot
+        .units
+        .into_iter()
+        .map(|unit| Service {
+            name: unit.name,
+            description: unit.description,
+            load: unit.load,
+            active: active_word(unit.active).into(),
+            sub: unit.sub,
+            boot: unit.boot.map(|boot| boot_word(boot).into()),
+        })
+        .filter(|s| [&s.name, &s.description, &s.load, &s.active, &s.sub].into_iter().all(|text| fits(text)))
+        .collect();
+    // The parser stops at its own limit, so a full list may have been cut.
+    report.truncated |= services.len() < all || all >= porthmos_monitor::MAX_UNITS;
+    services.truncate(MAX_SERVICES);
+    report.services = Some(services);
+    report
+}
+
+fn active_word(state: ActiveState) -> &'static str {
+    match state {
+        ActiveState::Active => "active",
+        ActiveState::Inactive => "inactive",
+        ActiveState::Failed => "failed",
+        ActiveState::Activating => "activating",
+        ActiveState::Deactivating => "deactivating",
+        ActiveState::Other => "other",
+    }
+}
+
+fn boot_word(state: BootState) -> &'static str {
+    match state {
+        BootState::Enabled => "enabled",
+        BootState::Disabled => "disabled",
+        BootState::Static => "static",
+        BootState::Masked => "masked",
+        BootState::Alias => "alias",
+        BootState::Indirect => "indirect",
+        BootState::Generated => "generated",
+        BootState::Other => "other",
     }
 }
 
@@ -144,6 +259,7 @@ fn report(at: u64, seen: Snapshot, ports: PortsSnapshot) -> Report {
             Interface {
                 rx_per_second: rate.and_then(|rate| rate.rx_per_second),
                 tx_per_second: rate.and_then(|rate| rate.tx_per_second),
+                addresses: Vec::new(),
                 name: interface.name,
                 up: interface.up,
                 mac: interface.mac,
@@ -197,30 +313,41 @@ fn report(at: u64, seen: Snapshot, ports: PortsSnapshot) -> Report {
         interfaces,
         listening,
         containers: None,
+        services: None,
         truncated,
         problems,
     }
 }
 
-/// The report as it is sent, with as many sockets, then containers, left out as it takes to fit.
+/// The report as it is sent, with as much left out as it takes to fit: first the services that are not
+/// running, then half at a time of the sockets, the containers and the rest of the services.
+///
+/// shortcut: some hundreds of services fit in one message; page them if a client has to see every one.
 fn encoded(mut report: Report) -> io::Result<Vec<u8>> {
+    let mut first = true;
     loop {
-        match encode_report(&report) {
+        let error = match encode_report(&report) {
             Ok(bytes) => return Ok(bytes),
-            Err(error) if error.code == "api.message_too_large" && !report.listening.is_empty() => {
-                report.listening.truncate(report.listening.len() / 2);
-                report.truncated = true;
-            }
-            Err(error)
-                if error.code == "api.message_too_large"
-                    && report.containers.as_ref().is_some_and(|all| !all.is_empty()) =>
-            {
-                if let Some(all) = &mut report.containers {
-                    all.truncate(all.len() / 2);
-                }
-                report.truncated = true;
-            }
-            Err(error) => return Err(io::Error::other(error.code.to_string())),
+            Err(error) => error,
+        };
+        let failure = || io::Error::other(error.code.to_string());
+        if error.code != "api.message_too_large" {
+            return Err(failure());
+        }
+        report.truncated = true;
+        let mut services = report.services.as_mut();
+        if std::mem::take(&mut first)
+            && let Some(all) = &mut services
+        {
+            all.retain(|service| service.active != "inactive");
+        } else if !report.listening.is_empty() {
+            report.listening.truncate(report.listening.len() / 2);
+        } else if let Some(all) = report.containers.as_mut().filter(|all| !all.is_empty()) {
+            all.truncate(all.len() / 2);
+        } else if let Some(all) = services.filter(|all| !all.is_empty()) {
+            all.truncate(all.len() / 2);
+        } else {
+            return Err(failure());
         }
     }
 }
@@ -265,10 +392,69 @@ mod tests {
         assert!(sent.truncated && sent.containers.is_some_and(|all| !all.is_empty()));
     }
 
+    fn unit(name: &str, active: &str) -> [String; 5] {
+        [name, "loaded", active, "running", "The  thing\ndoes"].map(str::to_owned)
+    }
+
+    #[test]
+    fn services_are_merged_with_their_files_as_the_desktop_merges_them() {
+        let files = [["a.service", "enabled"], ["b.service", "disabled"], ["c@.service", "static"]];
+        let listed =
+            Units { units: vec![unit("a.service", "active")], files: files.map(|file| file.map(str::to_owned)).into() };
+        let services = with_services(Report::default(), Some(listed)).services.unwrap();
+        let got: Vec<_> = services.iter().map(|s| (&*s.name, &*s.active, s.boot.as_deref())).collect();
+        assert_eq!(got, [("a.service", "active", Some("enabled")), ("b.service", "inactive", Some("disabled"))]);
+        assert_eq!(services[0].description, "The  thing does");
+        assert_eq!(with_services(Report::default(), None).problems, ["services"]);
+    }
+
+    #[test]
+    fn addresses_go_to_the_interface_with_their_number() {
+        let interface = |name: &str| Interface {
+            name: name.into(),
+            up: None,
+            mac: None,
+            mtu: None,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            rx_per_second: None,
+            tx_per_second: None,
+            addresses: Vec::new(),
+        };
+        let report = Report { interfaces: vec![interface("lo"), interface("eth0")], ..Report::default() };
+        let listed = vec![(2, "10.0.0.2/24".into()), (1, "127.0.0.1/8".into()), (2, "fe80::1/64".into())];
+        let report = with_addresses(report, Some(listed), |name| Some(if name == "lo" { 1 } else { 2 }));
+        assert_eq!(report.interfaces[0].addresses, ["127.0.0.1/8"]);
+        assert_eq!(report.interfaces[1].addresses, ["10.0.0.2/24", "fe80::1/64"]);
+    }
+
+    #[test]
+    fn services_that_are_not_running_are_the_first_left_out() {
+        let service =
+            |active: &str| Service { name: "n".repeat(MAX_NAME_BYTES), active: active.into(), ..Service::default() };
+        let mut all = vec![service("inactive"); 300];
+        all.push(service("failed"));
+        let report = Report { services: Some(all), ..Report::default() };
+        let sent = decode_report(&encoded(report).unwrap()).unwrap();
+        assert!(sent.truncated);
+        assert_eq!(sent.services, Some(vec![service("failed")]));
+    }
+
     #[tokio::test]
     async fn losing_the_way_to_docker_ends_the_work() {
-        let gone = async || Err(io::Error::other("gone"));
-        assert!(work(gone, |_| Ok(())).await.is_err());
+        struct Gone;
+        impl Root for Gone {
+            async fn containers(&mut self) -> io::Result<Option<Vec<Container>>> {
+                Err(io::Error::other("gone"))
+            }
+            async fn services(&mut self) -> io::Result<Option<Units>> {
+                Ok(None)
+            }
+            async fn addresses(&mut self) -> io::Result<Option<Vec<(u32, String)>>> {
+                Ok(None)
+            }
+        }
+        assert!(work(Gone, |_| Ok(())).await.is_err());
     }
 
     #[test]

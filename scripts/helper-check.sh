@@ -61,12 +61,36 @@ assert {"ip": "127.0.0.1", "private": 80, "public": 8080, "protocol": "tcp"} in 
 ' "$list" || fail "the list"
 grep -q hunter2 <<<"$list" && fail "an env, label or command got through"
 
+echo "== the services and the addresses, as the server itself has them"
+ask "$unit" '{"operation":"services.list"}' >/tmp/services.json
+ask "$unit" '{"operation":"interfaces.list"}' >/tmp/addresses.json
+python3 -c '
+import json, subprocess
+services = json.load(open("/tmp/services.json"))["services"]
+assert set(services) == {"units", "files"}, set(services)
+assert all(set(u) == {"name", "load", "active", "sub", "description"} for u in services["units"])
+assert all(set(f) == {"name", "state"} for f in services["files"])
+run = lambda *c: subprocess.run(c, check=True, capture_output=True, text=True).stdout.splitlines()
+args = ["--type=service", "--plain", "--no-legend", "--no-pager"]
+units = {line.split()[0] for line in run("systemctl", "list-units", "--all", "--full", *args)}
+files = {tuple(line.split()[:2]) for line in run("systemctl", "list-unit-files", *args)}
+assert {u["name"] for u in services["units"]} == units, units ^ {u["name"] for u in services["units"]}
+assert {(f["name"], f["state"]) for f in services["files"]} == files
+got = json.load(open("/tmp/addresses.json"))["addresses"]
+names = {line.split(":")[1].strip().split("@")[0]: int(line.split(":")[0]) for line in run("ip", "-o", "link")}
+want = {(names[line.split()[1]], line.split()[3]) for line in run("ip", "-o", "addr")}
+assert {(a["index"], a["address"] + "/" + str(a["prefix"])) for a in got} == want, (got, want)
+assert any(a["address"].startswith("10.0.2.") for a in got), got
+print(len(units), "units,", len(files), "unit files,", len(got), "addresses")
+' || fail "services or addresses"
+
 echo "== anything else is refused, and audited"
-for request in '{"operation":"shell"}' '{"operation":"containers.list","args":["-a"]}' 'sh -c id'; do
+for request in '{"operation":"shell"}' '{"operation":"containers.list","args":["-a"]}' 'sh -c id' \
+    '{"operation":"services.list","args":["ssh"]}' '{"operation":"interfaces.list","name":"eth0"}'; do
     answer=$(ask "$unit" "$request")
     grep -qE '^\{"error":"helper\.(bad_request|unknown_operation)"\}$' <<<"$answer" || fail "$request: $answer"
 done
-[ "$(grep -c -E 'helper\.(bad_request|unknown_operation)' "$audit")" = 3 ] || fail "refusals not audited"
+[ "$(grep -c -E 'helper\.(bad_request|unknown_operation)' "$audit")" = 5 ] || fail "refusals not audited"
 [ "$(stat -c '%a %U' "$audit")" = "600 root" ] || fail "audit log: $(stat -c '%a %U' "$audit")"
 
 echo "== the helper is root with no capability, no network, filtered calls and no program to run"
@@ -78,6 +102,69 @@ grep -q '^NoNewPrivs:[[:space:]]*1' "/proc/$pid/status" || fail "may gain privil
 [ "$(readlink "/proc/$pid/ns/net")" != "$(readlink /proc/1/ns/net)" ] || fail "shares the network"
 [ -z "$(ps --ppid "$pid" -o pid=)" ] || fail "has children"
 nsenter -t "$pid" -m -- /usr/bin/true 2>/dev/null && fail "could run another program"
+
+echo "== the netlink socket it is given changes nothing, and it cannot make one of its own"
+# The helper's own unit, running this instead of the helper.
+cat >/etc/systemd/system/netlink-check.socket <<'END'
+[Socket]
+ListenStream=/run/netlink-check.sock
+ListenNetlink=route
+END
+sed -e 's/^ExecStart=.*/ExecStart=\/usr\/bin\/python3 \/usr\/local\/lib\/netlink-check.py/' \
+    -e 's/^ExecPaths=.*/ExecPaths=\/usr/' -e 's/^Restart=.*/Restart=no/' -e '/^Requires=/d' -e '/^After=/d' \
+    /usr/lib/systemd/system/porthmos-helper.service >/etc/systemd/system/netlink-check.service
+cat >/usr/local/lib/netlink-check.py <<'END'
+import os, socket, struct
+try:
+    socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
+    print("MADE a netlink socket")
+except OSError as error:
+    print("refused: a netlink socket of its own,", error.errno)
+routes = socket.socket(fileno=4)
+routes.settimeout(5)
+def attribute(kind, value):
+    return struct.pack("=HH4s", 8, kind, value)
+def write(what, kind, flags, body):
+    # A request, acknowledged: the answer is an error number, 0 for done.
+    routes.send(struct.pack("=IHHII", 16 + len(body), kind, 5 | flags, 7, 0) + body)
+    error = -struct.unpack("=i", routes.recv(4096)[16:20])[0]
+    print({0: "CHANGED", 1: "refused"}.get(error, f"error {error}") + ": " + what)
+    return error
+address = struct.pack("=BBBBI", socket.AF_INET, 32, 0, 0, 1) + attribute(2, bytes([10, 9, 9, 9]))
+if write("a new address", 20, 0x600, address) == 0:
+    write("the address removed", 21, 0, address)
+else:
+    write("a new route", 24, 0x600, struct.pack("=BBBBBBBBI", socket.AF_INET, 32, 0, 0, 254, 3, 253, 1, 0)
+          + attribute(1, bytes([10, 9, 9, 8])) + attribute(4, struct.pack("=I", 1)))
+    write("the loopback set down", 16, 0, struct.pack("=BxHiII", 0, 0, 1, 0, 1))
+with socket.socket(fileno=3) as listener:
+    listener.accept()[0].sendall(b"done\n")
+END
+# `try`: runs it once, and gives what it said.
+try() {
+    local since
+    systemctl daemon-reload
+    since=$(date '+%Y-%m-%d %H:%M:%S.%6N')
+    systemctl start netlink-check.socket
+    python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.settimeout(20); s.connect("/run/netlink-check.sock"); s.recv(9)'
+    sleep 1
+    journalctl -u netlink-check -o cat --no-pager --since "$since"
+    systemctl stop netlink-check.socket netlink-check.service
+}
+said=$(try)
+echo "$said"
+grep -q '^refused: a netlink socket of its own' <<<"$said" || fail "it can make a netlink socket"
+for what in 'a new address' 'a new route' 'the loopback set down'; do
+    grep -qx "refused: $what" <<<"$said" || fail "it can change the network: $what"
+done
+ip -o addr | grep -q 10.9.9.9 && fail "the address was added"
+# Only the missing capability stands in the way: with it, the same write goes through, so the test means something.
+sed -i 's/^CapabilityBoundingSet=.*/CapabilityBoundingSet=CAP_NET_ADMIN/' /etc/systemd/system/netlink-check.service
+said=$(try)
+echo "$said"
+grep -qx 'CHANGED: a new address' <<<"$said" || fail "the write does not work even with the capability"
+rm /etc/systemd/system/netlink-check.{socket,service} /usr/local/lib/netlink-check.py
+systemctl daemon-reload
 
 echo "== the discovery module connects, then shuts itself in"
 install -m 755 "$probe" /usr/local/bin/discovery_probe

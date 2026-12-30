@@ -1,5 +1,5 @@
 [Unit]
-Description=Porthmos privileged helper socket
+Description=Porthmos privileged helper sockets
 
 [Socket]
 ListenStream=/run/porthmos-helper.sock
@@ -8,6 +8,9 @@ SocketUser=porthmos-module-discovery
 SocketGroup=porthmos-module-discovery
 SocketMode=0600
 RemoveOnStop=yes
+# Made here, in the host's network namespace, which the helper is kept out of: it asks this socket for the
+# interfaces' addresses, and without a capability can change nothing over it.
+ListenNetlink=route
 
 [Install]
 WantedBy=sockets.target

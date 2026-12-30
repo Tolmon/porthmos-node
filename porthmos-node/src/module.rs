@@ -5,8 +5,8 @@
 //! and seccomp, so the module speaks on stdin and stdout and can reach nothing else.
 //!
 //! The only further access that can be declared is `Access::ReadHost`. What is root-equivalent (Docker,
-//! packages, services) never is: the discovery module alone holds a connection to the helper, which lists
-//! containers and does nothing else.
+//! packages, services) never is: the discovery module alone holds a connection to the helper, which only
+//! lists (containers, services, interface addresses) and changes nothing.
 
 use std::{
     collections::BTreeMap,
@@ -172,7 +172,7 @@ pub fn run<T>(access: Access, work: impl Future<Output = T>) -> io::Result<T> {
     enter(access, || Ok(()), |()| work)
 }
 
-/// `run` for the discovery module, which may ask the helper (see `helper`) for Docker's containers: its
+/// `run` for the discovery module, which may ask the helper (see `helper`) what only root can read: its
 /// connection is made first, as none can be made once shut in. The helper answers no other user.
 pub fn run_discovery<T, W: Future<Output = T>>(work: impl FnOnce(helper::Client) -> W) -> io::Result<T> {
     let connect = || {

@@ -10,7 +10,7 @@ use std::{
 use nix::unistd::Uid;
 use porthmos_audit::AuditLog;
 use porthmos_node::{
-    helper::{self, Client, Container, Port},
+    helper::{self, Address, Client, Container, Port, Services, Sources, Unit, UnitFile},
     refusals::Refusals,
 };
 use serde_json::{Value, json};
@@ -48,7 +48,8 @@ impl Helper {
         });
         let listener = UnixListener::bind(dir.path().join("helper.sock")).unwrap();
         let log = AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
-        tokio::spawn(helper::serve::<()>(listener, caller, dir.path().join("docker.sock"), Refusals::new(log)));
+        let sources = Sources { docker: dir.path().join("docker.sock"), bus: "/nonexistent".into(), routes: None };
+        tokio::spawn(helper::serve::<()>(listener, caller, sources, Refusals::new(log)));
         Self { dir, asked }
     }
 
@@ -131,7 +132,9 @@ async fn the_caller_gets_the_containers_and_nothing_else_about_them() {
 async fn anything_but_the_one_request_is_refused_and_audited_and_docker_is_not_asked() {
     let helper = Helper::start(me(), http("200 OK", "[]"));
     let long = format!("{{\"operation\":\"containers.list\"{}}}\n", " ".repeat(300));
-    let refused: [(&[u8], &str); 9] = [
+    let refused: [(&[u8], &str); 11] = [
+        (b"{\"operation\":\"services.list\",\"args\":[\"ssh\"]}\n", "helper.bad_request"),
+        (b"{\"operation\":\"interfaces.list\",\"name\":\"eth0\"}\n", "helper.bad_request"),
         (b"{\"operation\":\"containers.list\",\"args\":{}}\n", "helper.bad_request"),
         (b"{\"operation\":\"containers.list\",\"filters\":\"x\"}\n", "helper.bad_request"),
         (b"{\"operation\":\"containers.list\",\"operation\":\"shell\"}\n", "helper.bad_request"),
@@ -155,7 +158,8 @@ async fn anything_but_the_one_request_is_refused_and_audited_and_docker_is_not_a
         }
     }
     let audit = helper.audit();
-    assert_eq!(audit.matches("helper.request").count(), 9, "{audit}");
+    // One caller is audited ten times in an hour; the eleventh is counted.
+    assert_eq!(audit.matches("helper.request").count(), 10, "{audit}");
     assert!(audit.contains("shell") && audit.contains("helper.unknown_operation"));
     assert!(helper.asked.lock().unwrap().is_empty());
 }
@@ -199,10 +203,13 @@ async fn without_docker_it_says_so_and_without_a_helper_the_client_is_done_for()
     let listener = UnixListener::bind(dir.path().join("helper.sock")).unwrap();
     let log = AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
     let nowhere = PathBuf::from("/nonexistent/docker.sock");
-    let serving = tokio::spawn(helper::serve::<()>(listener, me(), nowhere, Refusals::new(log)));
+    let sources = Sources { docker: nowhere.clone(), bus: nowhere, routes: None };
+    let serving = tokio::spawn(helper::serve::<()>(listener, me(), sources, Refusals::new(log)));
     let stream = UnixStream::connect(dir.path().join("helper.sock")).await.unwrap();
     let mut client = Client::new(stream);
     assert_eq!(client.containers().await.unwrap_err().code, "helper.docker_unavailable");
+    assert_eq!(client.services().await.unwrap_err().code, "helper.services_unavailable");
+    assert_eq!(client.addresses().await.unwrap_err().code, "helper.interfaces_unavailable");
 
     let (near, far) = UnixStream::pair().unwrap();
     drop(far);
@@ -211,4 +218,153 @@ async fn without_docker_it_says_so_and_without_a_helper_the_client_is_done_for()
         assert_eq!(gone.containers().await.unwrap_err().code, "helper.disconnected");
     }
     serving.abort();
+}
+
+/// A D-Bus string, or one end of a struct's padding, appended to `body`.
+fn text(body: &mut Vec<u8>, value: &str) {
+    body.resize(body.len().next_multiple_of(4), 0);
+    body.extend((value.len() as u32).to_le_bytes());
+    body.extend(value.as_bytes());
+    body.push(0);
+}
+
+/// An array of structs.
+fn array(structs: &[&[&str]], unit: bool) -> Vec<u8> {
+    let mut body = vec![0; 8];
+    for fields in structs {
+        body.resize(body.len().next_multiple_of(8), 0);
+        for (at, field) in fields.iter().enumerate() {
+            // The eighth member of `ListUnits` is a number.
+            if unit && at == 7 {
+                body.resize(body.len().next_multiple_of(4), 0);
+                body.extend(0u32.to_le_bytes());
+            } else {
+                text(&mut body, field);
+            }
+        }
+    }
+    let length = (body.len() - 8) as u32;
+    body[..4].copy_from_slice(&length.to_le_bytes());
+    body
+}
+
+fn returned(serial: u32, body: &[u8]) -> Vec<u8> {
+    let mut message = vec![b'l', 2, 0, 1];
+    message.extend((body.len() as u32).to_le_bytes());
+    message.extend(1u32.to_le_bytes());
+    // One field: the serial that is answered.
+    message.extend(8u32.to_le_bytes());
+    message.extend([5, 1, b'u', 0]);
+    message.extend(serial.to_le_bytes());
+    message.extend(body);
+    message
+}
+
+/// A bus that gives `replies` in order to the calls that follow the greeting, and tells what was called.
+fn bus(listener: UnixListener, replies: [Vec<u8>; 3], called: Arc<Mutex<Vec<String>>>) {
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("\0AUTH EXTERNAL "), "{line}");
+        stream.write_all(b"OK 1234\r\n").await.unwrap();
+        line.clear();
+        stream.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "BEGIN\r\n");
+        for (serial, body) in (1u32..).zip(replies) {
+            let mut header = [0; 16];
+            stream.read_exact(&mut header).await.unwrap();
+            let fields = u32::from_le_bytes(header[12..].try_into().unwrap()) as usize;
+            let mut rest = vec![0; fields.next_multiple_of(8)];
+            stream.read_exact(&mut rest).await.unwrap();
+            called.lock().unwrap().push(String::from_utf8_lossy(&rest).into_owned());
+            stream.write_all(&returned(serial, &body)).await.unwrap();
+        }
+    });
+}
+
+#[tokio::test]
+async fn services_are_listed_with_two_fixed_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let on_bus = UnixListener::bind(dir.path().join("bus.sock")).unwrap();
+    let ssh = ["ssh.service", "OpenBSD Secure Shell server", "loaded", "active", "running", "", "/o", "", "", "/"];
+    let slice = ["system.slice", "System Slice", "loaded", "active", "active", "", "/o", "", "", "/"];
+    let replies = [
+        Vec::new(),
+        array(&[&slice, &ssh], true),
+        array(&[&["/usr/lib/systemd/system/ssh.service", "enabled"], &["/etc/x.timer", "static"]], false),
+    ];
+    let called = Arc::new(Mutex::new(Vec::new()));
+    bus(on_bus, replies, called.clone());
+    let listener = UnixListener::bind(dir.path().join("helper.sock")).unwrap();
+    let log = AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
+    let sources = Sources { docker: "/nonexistent".into(), bus: dir.path().join("bus.sock"), routes: None };
+    tokio::spawn(helper::serve::<()>(listener, me(), sources, Refusals::new(log)));
+
+    let mut client = Client::new(UnixStream::connect(dir.path().join("helper.sock")).await.unwrap());
+    let want = Services {
+        units: vec![Unit {
+            name: "ssh.service".into(),
+            load: "loaded".into(),
+            active: "active".into(),
+            sub: "running".into(),
+            description: "OpenBSD Secure Shell server".into(),
+        }],
+        files: vec![UnitFile { name: "ssh.service".into(), state: "enabled".into() }],
+    };
+    assert_eq!(client.services().await.unwrap(), want);
+    let called = called.lock().unwrap();
+    for (call, member) in called.iter().zip(["Hello", "ListUnits\0", "ListUnitFiles\0"]) {
+        assert!(call.contains(member), "{call:?}");
+    }
+}
+
+/// A netlink message with the request's serial.
+fn netlink(kind: u16, serial: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut message = (16 + body.len() as u32).to_ne_bytes().to_vec();
+    message.extend(kind.to_ne_bytes());
+    message.extend([0; 2]);
+    message.extend(serial);
+    message.extend([0; 4]);
+    message.extend(body);
+    message
+}
+
+#[tokio::test]
+async fn addresses_come_from_one_fixed_dump() {
+    let (near, kernel) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    // Left over from before: it must not be taken for an answer.
+    kernel.send(&netlink(3, &[9; 4], &[])).unwrap();
+    let asked = std::thread::spawn(move || {
+        let mut request = [0; 64];
+        let length = kernel.recv(&mut request).unwrap();
+        let serial = &request[8..12];
+        let attribute = |kind: u16, value: &[u8]| {
+            [&(4 + value.len() as u16).to_ne_bytes()[..], &kind.to_ne_bytes(), value].concat()
+        };
+        let address =
+            |index: u32, attributes: Vec<u8>| [&[2, 24, 0, 0][..], &index.to_ne_bytes(), &attributes].concat();
+        let plain = address(2, [attribute(1, &[10, 0, 0, 2]), attribute(2, &[10, 0, 0, 2])].concat());
+        let peer = address(3, [attribute(1, &[10, 8, 0, 1]), attribute(2, &[10, 8, 0, 2])].concat());
+        let answer = [netlink(20, serial, &plain), netlink(20, serial, &peer)].concat();
+        kernel.send(&answer).unwrap();
+        kernel.send(&netlink(3, serial, &[0; 4])).unwrap();
+        request[..length].to_vec()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let listener = UnixListener::bind(dir.path().join("helper.sock")).unwrap();
+    let log = AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
+    let sources = Sources { docker: "/nonexistent".into(), bus: "/nonexistent".into(), routes: Some(near) };
+    tokio::spawn(helper::serve::<()>(listener, me(), sources, Refusals::new(log)));
+
+    let mut client = Client::new(UnixStream::connect(dir.path().join("helper.sock")).await.unwrap());
+    let want = [
+        Address { index: 2, address: "10.0.0.2".into(), prefix: Some(24) },
+        Address { index: 3, address: "10.8.0.2".into(), prefix: None },
+    ];
+    assert_eq!(client.addresses().await.unwrap(), want);
+    let request = asked.join().unwrap();
+    // RTM_GETADDR, a dump, and nothing chosen.
+    assert_eq!((request.len(), &request[4..6], &request[12..]), (24, &22u16.to_ne_bytes()[..], &[0; 12][..]));
 }

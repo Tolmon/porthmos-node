@@ -4,7 +4,7 @@
 Run by a member of the porthmos group: python3 discovery-check.py /run/porthmos-node/node.sock [name...]
 The names are the containers Docker has; with none, the report must say that Docker could not be asked.
 """
-import getpass, json, os, platform, socket, sys, time
+import getpass, json, os, platform, socket, subprocess, sys, time
 
 
 def ask(path):
@@ -41,13 +41,59 @@ def listed(report):
     return {c["name"] for c in report["containers"]} if "containers" in report else set()
 
 
-# A minute passes before Docker is asked again, so longer than that.
+def run(*command):
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout.splitlines()
+
+
+def services():
+    """What the desktop's script lists, merged as its parser merges it."""
+    args = ["--type=service", "--plain", "--no-legend", "--no-pager"]
+    files = dict(line.split()[:2] for line in run("systemctl", "list-unit-files", *args))
+    units = {}
+    for line in run("systemctl", "list-units", "--all", "--full", *args):
+        name, load, active, sub, *description = line.split(None, 4)
+        units[name] = (load, active, sub, " ".join(description).strip(), files.get(name))
+    for name, state in files.items():
+        if name not in units and not name.endswith("@.service"):
+            load = "masked" if state.startswith("masked") else "loaded"
+            units[name] = (load, "inactive", "dead", "", state)
+    return units
+
+
+def reported(report):
+    boot = lambda s: s.get("boot")
+    return {s["name"]: (s["load"], s["active"], s["sub"], s.get("description", "").strip(), boot(s))
+            for s in report["services"]}
+
+
+def normal(units):
+    """The words the report has for systemd's: states the parser does not know are `other`."""
+    boots = {"enabled", "disabled", "static", "masked", "alias", "indirect", "generated", None}
+    actives = {"active", "inactive", "failed", "activating", "deactivating"}
+    return {name: (load, active if active in actives else "other", sub, description,
+                   "masked" if boot == "masked-runtime" else boot if boot in boots else "other")
+            for name, (load, active, sub, description, boot) in units.items()}
+
+
+def addresses():
+    found = {}
+    for line in run("ip", "-o", "addr"):
+        _, name, family, address = line.split()[:4]
+        found.setdefault(name.split("@")[0], []).append(address)
+    return found
+
+
+# A minute passes before Docker is asked again, so longer than that. Services come and go (our own session's
+# among them), so wait for a report that agrees with the server read just before or after it.
 for _ in range(150):
+    before = normal(services())
     report = ask(sys.argv[1])
-    if report and report["at"] > since and "percent" in report["cpu"] and listed(report) == names:
+    if (report and report["at"] > since and "percent" in report["cpu"] and listed(report) == names
+            and "services" in report and reported(report) in (before, normal(services()))):
         break
     time.sleep(1)
 print(json.dumps(report, indent=1))
+print(len(report.get("services", [])), "services,", len(json.dumps(report, separators=(",", ":"))), "bytes")
 
 assert report["problems"] == ([] if names else ["containers"]) and not report["truncated"], report
 assert listed(report) == names and ("containers" in report) == bool(names), report
@@ -63,6 +109,12 @@ mine = {line.split()[5] for line in os.popen("df -P -k -x tmpfs -x devtmpfs -x e
 assert mine == {d["mount"] for d in report["disks"]}, (mine, report["disks"])
 assert {i["name"] for i in report["interfaces"]} == set(os.listdir("/sys/class/net"))
 assert all("mac" in i and "mtu" in i for i in report["interfaces"])
+got, want = reported(report), normal(services())
+differs = {name: (got.get(name), want.get(name)) for name in got.keys() | want.keys() if got.get(name) != want.get(name)}
+assert not differs, differs
+here = addresses()
+assert any(a.startswith("10.0.2.") for all_of in here.values() for a in all_of), here
+assert {i["name"]: i.get("addresses", []) for i in report["interfaces"] if i.get("addresses")} == here, (here, report)
 tcp = [s for s in report["listening"] if s["protocol"] == "tcp"]
 assert len(tcp) == listening("tcp", "0A") + listening("tcp6", "0A"), tcp
 assert any(s["local"].endswith(":22") for s in tcp), tcp

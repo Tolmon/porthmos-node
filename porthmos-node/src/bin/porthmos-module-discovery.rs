@@ -3,6 +3,8 @@
 use std::{io, process::ExitCode, time::Duration};
 
 use porthmos_api::discovery::{Container, Port};
+use porthmos_error::Error;
+use porthmos_module_discovery::{Root, Units};
 use porthmos_node::{bus, helper, module};
 use tokio::time::timeout;
 
@@ -11,10 +13,8 @@ const ANSWER: Duration = Duration::from_secs(15);
 
 fn main() -> ExitCode {
     porthmos_log::init("info");
-    // Its one permission is to read the host (`Access::ReadHost`); the containers come from the helper.
-    let done = module::run_discovery(|mut helper| async move {
-        porthmos_module_discovery::work(async move || containers(&mut helper).await, bus::report).await
-    });
+    // Its one permission is to read the host (`Access::ReadHost`); what needs root comes from the helper.
+    let done = module::run_discovery(|helper| porthmos_module_discovery::work(Helper(helper), bus::report));
     match done.and_then(|done| done) {
         Ok(never) => match never {},
         Err(error) => {
@@ -24,11 +24,37 @@ fn main() -> ExitCode {
     }
 }
 
-/// `None` while Docker cannot be asked. An error means the helper is lost: systemd starts us again.
-async fn containers(helper: &mut helper::Client) -> io::Result<Option<Vec<Container>>> {
-    match timeout(ANSWER, helper.containers()).await {
-        Ok(Ok(listed)) => Ok(Some(listed.into_iter().map(wire).collect())),
-        Ok(Err(error)) if error.code == "helper.docker_unavailable" => Ok(None),
+struct Helper(helper::Client);
+
+impl Root for Helper {
+    async fn containers(&mut self) -> io::Result<Option<Vec<Container>>> {
+        let listed = answer(self.0.containers(), "helper.docker_unavailable").await?;
+        Ok(listed.map(|all| all.into_iter().map(wire).collect()))
+    }
+
+    async fn services(&mut self) -> io::Result<Option<Units>> {
+        let listed = answer(self.0.services(), "helper.services_unavailable").await?;
+        Ok(listed.map(|helper::Services { units, files }| Units {
+            units: units.into_iter().map(|u| [u.name, u.load, u.active, u.sub, u.description]).collect(),
+            files: files.into_iter().map(|file| [file.name, file.state]).collect(),
+        }))
+    }
+
+    async fn addresses(&mut self) -> io::Result<Option<Vec<(u32, String)>>> {
+        let listed = answer(self.0.addresses(), "helper.interfaces_unavailable").await?;
+        let text = |helper::Address { index, address, prefix }| match prefix {
+            Some(prefix) => (index, format!("{address}/{prefix}")),
+            None => (index, address),
+        };
+        Ok(listed.map(|all| all.into_iter().map(text).collect()))
+    }
+}
+
+/// `None` for what cannot be had now. An error means the helper is lost: systemd starts us again.
+async fn answer<T>(asked: impl Future<Output = Result<T, Error>>, unavailable: &str) -> io::Result<Option<T>> {
+    match timeout(ANSWER, asked).await {
+        Ok(Ok(listed)) => Ok(Some(listed)),
+        Ok(Err(error)) if error.code == unavailable => Ok(None),
         Ok(Err(error)) => Err(io::Error::other(error.code.to_string())),
         Err(_) => Err(io::Error::other("the helper does not answer")),
     }
