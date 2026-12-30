@@ -37,7 +37,7 @@ use nix::unistd::{Uid, User};
 use porthmos_api::{
     API_VERSIONS, EVENTS_CAPABILITY, Hello, MAX_MESSAGE_BYTES, Message,
     control::{self as wire, ItemKind},
-    decode, discovery, encode, metrics, negotiate, write,
+    decode, discovery, encode, metrics, negotiate, secret as secret_wire, write,
 };
 use porthmos_audit::Outcome;
 use porthmos_error::Error;
@@ -258,22 +258,18 @@ fn permit(incoming: &Incoming) -> Option<(Role, Pending)> {
         Incoming::Write(write::Message::QueueTask { subject, operation_id, operation, .. }) => {
             asked(Operator, "node.task_queue", subject, Some(operation_id), Some(operation.clone()))
         }
-        Incoming::Write(write::Message::SetSecret { subject, operation_id, reference, .. }) => {
+        Incoming::Secret(secret_wire::Message::SetSecret { subject, operation_id, reference, .. }) => {
             asked(Owner, secrets::SET, subject, Some(operation_id), secret(reference))
         }
-        Incoming::Write(write::Message::DeleteSecret { subject, operation_id, reference, .. }) => {
+        Incoming::Secret(secret_wire::Message::DeleteSecret { subject, operation_id, reference, .. }) => {
             asked(Owner, secrets::DELETE, subject, Some(operation_id), secret(reference))
         }
         Incoming::Node(Message::Hello(_) | Message::Refused { .. } | Message::EventBatch { .. })
         | Incoming::Discovery(discovery::Message::DiscoveryReport { .. })
         | Incoming::Metrics(metrics::Message::MetricsPage { .. })
         | Incoming::Control(wire::Message::ControlPage { .. } | wire::Message::TaskPage { .. })
-        | Incoming::Write(
-            write::Message::Changed { .. }
-            | write::Message::TaskQueued { .. }
-            | write::Message::SecretSet { .. }
-            | write::Message::SecretDeleted { .. },
-        ) => None,
+        | Incoming::Write(write::Message::Changed { .. } | write::Message::TaskQueued { .. })
+        | Incoming::Secret(secret_wire::Message::SecretSet { .. } | secret_wire::Message::SecretDeleted { .. }) => None,
     }
 }
 
@@ -299,7 +295,7 @@ async fn converse(
     let capabilities =
         [EVENTS_CAPABILITY, wire::CAPABILITY, discovery::CAPABILITY, write::CAPABILITY, metrics::CAPABILITY];
     hello.capabilities.extend(capabilities.map(String::from));
-    hello.capabilities.extend(gate.secrets().map(|_| write::SECRET_CAPABILITY.into()));
+    hello.capabilities.extend(gate.secrets().map(|_| secret_wire::CAPABILITY.into()));
     send(stream, &Message::Hello(hello)).await?;
     negotiate(&API_VERSIONS, &theirs)?;
 
@@ -362,6 +358,12 @@ async fn converse(
                 *pending = None;
                 return send_line(stream, write::encode(&answer)?).await;
             }
+            Incoming::Secret(message) => {
+                gate.take_write(uid)?;
+                let answer = apply_secret(&mut database(), gate, &peer.subject(), message)?;
+                *pending = None;
+                return send_line(stream, secret_wire::encode(&answer)?).await;
+            }
             // `permit` let none of the others through.
             Incoming::Node(_) | Incoming::Control(_) => return Err(Error::new("node.unexpected_message")),
         }
@@ -400,25 +402,34 @@ fn apply(db: &mut Connection, gate: &Gate, by: &Subject, message: write::Message
             let task = once(db, &operation_id, epoch, |entry| tasks::queue_in(entry, &gate.log, by, &operation))?;
             Ok(write::Message::TaskQueued { operation_id, task })
         }
-        write::Message::SetSecret { operation_id, epoch, reference, value, .. } => {
-            let secrets = gate.secrets().ok_or_else(|| Error::new("node.unexpected_message"))?;
+        write::Message::Changed { .. } | write::Message::TaskQueued { .. } => {
+            Err(Error::new("node.unexpected_message"))
+        }
+    }
+}
+
+/// `apply` for a `secret` message.
+fn apply_secret(
+    db: &mut Connection, gate: &Gate, by: &Subject, message: secret_wire::Message,
+) -> Result<secret_wire::Message, Error> {
+    let secrets = gate.secrets().ok_or_else(|| Error::new("node.unexpected_message"))?;
+    match message {
+        secret_wire::Message::SetSecret { operation_id, epoch, reference, value, .. } => {
             // `set_in`, not `set`: the caller holds the database's lock.
             let version = once(db, &operation_id, epoch, |entry| {
                 secrets.set_in(entry, &reference, value.expose().as_bytes(), by)
             })?;
             secrets.audit_done(by, secrets::SET, &reference);
-            Ok(write::Message::SecretSet { operation_id, version })
+            Ok(secret_wire::Message::SecretSet { operation_id, version })
         }
-        write::Message::DeleteSecret { operation_id, epoch, reference, .. } => {
-            let secrets = gate.secrets().ok_or_else(|| Error::new("node.unexpected_message"))?;
+        secret_wire::Message::DeleteSecret { operation_id, epoch, reference, .. } => {
             once(db, &operation_id, epoch, |entry| secrets.delete_in(entry, &reference, by))?;
             secrets.audit_done(by, secrets::DELETE, &reference);
-            Ok(write::Message::SecretDeleted { operation_id })
+            Ok(secret_wire::Message::SecretDeleted { operation_id })
         }
-        write::Message::Changed { .. }
-        | write::Message::TaskQueued { .. }
-        | write::Message::SecretSet { .. }
-        | write::Message::SecretDeleted { .. } => Err(Error::new("node.unexpected_message")),
+        secret_wire::Message::SecretSet { .. } | secret_wire::Message::SecretDeleted { .. } => {
+            Err(Error::new("node.unexpected_message"))
+        }
     }
 }
 
@@ -484,6 +495,7 @@ async fn read(stream: &mut BufReader<UnixStream>) -> Result<Option<Incoming>, Er
             .map(Incoming::Control)
             .or_else(|_| discovery::decode(&line).map(Incoming::Discovery))
             .or_else(|_| write::decode(&line).map(Incoming::Write))
+            .or_else(|_| secret_wire::decode(&line).map(Incoming::Secret))
             .or_else(|_| metrics::decode(&line).map(Incoming::Metrics))
             .map(Some)
             .map_err(|_| error),
@@ -496,6 +508,7 @@ enum Incoming {
     Control(wire::Message),
     Discovery(discovery::Message),
     Write(write::Message),
+    Secret(secret_wire::Message),
     Metrics(metrics::Message),
 }
 

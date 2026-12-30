@@ -6,7 +6,7 @@ use nix::unistd::{Gid, Group, Uid, User};
 use porthmos_api::{
     Hello, Message,
     control::{self, ItemKind},
-    decode, encode, write,
+    decode, encode, secret, write,
 };
 use porthmos_audit::{AuditLog, Outcome, Record};
 use porthmos_node::{
@@ -253,15 +253,15 @@ async fn one_user_cannot_hold_every_connection() {
 const REF: &str = "secret://shop/prod/db-password";
 const VALUE: &str = "hunter2-correct-horse-battery";
 
-fn set_secret(id: &str, reference: &str, value: &str) -> write::Message {
+fn set_secret(id: &str, reference: &str, value: &str) -> secret::Message {
     let (subject, operation_id, reference) = (Subject::user(me()), id.into(), reference.into());
-    let value = write::SecretText::new(value.into());
-    write::Message::SetSecret { subject, operation_id, epoch: 0, reference, value }
+    let value = secret::SecretText::new(value.into());
+    secret::Message::SetSecret { subject, operation_id, epoch: 0, reference, value }
 }
 
-fn delete_secret(id: &str, reference: &str) -> write::Message {
+fn delete_secret(id: &str, reference: &str) -> secret::Message {
     let (subject, operation_id, reference) = (Subject::user(me()), id.into(), reference.into());
-    write::Message::DeleteSecret { subject, operation_id, epoch: 0, reference }
+    secret::Message::DeleteSecret { subject, operation_id, epoch: 0, reference }
 }
 
 fn granted_read(node: &Node) -> Result<Vec<u8>, String> {
@@ -270,7 +270,15 @@ fn granted_read(node: &Node) -> Result<Vec<u8>, String> {
     reader.get(REF).map(|value| value.expose().to_vec()).map_err(|error| error.code.to_string())
 }
 
+fn secret_bytes(message: &secret::Message) -> Vec<u8> {
+    secret::encode(message).unwrap()
+}
+
 impl Node {
+    async fn change(&self, gate: &Gate, question: &secret::Message) -> secret::Message {
+        secret::decode(&self.ask(gate, secret_bytes(question)).await).unwrap()
+    }
+
     fn audit_text(&self) -> String {
         fs::read_to_string(self.dir.path().join("state/audit.jsonl")).unwrap()
     }
@@ -282,21 +290,21 @@ async fn only_an_owner_sets_and_deletes_a_secret_and_the_value_is_nowhere() {
     for role in [Role::Viewer, Role::Operator] {
         let gate = node.gate(Some(role));
         for question in [set_secret("a", REF, VALUE), delete_secret("b", REF)] {
-            assert_eq!(node.refused(&gate, bytes(&question)).await, "node.needs_owner");
+            assert_eq!(node.refused(&gate, secret_bytes(&question)).await, "node.needs_owner");
         }
     }
     assert_eq!(granted_read(&node), Err("node.secret_not_found".into()));
 
     let gate = node.gate(Some(Role::Owner));
     let set = set_secret("c", REF, VALUE);
-    assert_eq!(node.write(&gate, &set).await, write::Message::SecretSet { operation_id: "c".into(), version: 1 });
+    assert_eq!(node.change(&gate, &set).await, secret::Message::SecretSet { operation_id: "c".into(), version: 1 });
     assert_eq!(granted_read(&node), Ok(VALUE.as_bytes().to_vec()));
-    assert_eq!(node.refused(&gate, bytes(&set)).await, "node.operation_repeated");
+    assert_eq!(node.refused(&gate, secret_bytes(&set)).await, "node.operation_repeated");
     // The value where the name goes.
-    assert_eq!(node.refused(&gate, bytes(&set_secret("d", VALUE, VALUE))).await, "node.secret_ref");
-    let deleted = write::Message::SecretDeleted { operation_id: "e".into() };
-    assert_eq!(node.write(&gate, &delete_secret("e", REF)).await, deleted);
-    assert_eq!(node.refused(&gate, bytes(&delete_secret("f", REF))).await, "node.secret_not_found");
+    assert_eq!(node.refused(&gate, secret_bytes(&set_secret("d", VALUE, VALUE))).await, "node.secret_ref");
+    let deleted = secret::Message::SecretDeleted { operation_id: "e".into() };
+    assert_eq!(node.change(&gate, &delete_secret("e", REF)).await, deleted);
+    assert_eq!(node.refused(&gate, secret_bytes(&delete_secret("f", REF))).await, "node.secret_not_found");
     assert_eq!(granted_read(&node), Err("node.secret_not_found".into()));
 
     assert!(!node.audit_text().contains(VALUE));
@@ -322,10 +330,10 @@ async fn secret_writes_are_counted_and_old_versions_are_dropped() {
     let node = Node::new();
     let gate = node.gate(Some(Role::Owner));
     for number in 0..MAX_WRITES {
-        let answer = node.write(&gate, &set_secret(&number.to_string(), REF, &format!("value-{number}"))).await;
-        assert!(matches!(answer, write::Message::SecretSet { .. }));
+        let answer = node.change(&gate, &set_secret(&number.to_string(), REF, &format!("value-{number}"))).await;
+        assert!(matches!(answer, secret::Message::SecretSet { .. }));
     }
-    assert_eq!(node.refused(&gate, bytes(&set_secret("over", REF, VALUE))).await, "node.write_limit");
+    assert_eq!(node.refused(&gate, secret_bytes(&set_secret("over", REF, VALUE))).await, "node.write_limit");
     let kept: u32 = node.db.lock().unwrap().query_row("SELECT count(*) FROM secret", [], |r| r.get(0)).unwrap();
     assert_eq!(kept, MAX_VERSIONS);
     assert_eq!(granted_read(&node), Ok(format!("value-{}", MAX_WRITES - 1).into_bytes()));
