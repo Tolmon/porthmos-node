@@ -2,7 +2,7 @@
 # The scrape module under real systemd: it reads what the owner listed on loopback into the metrics history,
 # and its unit's processes reach no other address. Leaves no list behind: only for a throwaway machine with the
 # Node installed (see vm-check.sh).
-#   sudo scripts/scrape-check.sh
+#   sudo scripts/scrape-check.sh, from a member of the porthmos group
 set -euo pipefail
 
 unit=porthmos-module-scrape
@@ -30,14 +30,15 @@ systemctl restart "$unit"
 
 echo "== the history gets the listed series"
 for _ in $(seq 180); do
-    got=$(python3 - <<'END'
-import json, socket, time
+    # As the user who may read it (see vm-check.sh); a new session, so it has the group.
+    got=$(runuser -u "$SUDO_USER" -- python3 - <<'END'
+import getpass, json, socket, time
 s = socket.socket(socket.AF_UNIX)
 s.settimeout(20)
 s.connect("/run/porthmos-node/node.sock")
 now = int(time.time() * 1000)
 for line in ({"type": "hello", "api_versions": {"start": 1, "end": 1}, "product_version": "check 0"},
-             {"type": "metrics", "subject": {"kind": "user", "id": "root"}, "from": now - 180000, "to": now}):
+             {"type": "metrics", "subject": {"kind": "user", "id": getpass.getuser()}, "from": now - 180000, "to": now}):
     s.sendall((json.dumps(line) + "\n").encode())
 _, answer = (json.loads(line) for line in s.makefile("r"))
 for sample in answer.get("samples", [])[::-1]:
