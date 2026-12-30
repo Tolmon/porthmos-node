@@ -9,8 +9,9 @@ User=porthmos
 Group=porthmos
 RuntimeDirectory=porthmos-node
 RuntimeDirectoryMode=0750
-# The Node's database. The porthmos group may connect to the socket, not read this.
-StateDirectory=porthmos-node
+# The Node's database, and apart from it the key to its secrets, so a copy of one folder lacks the other.
+# The porthmos group may connect to the socket, not read these.
+StateDirectory=porthmos-node porthmos-node-key
 StateDirectoryMode=0700
 UMask=0077
 
@@ -44,6 +45,9 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service @sandbox
 SystemCallFilter=~@privileged @resources
 MemoryMax=128M
+# No secret or key reaches the disk in a core dump or in swap.
+MemorySwapMax=0
+LimitCORE=0
 TasksMax=64
 
 [Install]

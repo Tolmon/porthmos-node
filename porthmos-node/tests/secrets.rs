@@ -22,8 +22,11 @@ const VALUE: &[u8] = b"hunter2-correct-horse-battery";
 fn node() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let database = dir.path().join("node.db");
-    (dir, database)
+    // The key goes into a folder beside the database's, so that one is not the temporary folder itself.
+    let state = dir.path().join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    (dir, state.join("node.db"))
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -59,16 +62,106 @@ async fn a_secret_is_stored_encrypted_read_by_reference_and_survives_a_restart()
     drop(secrets);
     assert_eq!(read(&open(&database), REF).unwrap().expose(), VALUE);
 
-    let key = fs::read(dir.path().join("node.key")).unwrap();
+    let key_file = dir.path().join("state-key/node.key");
+    let key = fs::read(&key_file).unwrap();
     assert_eq!(key.len(), 32);
-    assert_eq!(fs::metadata(dir.path().join("node.key")).unwrap().permissions().mode() & 0o777, 0o600);
-    // Neither the value nor the key is in anything but the key file: a copy of the database gives up nothing.
-    for entry in fs::read_dir(dir.path()).unwrap() {
+    assert_eq!(fs::metadata(&key_file).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(dir.path().join("state-key")).unwrap().permissions().mode() & 0o777, 0o700);
+    // Neither the value nor the key is anywhere in the state folder: a copy of it gives up nothing.
+    for entry in fs::read_dir(dir.path().join("state")).unwrap() {
         let path = entry.unwrap().path();
         let bytes = fs::read(&path).unwrap();
         assert!(!contains(&bytes, VALUE), "{}", path.display());
-        assert_eq!(contains(&bytes, &key), path.ends_with("node.key"), "{}", path.display());
+        assert!(!contains(&bytes, &key), "{}", path.display());
     }
+}
+
+#[tokio::test]
+async fn a_key_from_beside_the_database_is_moved_and_not_lost() {
+    let (dir, database) = node();
+    let (old, new) = (database.with_file_name("node.key"), dir.path().join("state-key/node.key"));
+    open(&database).set(REF, VALUE, &ann()).unwrap();
+    let key = fs::read(&new).unwrap();
+    // As a Node from before left it, with no check value either.
+    fs::rename(&new, &old).unwrap();
+    Connection::open(&database).unwrap().execute_batch("DELETE FROM key_check").unwrap();
+
+    assert_eq!(read(&open(&database), REF).unwrap().expose(), VALUE);
+    assert!(!old.exists() && fs::read(&new).unwrap() == key);
+
+    // Cut off between the copy and the removal.
+    fs::write(&old, &key).unwrap();
+    open(&database);
+    assert!(!old.exists());
+
+    // Two different keys: neither is touched.
+    fs::write(&old, [7; 32]).unwrap();
+    assert_eq!(Secrets::open(&database, audit_log(&database)).unwrap_err().code, "node.key_unusable");
+    assert_eq!((fs::read(&old).unwrap(), fs::read(&new).unwrap()), (vec![7; 32], key));
+}
+
+#[tokio::test]
+async fn a_wrong_key_stops_the_node_even_before_the_first_secret() {
+    let (dir, database) = node();
+    let key = dir.path().join("state-key/node.key");
+    open(&database);
+    let good = fs::read(&key).unwrap();
+    fs::write(&key, [7; 32]).unwrap();
+    assert_eq!(Secrets::open(&database, audit_log(&database)).unwrap_err().code, "node.key_wrong");
+    fs::remove_file(&key).unwrap();
+    assert_eq!(Secrets::open(&database, audit_log(&database)).unwrap_err().code, "node.key_missing");
+
+    // From before the check value: a key that opens nothing there is not taken as the database's.
+    fs::write(&key, &good).unwrap();
+    open(&database).set(REF, VALUE, &ann()).unwrap();
+    Connection::open(&database).unwrap().execute_batch("DELETE FROM key_check").unwrap();
+    fs::write(&key, [7; 32]).unwrap();
+    assert_eq!(Secrets::open(&database, audit_log(&database)).unwrap_err().code, "node.key_wrong");
+    fs::write(&key, &good).unwrap();
+    assert_eq!(read(&open(&database), REF).unwrap().expose(), VALUE);
+}
+
+#[tokio::test]
+async fn a_change_that_fails_to_commit_is_not_recorded_as_done() {
+    let (_dir, database) = node();
+    let secrets = open(&database);
+    secrets.set(REF, VALUE, &ann()).unwrap();
+    // A deferred foreign key is only looked at by the commit.
+    Connection::open(&database)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE nowhere (id INTEGER PRIMARY KEY);
+             CREATE TABLE broken (id REFERENCES nowhere DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER no_set AFTER INSERT ON secret BEGIN INSERT INTO broken VALUES (1); END;
+             CREATE TRIGGER no_delete AFTER DELETE ON secret BEGIN INSERT INTO broken VALUES (1); END;",
+        )
+        .unwrap();
+    assert_eq!(secrets.set(REF, b"new", &ann()).unwrap_err().code, "node.store_failed");
+    assert_eq!(secrets.delete(REF, &ann()).unwrap_err().code, "node.store_failed");
+    let outcomes: Vec<Outcome> = records(&database).iter().skip(2).map(|r| r.outcome).collect();
+    assert_eq!(outcomes, [Outcome::Requested, Outcome::Failed, Outcome::Requested, Outcome::Failed]);
+}
+
+#[tokio::test]
+async fn repeats_of_one_refusal_do_not_hide_another_and_unknown_text_is_not_written() {
+    let (_dir, database) = node();
+    let secrets = open(&database);
+    secrets.set("secret://shop/prod/other", b"not yours", &ann()).unwrap();
+    let reader = secrets.reader(module(), &[REF]).unwrap();
+    for _ in 0..25 {
+        reader.get(REF).unwrap_err();
+    }
+    reader.get("secret://shop/prod/other").unwrap_err();
+    // Shaped like a name, but it is a value put where the name goes.
+    reader.get("secret://shop/prod/hunter2").unwrap_err();
+    reader.get("secret://shop/prod/hunter3").unwrap_err();
+
+    let written = records(&database);
+    let last: Vec<_> = written[written.len() - 3..].iter().map(|r| &r.payload).collect();
+    assert_eq!(last[0]["resource"], "secret://shop/prod/other");
+    assert_eq!((&last[1]["resource"], &last[2]["resource"]), (&Value::Null, &Value::Null));
+    assert_ne!(last[1]["fingerprint"], last[2]["fingerprint"]);
+    assert!(!fs::read_to_string(database.with_file_name("audit.jsonl")).unwrap().contains("hunter"));
 }
 
 #[tokio::test]
@@ -180,7 +273,7 @@ async fn a_value_never_shows_in_debug_output_or_errors() {
 #[tokio::test]
 async fn a_missing_or_damaged_key_stops_the_node_instead_of_being_replaced() {
     let (dir, database) = node();
-    let key = dir.path().join("node.key");
+    let key = dir.path().join("state-key/node.key");
     open(&database).set(REF, VALUE, &ann()).unwrap();
     let good = fs::read(&key).unwrap();
 
@@ -205,16 +298,19 @@ async fn a_missing_or_damaged_key_stops_the_node_instead_of_being_replaced() {
 
     // Another Node's key opens nothing.
     fs::write(&key, [7; 32]).unwrap();
-    assert_eq!(read(&open(&database), REF).unwrap_err().code, "node.secret_tampered");
+    assert_eq!(Secrets::open(&database, audit_log(&database)).unwrap_err().code, "node.key_wrong");
 }
 
 #[tokio::test]
 async fn a_key_half_written_at_a_crash_does_not_block_the_first_start() {
     let (dir, database) = node();
-    fs::write(dir.path().join("node.key.new"), b"half").unwrap();
+    let folder = dir.path().join("state-key");
+    fs::create_dir(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(folder.join("node.key.new"), b"half").unwrap();
     Secrets::open(&database, audit_log(&database)).unwrap();
-    assert_eq!(fs::read(dir.path().join("node.key")).unwrap().len(), 32);
-    assert!(!Path::new(&dir.path().join("node.key.new")).exists());
+    assert_eq!(fs::read(folder.join("node.key")).unwrap().len(), 32);
+    assert!(!folder.join("node.key.new").exists());
 }
 
 #[tokio::test]
@@ -285,7 +381,7 @@ async fn neither_a_refused_read_nor_a_failing_module_puts_a_value_in_the_audit_l
     secrets.set(REF, VALUE, &ann()).unwrap();
     secrets.set("secret://shop/prod/other", VALUE, &ann()).unwrap();
 
-    let path = dir.path().join("audit.jsonl");
+    let path = dir.path().join("handler.jsonl");
     let log = AuditLog::open(&path, chrono::Utc::now).unwrap();
     let limits = Limits { time: Duration::from_secs(5), concurrent: 1, failures: 5, cooldown: Duration::ZERO };
     let engine = Leaky(secrets.reader(module(), &[REF]).unwrap());
@@ -340,15 +436,16 @@ async fn every_read_set_and_delete_is_audited_without_the_value() {
     let entry = |action: &str, outcome, who: &Value, reference: Option<&str>, code: Option<&str>| {
         (action.to_string(), outcome, who.clone(), Value::from(reference), Value::from(code))
     };
-    let other = Some("secret://shop/prod/other");
     assert_eq!(
         audited(&database),
         [
+            entry("node.secret_set", Outcome::Requested, &ann, Some(REF), None),
             entry("node.secret_set", Outcome::Ok, &ann, Some(REF), None),
             entry("node.secret_read", Outcome::Ok, &module, Some(REF), None),
-            entry("node.secret_read", Outcome::Denied, &module, other, Some("node.secret_not_granted")),
+            entry("node.secret_read", Outcome::Denied, &module, None, Some("node.secret_not_granted")),
             entry("node.secret_read", Outcome::Denied, &module, None, Some("node.secret_ref")),
             entry("node.secret_set", Outcome::Denied, &ann, None, Some("node.secret_ref")),
+            entry("node.secret_delete", Outcome::Requested, &ann, Some(REF), None),
             entry("node.secret_delete", Outcome::Ok, &ann, Some(REF), None),
             entry("node.secret_delete", Outcome::Failed, &ann, Some(REF), Some("node.secret_not_found")),
             entry("node.secret_read", Outcome::Failed, &module, Some(REF), Some("node.secret_not_found")),
@@ -385,24 +482,30 @@ async fn a_flood_of_reads_is_counted_and_keeps_older_entries() {
     let secrets = open(&database);
     secrets.set(REF, VALUE, &ann()).unwrap();
     let reader = secrets.reader(module(), &[REF]).unwrap();
-    for n in 0..100 {
+    for _ in 0..100 {
         reader.get(REF).unwrap();
-        reader.get(&format!("secret://shop/prod/guess-{n}")).unwrap_err();
+        reader.get("secret://shop/prod/guess").unwrap_err();
     }
-    // The set, then ten allowed and ten refused reads.
-    assert_eq!(records(&database).len(), 21);
+    // The set twice, then ten allowed and ten refused reads.
+    assert_eq!(records(&database).len(), 22);
 
     tokio::time::sleep(Duration::from_secs(60 * 60 + 1)).await;
     let counted: Vec<_> = records(&database)
         .into_iter()
-        .skip(21)
+        .skip(22)
         .map(|r| (r.action.clone(), r.outcome, r.payload["peer"].clone(), r.payload["suppressed"].clone()))
         .collect();
     assert_eq!(counted.len(), 2, "{counted:?}");
     let who = module().label();
+    let print = records(&database)[3].payload["fingerprint"].as_str().unwrap().to_owned();
     for expected in [
         ("node.reads_suppressed".to_string(), Outcome::Ok, Value::from(format!("{who} {REF}")), Value::from(90)),
-        ("node.refusals_suppressed".to_string(), Outcome::Denied, Value::from(who.clone()), Value::from(90)),
+        (
+            "node.refusals_suppressed".to_string(),
+            Outcome::Denied,
+            Value::from(format!("{who} {print}")),
+            Value::from(90),
+        ),
     ] {
         assert!(counted.contains(&expected), "{counted:?}");
     }
