@@ -188,8 +188,9 @@ async fn only_the_newest_operation_ids_are_kept() {
     let (_dir, db) = node_store();
     let fill = format!(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {})
-         INSERT INTO operation (id) SELECT 'old-' || i FROM n",
-        store::REMEMBERED_OPERATIONS
+         INSERT INTO operation (id) SELECT '{}:old-' || i FROM n",
+        store::REMEMBERED_OPERATIONS,
+        me()
     );
     db.lock().unwrap().execute_batch(&fill).unwrap();
     assert_eq!(ask(&db, &[request("new", 0)]).await, None);
@@ -327,7 +328,7 @@ async fn an_accepted_request_and_a_refused_one_are_audited_under_our_own_action(
     }
     let seen: Vec<_> = records(&dir).into_iter().map(|r| (r.action, r.outcome, r.payload)).collect();
     // Newest first.
-    let [(refused, Outcome::Denied, second), (accepted, Outcome::Ok, first)] = &seen[..] else { panic!("{seen:?}") };
+    let [(refused, Outcome::Failed, second), (accepted, Outcome::Ok, first)] = &seen[..] else { panic!("{seen:?}") };
     assert_eq!((accepted.as_str(), refused.as_str()), ("node.request", "node.request"));
     for payload in [first, second] {
         assert_eq!((&payload["operation_id"], &payload["resource"]), (&"a".into(), &"logs.search".into()));

@@ -60,6 +60,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::Semaphore,
+    task::spawn_blocking,
     time::{Instant, sleep, timeout},
 };
 use zeroize::Zeroizing;
@@ -206,6 +207,18 @@ struct Pending {
     claim: Subject,
 }
 
+/// The codes that mean the peer may not; any other is audited as a failure.
+const DENIALS: [&str; 8] = [
+    "node.unknown_peer",
+    "node.no_role",
+    "node.needs_operator",
+    "node.needs_owner",
+    "node.identity_mismatch",
+    "node.unexpected_message",
+    "node.secret_ref",
+    "node.write_limit",
+];
+
 fn audit_refusal(log: &Refusals, uid: Option<u32>, peer: Option<&Peer>, pending: Option<&Pending>, code: &str) {
     let subject = peer.map_or_else(|| Subject::new(SubjectKind::User, "unknown"), Peer::subject);
     let payload = json!({
@@ -222,7 +235,8 @@ fn audit_refusal(log: &Refusals, uid: Option<u32>, peer: Option<&Peer>, pending:
     let action = pending.map_or("node.connect", |p| &p.action);
     // The refusal stands whether or not it could be written down.
     let key = uid.map_or_else(|| "uid:unknown".into(), |uid| format!("uid:{uid}"));
-    if let Err(error) = log.append(&key, &subject, action, Outcome::Denied, payload) {
+    let outcome = if DENIALS.contains(&code) { Outcome::Denied } else { Outcome::Failed };
+    if let Err(error) = log.append(&key, &subject, action, outcome, payload) {
         tracing::error!("audit of a refusal failed: {}", error.code);
     }
 }
@@ -291,9 +305,12 @@ async fn converse(
     peer: &mut Option<Peer>, pending: &mut Option<Pending>,
 ) -> Result<(), Error> {
     let uid = stream.get_ref().peer_cred().map_err(io_error)?.uid();
-    let user = User::from_uid(Uid::from_raw(uid)).ok().flatten().ok_or_else(|| Error::new("node.unknown_peer"))?;
+    // NSS can wait on the network, so both lookups are off the runtime's thread.
+    let user = blocking(move || User::from_uid(Uid::from_raw(uid))).await?.ok().flatten();
+    let user = user.ok_or_else(|| Error::new("node.unknown_peer"))?;
     let peer = peer.insert(Peer { user: user.name.clone(), role: None });
-    peer.role = gate.role(&user)?;
+    let judge = gate.clone();
+    peer.role = blocking(move || judge.role(&user)).await??;
 
     let theirs = match read(stream).await? {
         Some(Incoming::Node(Message::Hello(theirs))) => theirs,
@@ -339,7 +356,7 @@ async fn converse(
                     "subject": by.label(), "role": by.roles.first(),
                     "operation_id": operation_id, "resource": operation,
                 });
-                once(&mut database(), &operation_id, epoch, |_| {
+                once(&mut database(), &by, &operation_id, epoch, |_| {
                     handler::append(&gate.log, &by, "node.request", Outcome::Ok, payload)
                 })?;
                 *pending = None;
@@ -395,15 +412,21 @@ async fn converse(
     Ok(())
 }
 
-/// Does `work` once per `operation_id`, in one transaction with taking it. There is no control plane to have
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, Error> {
+    spawn_blocking(work).await.map_err(|error| Error::new("node.role_unknown").cause(error))
+}
+
+/// Does `work` once per user and `operation_id`, in one transaction with taking it. There is no control plane to have
 /// a term, and taking one from a user would fence every later write out.
 fn once<T>(
-    db: &mut Connection, operation_id: &str, epoch: u64, work: impl FnOnce(&Transaction) -> Result<T, Error>,
+    db: &mut Connection, by: &Subject, operation_id: &str, epoch: u64,
+    work: impl FnOnce(&Transaction) -> Result<T, Error>,
 ) -> Result<T, Error> {
     if epoch != 0 {
         return Err(Error::new("node.epoch_unsupported"));
     }
-    store::accept(db, operation_id, 0, work)
+    // A user name holds no `:`, so two users' ids never meet.
+    store::accept(db, &format!("{}:{operation_id}", by.id), 0, work)
 }
 
 /// Makes the change a permitted `write` message asks for, once per `operation_id`, audited in the same step.
@@ -411,19 +434,19 @@ fn apply(db: &mut Connection, gate: &Gate, by: &Subject, message: write::Message
     match message {
         write::Message::SetItem { operation_id, epoch, kind, name, body, .. } => {
             let body = serde_json::Value::Object(body).to_string();
-            let revision = once(db, &operation_id, epoch, |entry| {
+            let revision = once(db, by, &operation_id, epoch, |entry| {
                 control::change_in(entry, &gate.log, by, kind.into(), &name, Some(&body))
             })?;
             Ok(write::Message::Changed { operation_id, revision })
         }
         write::Message::RemoveItem { operation_id, epoch, kind, name, .. } => {
-            let revision = once(db, &operation_id, epoch, |entry| {
+            let revision = once(db, by, &operation_id, epoch, |entry| {
                 control::change_in(entry, &gate.log, by, kind.into(), &name, None)
             })?;
             Ok(write::Message::Changed { operation_id, revision })
         }
         write::Message::QueueTask { operation_id, epoch, operation, .. } => {
-            let task = once(db, &operation_id, epoch, |entry| tasks::queue_in(entry, &gate.log, by, &operation))?;
+            let task = once(db, by, &operation_id, epoch, |entry| tasks::queue_in(entry, &gate.log, by, &operation))?;
             Ok(write::Message::TaskQueued { operation_id, task })
         }
         write::Message::Changed { .. } | write::Message::TaskQueued { .. } => {
@@ -440,15 +463,15 @@ fn apply_secret(
     match message {
         secret_wire::Message::SetSecret { operation_id, epoch, reference, value, .. } => {
             // `set_in`, not `set`: the caller holds the database's lock.
-            let version = once(db, &operation_id, epoch, |entry| {
+            let version = once(db, by, &operation_id, epoch, |entry| {
                 secrets.set_in(entry, &reference, value.expose().as_bytes(), by)
             })?;
-            secrets.audit_done(by, secrets::SET, &reference);
+            secrets.audit_done(by, secrets::SET, &reference, Some(&operation_id), Some(version));
             Ok(secret_wire::Message::SecretSet { operation_id, version })
         }
         secret_wire::Message::DeleteSecret { operation_id, epoch, reference, .. } => {
-            once(db, &operation_id, epoch, |entry| secrets.delete_in(entry, &reference, by))?;
-            secrets.audit_done(by, secrets::DELETE, &reference);
+            once(db, by, &operation_id, epoch, |entry| secrets.delete_in(entry, &reference, by))?;
+            secrets.audit_done(by, secrets::DELETE, &reference, Some(&operation_id), None);
             Ok(secret_wire::Message::SecretDeleted { operation_id })
         }
         secret_wire::Message::SecretSet { .. } | secret_wire::Message::SecretDeleted { .. } => {
@@ -546,4 +569,19 @@ enum Incoming {
 
 fn io_error(error: io::Error) -> Error {
     Error::new("node.connection_failed").cause(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_users_may_use_the_same_operation_id() {
+        let mut db = Connection::open_in_memory().unwrap();
+        store::MIGRATIONS.iter().for_each(|step| db.execute_batch(step).unwrap());
+        let mut run = |user| once(&mut db, &Subject::user(user), "a", 0, |_| Ok(()));
+        run("ann").unwrap();
+        run("bob").unwrap();
+        assert_eq!(run("ann").unwrap_err().code, "node.operation_repeated");
+    }
 }

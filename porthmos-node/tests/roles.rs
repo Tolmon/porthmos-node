@@ -189,6 +189,17 @@ async fn an_operator_writes_and_the_log_names_them_and_the_role() {
 }
 
 #[tokio::test]
+async fn a_set_that_changes_nothing_is_audited() {
+    let node = Node::new();
+    let gate = node.gate(Some(Role::Operator));
+    node.write(&gate, &set("a", "web", json!({}))).await;
+    node.write(&gate, &set("b", "web", json!({}))).await;
+    let record = &node.records()[0];
+    assert_eq!((record.action.as_str(), record.outcome), ("node.control_set", Outcome::Ok));
+    assert_eq!((&record.payload["unchanged"], &record.payload["revision"]), (&json!(true), &json!(1)));
+}
+
+#[tokio::test]
 async fn only_an_owner_writes_checks() {
     let node = Node::new();
     let (owner, operator) = (node.gate(Some(Role::Owner)), node.gate(Some(Role::Operator)));
@@ -389,6 +400,13 @@ async fn only_an_owner_sets_and_deletes_a_secret_and_the_value_is_nowhere() {
         }
         assert!(found(action, Outcome::Requested, "owner") && found(action, Outcome::Ok, "owner"), "{action}");
     }
+    let done = |action: &str| records.iter().find(|r| r.action == action && r.outcome == Outcome::Ok).unwrap();
+    let set = &done("node.secret_set").payload;
+    assert_eq!((&set["operation_id"], &set["version"]), (&json!("c"), &json!(1)));
+    assert_eq!(done("node.secret_delete").payload["operation_id"], "e");
+    // A missing secret is a failure, not a matter of permission.
+    let missing = records.iter().find(|r| r.payload["code"] == "node.secret_not_found").unwrap();
+    assert_eq!(missing.outcome, Outcome::Failed);
 }
 
 #[tokio::test]

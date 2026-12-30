@@ -25,6 +25,8 @@ use serde_json::{Map, Value, json};
 
 use crate::{handler, roles::Role, store, tasks};
 
+/// The entries of the change log kept; the items hold the state, so nothing is lost with an older one.
+const KEPT_CHANGES: i64 = 1000;
 /// The longest name, as for text in an API message.
 const MAX_NAME_BYTES: usize = 128;
 /// The longest body, so that one still fits in an API message with its name.
@@ -73,7 +75,7 @@ impl From<ItemKind> for Kind {
 /// A body already recorded makes none: the current revision is returned. The change, its log entry and its
 /// audit entry are on disk together before this returns, or it did not happen.
 ///
-/// shortcut: the change log is never trimmed; snapshot and trim it once it is replicated.
+/// shortcut: only the newest `KEPT_CHANGES` log entries are kept; a replica needs a snapshot once there is one.
 pub fn change(
     db: &mut Connection, log: &AuditLog, by: &Subject, kind: Kind, name: &str, body: Option<&str>,
 ) -> Result<u64, Error> {
@@ -112,6 +114,8 @@ pub(crate) fn change_in(
         repo(entry, name, body)?;
     }
     let kind = kind.word();
+    let action = if body.is_some() { "node.control_set" } else { "node.control_remove" };
+    let resource = format!("{kind}/{name}");
 
     let current: Option<String> = entry
         .query_row("SELECT body FROM item WHERE kind = ?1 AND name = ?2", [kind, name], |row| row.get(0))
@@ -119,7 +123,15 @@ pub(crate) fn change_in(
         .map_err(failed)?;
     if current == body {
         return match body {
-            Some(_) => revision(entry),
+            Some(_) => {
+                let made = revision(entry)?;
+                let payload = json!({
+                    "subject": by.label(), "role": by.roles.first(), "resource": resource,
+                    "revision": made, "unchanged": true,
+                });
+                handler::append(log, by, action, Outcome::Ok, payload)?;
+                Ok(made)
+            }
             None => Err(Error::new("node.control_not_found")),
         };
     }
@@ -135,6 +147,7 @@ pub(crate) fn change_in(
         )
         .map_err(failed)?;
     let made = entry.last_insert_rowid();
+    entry.execute("DELETE FROM change WHERE revision <= ?1", [made - KEPT_CHANGES]).map_err(failed)?;
     match &body {
         Some(body) => entry.execute(
             "INSERT OR REPLACE INTO item (kind, name, body, revision) VALUES (?1, ?2, ?3, ?4)",
@@ -143,8 +156,6 @@ pub(crate) fn change_in(
         None => entry.execute("DELETE FROM item WHERE kind = ?1 AND name = ?2", [kind, name]),
     }
     .map_err(failed)?;
-    let action = if body.is_some() { "node.control_set" } else { "node.control_remove" };
-    let resource = format!("{kind}/{name}");
     let payload = json!({ "subject": by.label(), "role": by.roles.first(), "resource": resource, "revision": made });
     handler::append(log, by, action, Outcome::Ok, payload)?;
     Ok(made as u64)

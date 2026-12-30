@@ -29,7 +29,7 @@ sudo -u porthmos porthmos-node control $db remove desired shop/prod/web
 sudo -u porthmos porthmos-node control $db queue control.summary   # a task for the running Node
 ```
 
-A body is a JSON object of at most 32 KiB, stored as it is: put `secret://` references in it, never a secret. Each change gets the next revision and an entry in a change log (what later replicas will be fed), and is written to `audit.jsonl` with who ran it; if that fails, nothing changes. Recording the same body again changes nothing. It opens no port and needs no running Node.
+A body is a JSON object of at most 32 KiB, stored as it is: put `secret://` references in it, never a secret. Each change gets the next revision and an entry in a change log (what later replicas will be fed), and is written to `audit.jsonl` with who ran it; if that fails, nothing changes. Recording the same body again changes nothing, and is audited as `unchanged`. The change log keeps its newest 1000 entries. It opens no port and needs no running Node.
 
 A client reads them over the socket (capability `control` in `hello`): `control` gives the inventory and the desired state, `tasks` the queued work and its results, one page per connection. Every account with a role can read all of it. Operators change it and queue tasks over the socket (capability `write`, see [Users and roles](#users-and-roles)); the `control` command stays and needs no role.
 
@@ -218,9 +218,9 @@ sudo gpasswd -d anna porthmos-operator   # takes it away
 
 - The Node looks up the account's groups at each connection, not the groups of the SSH session: a removal takes effect at the next connection.
 - What a role does not allow is refused, as is an account in none of these groups (`node.no_role`, `node.needs_operator`, `node.needs_owner`).
-- Every change and every refusal is in `audit.jsonl` with the user, the role and the object (successful reads are not). A user gets 60 changes an hour (`node.write_limit`; a restart starts the count again) and 64 open connections.
-- A change over the socket has `epoch` 0, as there is no control plane yet, and an `operation_id` that is never run twice.
-- Owners set and delete secrets over the socket (capability `secret_write` in `hello`; `set_secret`, `delete_secret`). Nothing reads one back. A value is UTF-8 and travels only in the message, never as an argument or environment variable. The Node wipes every buffer it frees, and never puts a value in an answer, a log or the audit log. The newest 10 versions of a secret are kept.
+- Every change and every refusal is in `audit.jsonl` with the user, the role and the object (successful reads are not); a refusal is `denied` when it is for want of permission or over the write limit, else `failed`. A user gets 60 changes an hour (`node.write_limit`; a restart starts the count again) and 64 open connections.
+- A change over the socket has `epoch` 0, as there is no control plane yet, and an `operation_id` that is never run twice for one user.
+- Owners set and delete secrets over the socket (capability `secret_write` in `hello`; `set_secret`, `delete_secret`). Nothing reads one back. A value is not empty, is UTF-8 and travels only in the message, never as an argument or environment variable. The Node wipes every buffer it frees, and never puts a value in an answer, a log or the audit log. The newest 10 versions of a secret are kept.
 - A user with sudo on the server is above all roles.
 - `sudo scripts/roles-check.sh` checks this on an installed test machine.
 
