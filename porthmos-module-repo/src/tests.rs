@@ -30,8 +30,14 @@ impl Server {
         );
         fs::write(&ssh, script).unwrap();
         fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
-        let fetcher =
-            Fetcher { folder: dir.path().join("state"), runtime: dir.path().join("runtime"), ssh, limits: LIMITS };
+        fs::write(dir.path().join("users"), "").unwrap();
+        let fetcher = Fetcher {
+            folder: dir.path().join("state"),
+            runtime: dir.path().join("runtime"),
+            ssh,
+            limits: LIMITS,
+            users: Users::new(dir.path().join("users")),
+        };
         let server = Self { dir, fetcher, told: Arc::default() };
         server.git(&["init", "-q", "-b", "main"]);
         server.commit("project.toml", PROJECT);
@@ -70,10 +76,10 @@ impl Server {
         Named { name: "shop".into(), repo, version: 1, key: Some(KEY.into()) }
     }
 
-    async fn apply(&self, repos: Vec<Named>) {
+    async fn apply(&self, repos: Vec<Named>) -> bool {
         let told = self.told.clone();
         let publish: Publish = Arc::new(move |kind, about| told.lock().unwrap().push(format!("{kind} {about}")));
-        apply(&self.fetcher, &Config { repos }, &publish).await;
+        apply(&self.fetcher, &Config { repos }, &publish).await
     }
 
     fn checkout(&self, file: &str) -> Option<String> {
@@ -146,6 +152,16 @@ async fn a_fetch_that_twice_never_ended_is_given_up() {
     server.apply(vec![server.named(0)]).await;
     server.apply(vec![server.named(1)]).await;
     assert_eq!(server.told.lock().unwrap()[1..], ["repo.read shop", "repo.read shop"]);
+}
+
+#[tokio::test]
+async fn replaced_user_names_leave_the_fetch_to_a_new_process() {
+    let server = Server::new();
+    fs::write(server.dir.path().join("new"), "").unwrap();
+    fs::rename(server.dir.path().join("new"), server.dir.path().join("users")).unwrap();
+    assert!(!server.apply(vec![server.named(0)]).await);
+    assert!(server.told.lock().unwrap().is_empty());
+    assert!(!server.fetcher.folder.join("tried-shop").exists(), "the next one tries");
 }
 
 #[tokio::test]

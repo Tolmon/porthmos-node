@@ -20,21 +20,25 @@ use std::{
 use tokio::sync::watch;
 
 pub use entry::{Config, MAX_REPOS, Named, Repo, SECRETS, project_name};
-pub use fetch::{Fetcher, LIMITS, Limits};
+pub use fetch::{Fetcher, LIMITS, Limits, Users};
 
 /// How the module announces `repo.read` and `repo.failed`, with the project's name.
 pub type Publish = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
-/// Fetches whatever is new in the newest `Config`, one repository at a time, until the sender is gone.
+/// Fetches whatever is new in the newest `Config`, one repository at a time, until the sender is gone or the user
+/// names are replaced, when only a new process can read them.
 pub async fn run(fetcher: Fetcher, mut configs: watch::Receiver<Option<Arc<Config>>>, publish: Publish) {
     while configs.changed().await.is_ok() {
         let Some(config) = configs.borrow_and_update().clone() else { continue };
-        apply(&fetcher, &config, &publish).await;
+        if !apply(&fetcher, &config, &publish).await {
+            return;
+        }
     }
 }
 
 /// One `Config`: an entry is fetched when it, its key or its `check` number changed since the last try.
-async fn apply(fetcher: &Fetcher, config: &Config, publish: &Publish) {
+/// False if it has to be done by a new process.
+async fn apply(fetcher: &Fetcher, config: &Config, publish: &Publish) -> bool {
     forget_removed(fetcher, config);
     for named in config.repos.iter().take(MAX_REPOS) {
         // Checked again: the name becomes a path.
@@ -47,6 +51,10 @@ async fn apply(fetcher: &Fetcher, config: &Config, publish: &Publish) {
         let noted = fs::read_to_string(&marker).unwrap_or_default();
         if noted == entry {
             continue;
+        }
+        if fetcher.users.replaced() {
+            tracing::info!("the user names were replaced: starting again to read them");
+            return false;
         }
         // Noted before the fetch too: one that takes the module with it (the memory limit, the watchdog) must not
         // be repeated for ever, nor keep the others waiting.
@@ -70,6 +78,7 @@ async fn apply(fetcher: &Fetcher, config: &Config, publish: &Publish) {
         // After a failure too: the next try is for whoever raises `check`.
         note(&marker, &entry);
     }
+    true
 }
 
 fn note(marker: &Path, text: &str) {

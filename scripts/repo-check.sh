@@ -26,6 +26,7 @@ cleanup() {
     pkill -KILL -u $user || true
     sleep 1
     userdel -r $user 2>/dev/null || true
+    userdel $user-late 2>/dev/null || true
     rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -116,7 +117,7 @@ for bad in '{"url":"ssh://a@b/c","branch":"main","host_key":"ssh-ed25519 AAAA","
 done
 
 echo "== read, with an ed25519 deploy key"
-outcome 20 repo.no_key entry
+outcome 60 repo.no_key entry
 outcome 60 "read commit" secret deploy
 events | grep -qx "repo.read shop" || fail "no event"
 grep -q '"shop"' "$state/checkout/shop/project.toml" || fail "no checkout"
@@ -124,6 +125,12 @@ grep -q docker-host "$state/checkout/shop/env/dev.toml" || fail "no environment"
 [ "$(find "$state/checkout" -type f | wc -l)" = 2 ] || fail "more than the manifest was written"
 [ "$(stat -c '%a %U' "$memory")" = "700 $unit" ] || fail "$memory: $(stat -c '%a %U' "$memory")"
 [ -z "$(ls -A "$memory")" ] || fail "left in memory: $(ls "$memory")"
+pid=$(systemctl show -p MainPID --value "$unit")
+
+echo "== useradd replaces the user names: the module starts again and reads on"
+useradd --no-create-home $user-late
+outcome 60 "read commit" entry
+[ "$(systemctl show -p MainPID --value $unit)" != "$pid" ] || fail "the module did not start again"
 pid=$(systemctl show -p MainPID --value "$unit")
 
 echo "== a new commit is read when check is raised"
@@ -138,12 +145,12 @@ outcome 30 repo.no_branch entry "$url" nowhere
 outcome 30 repo.unreachable entry ssh://$user@127.0.0.1:1/x
 outcome 30 repo.unreachable entry "ssh://$user@169.254.169.254/x"
 entry
-await 30 more "read commit" 2
+await 30 more "read commit" 3
 outcome 30 repo.auth secret stranger
 printf 'not a key\n' >"$tmp/garbage"
 outcome 30 repo.auth secret garbage
 secret deploy
-await 30 more "read commit" 3
+await 30 more "read commit" 4
 commit project.toml 'format = 1\nname = "shop"\nnonsense = 1\n'
 outcome 30 repo.invalid entry
 commit project.toml 'format = 1\nname = "node"\n'
@@ -177,6 +184,14 @@ if ss -Hltunp | grep -q porthmos-module; then fail "a module listens"; fi
 [ "$(systemctl show -p LimitCORE --value "$unit")" = 0 ] || fail "core dumps"
 grep -q '^Seccomp:[[:space:]]*2' "/proc/$pid/status" || fail "no seccomp"
 if journalctl -k --no-pager | grep -m3 type=1326; then fail "seccomp killed something"; fi
+
+echo "== a manifest too big to parse ends the module twice, and is then given up"
+python3 -c 'print("format = 1\nname = \"shop\""); [print("a%d%s=1" % (i, ".b" * 75)) for i in range(5500)]' |
+    as tee /home/$user/work/project.toml >/dev/null
+push
+outcome 240 repo.interrupted entry
+commit project.toml "$project"
+outcome 90 "read commit" entry
 
 echo "== no byte of a key in the journal, the audit log, the database, the events or any file"
 journalctl --no-pager >"$tmp/journal"

@@ -46,6 +46,24 @@ pub struct Fetcher {
     pub runtime: PathBuf,
     pub ssh: PathBuf,
     pub limits: Limits,
+    pub users: Users,
+}
+
+/// `/etc/passwd` as it was at the start: the sandbox grants that file, not whatever replaces it.
+pub struct Users {
+    path: PathBuf,
+    file: Option<u64>,
+}
+
+impl Users {
+    pub fn new(path: PathBuf) -> Self {
+        let file = fs::metadata(&path).ok().map(|metadata| metadata.ino());
+        Self { path, file }
+    }
+
+    pub(crate) fn replaced(&self) -> bool {
+        Self::new(self.path.clone()).file != self.file
+    }
 }
 
 /// A failure is its code, such as `repo.auth`.

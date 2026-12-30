@@ -59,8 +59,9 @@ pub enum Access {
     /// it cannot be narrower: that it connects only to what is configured is a rule of its code. Only notify
     /// and checks have it.
     Outbound,
-    /// `Outbound`, for running `git` over `ssh`: it may also read `/etc` (`ssh` insists on the user names) and has a folder in memory for a key while it is used (`RuntimeDirectory=`). No file it or
-    /// what it starts writes may be over 32 MiB. Only repo has it.
+    /// `Outbound`, for running `git` over `ssh`: it may also read `/etc/passwd` (`ssh` insists on the user
+    /// names) and has a folder in memory for a key while it is used (`RuntimeDirectory=`). No file it or what it
+    /// starts writes may be over 32 MiB. Only repo has it.
     Fetch,
 }
 
@@ -322,6 +323,22 @@ pub fn check_kernel() -> io::Result<()> {
     })
 }
 
+/// What `Access::Outbound` reads of the host.
+const RESOLVING: [&str; 7] = [
+    "/etc/resolv.conf",
+    "/run/systemd/resolve",
+    "/etc/hosts",
+    "/etc/host.conf",
+    "/etc/nsswitch.conf",
+    "/etc/gai.conf",
+    "/etc/ssl/certs",
+];
+/// What `Access::Fetch` reads of it.
+const FETCHING: [&str; 8] = {
+    let [a, b, c, d, e, f, g] = RESOLVING;
+    [a, b, c, d, e, f, g, "/etc/passwd"]
+};
+
 /// The file rights the sandbox decides on, truncating included.
 const FILES: ABI = ABI::V3;
 
@@ -340,18 +357,10 @@ fn confine_files(
         // What resolving a name and checking a certificate read. systemd-resolved and `update-ca-certificates`
         // replace their files, so their folders are named.
         // shortcut: a replaced /etc/hosts or nsswitch.conf is not read again until the module restarts.
-        Access::Outbound => &[
-            "/etc/resolv.conf",
-            "/run/systemd/resolve",
-            "/etc/hosts",
-            "/etc/host.conf",
-            "/etc/nsswitch.conf",
-            "/etc/gai.conf",
-            "/etc/ssl/certs",
-        ],
-        // `ssh` runs only for a user it finds in `/etc/passwd`, and `useradd` replaces that file: a rule for the
-        // file alone would be lost with it, so the folder is named. What is not world readable stays closed.
-        Access::Fetch => &["/etc", "/run/systemd/resolve"],
+        Access::Outbound => &RESOLVING,
+        // And the user names, which `ssh` insists on. `useradd` replaces that file, and the rule is for the one
+        // there was: repo ends itself then, and the next one is granted the new one.
+        Access::Fetch => &FETCHING,
         // The two KVM modules for `nested` alone; one that is not loaded is left out.
         Access::ReadHost => {
             &["/proc", "/sys/class/net", "/sys/devices", "/sys/module/kvm_intel", "/sys/module/kvm_amd"]

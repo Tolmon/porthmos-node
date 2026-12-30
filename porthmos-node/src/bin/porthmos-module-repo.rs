@@ -3,7 +3,7 @@
 use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
 use nix::sys::signal::{SigHandler, Signal, signal};
-use porthmos_module_repo::{Config, Fetcher, LIMITS};
+use porthmos_module_repo::{Config, Fetcher, LIMITS, Users};
 use porthmos_node::{
     bus::{self, Told},
     module::{self, Access},
@@ -19,6 +19,8 @@ fn main() -> ExitCode {
         tracing::error!("porthmos-module-repo: {error}");
         return ExitCode::FAILURE;
     }
+    // Looked at before the sandbox takes hold of the file.
+    let users = Users::new(PathBuf::from("/etc/passwd"));
     let done = module::run(Access::Fetch, async {
         let publish = Arc::new(|kind: &str, about: &str| {
             if let Err(error) = bus::publish(kind, about) {
@@ -32,10 +34,15 @@ fn main() -> ExitCode {
             runtime: module::runtime_folder().unwrap_or_default(),
             ssh: PathBuf::from("/usr/bin/ssh"),
             limits: LIMITS,
+            users,
         };
         let (newest, configs) = watch::channel(None);
         // Apart, so that what the Node tells is read while a fetch takes its time.
-        tokio::spawn(porthmos_module_repo::run(fetcher, configs, publish));
+        tokio::spawn(async {
+            porthmos_module_repo::run(fetcher, configs, publish).await;
+            // The socket starts it again when the Node reconnects.
+            std::process::exit(0);
+        });
         let mut told = bus::told();
         while let Some(told) = told.recv().await {
             // The others' events are of no interest.

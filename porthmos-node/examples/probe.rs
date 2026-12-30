@@ -134,6 +134,7 @@ async fn outbound(fetch: bool) -> io::Result<()> {
         let runs = |program| Command::new(program).arg("-V").output().is_ok_and(|done| done.status.success());
         tried.extend([
             ("read the user names", fs::read("/etc/passwd").is_ok()),
+            ("read the rest of /etc", fs::read("/etc/group").is_ok()),
             ("use the folder in memory", fs::write(&runtime, "key").is_ok() && fs::remove_file(&runtime).is_ok()),
             ("run ssh", runs("/usr/bin/ssh")),
         ]);
