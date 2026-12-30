@@ -5,14 +5,14 @@ use std::{
     time::Duration,
 };
 
-use nix::unistd::{Uid, User};
+use nix::unistd::{Gid, Group, Uid, User};
 use porthmos_api::{Hello, MAX_MESSAGE_BYTES, Message, decode, discovery, encode};
 use porthmos_audit::{Actor, AuditLog, Entry, Outcome, Record, Rotation};
 use porthmos_error::Error;
 use porthmos_node::{
     CONNECTION_LIMIT,
     bus::{self, Bus, Event},
-    refusals::Refusals,
+    roles::{Gate, Groups, Role},
     store,
 };
 use porthmos_ops::{Subject, SubjectKind};
@@ -45,9 +45,16 @@ fn open_store(dir: &tempfile::TempDir) -> Arc<Mutex<Connection>> {
     Arc::new(Mutex::new(store::open(&dir.path().join("node.db"), store::MIGRATIONS).unwrap()))
 }
 
-/// The audit log the helpers below write beside a test's database.
-fn audit(dir: &tempfile::TempDir) -> Refusals {
-    Refusals::new(open_audit(dir))
+/// The groups that give this test's own account `role`, and no higher one.
+fn groups(role: Option<Role>) -> Groups {
+    let mine = Group::from_gid(Gid::effective()).unwrap().unwrap().name;
+    let at = |needed| if role >= Some(needed) { mine.clone() } else { "porthmos-test-nobody".into() };
+    Groups { viewer: at(Role::Viewer), operator: at(Role::Operator), owner: at(Role::Owner) }
+}
+
+/// A gate that takes this test's account as owner and writes beside a test's database.
+fn audit(dir: &tempfile::TempDir) -> Gate {
+    Gate::new(open_audit(dir), groups(Some(Role::Owner)))
 }
 
 fn open_audit(dir: &tempfile::TempDir) -> AuditLog {
@@ -55,7 +62,7 @@ fn open_audit(dir: &tempfile::TempDir) -> AuditLog {
 }
 
 /// What the Node sends back and how it ends, when a peer sends `bytes` and then stops writing.
-async fn exchange_with(db: &Arc<Mutex<Connection>>, log: &Refusals, bytes: &[u8]) -> (Vec<u8>, Result<(), Error>) {
+async fn exchange_with(db: &Arc<Mutex<Connection>>, log: &Gate, bytes: &[u8]) -> (Vec<u8>, Result<(), Error>) {
     let (mut peer, node) = UnixStream::pair().unwrap();
     let db = db.clone();
     let log = log.clone();
@@ -344,13 +351,7 @@ async fn a_served_socket_answers_after_refusing_a_peer() {
     let dir = private_dir(0o700);
     let path = dir.path().join("node.sock");
     let (data, db) = node_store();
-    tokio::spawn(porthmos_node::serve::<()>(
-        porthmos_node::bind(&path).unwrap(),
-        LIMIT,
-        db,
-        open_audit(&data),
-        bus::new(),
-    ));
+    tokio::spawn(porthmos_node::serve::<()>(porthmos_node::bind(&path).unwrap(), LIMIT, db, audit(&data), bus::new()));
     for (sent, answered) in [(b"junk\n".to_vec(), "refused"), (hello(), "hello")] {
         let mut peer = UnixStream::connect(&path).await.unwrap();
         peer.write_all(&sent).await.unwrap();
@@ -373,7 +374,7 @@ async fn a_flood_of_refusals_does_not_rotate_older_entries_away() {
     // Small files, so that a few hundred records would be enough to lose the first one.
     let log = AuditLog::open_with(&path, chrono::Utc::now, Rotation::new(8192, 2)).unwrap();
     log.append(Entry::new(Actor::System, "test.older", Outcome::Ok)).unwrap();
-    let log = Refusals::new(log);
+    let log = Gate::new(log, groups(Some(Role::Owner)));
     for _ in 0..200 {
         let (reply, _) = exchange_with(&db, &log, &asking(Subject::system())).await;
         // A suppressed refusal is still answered.
@@ -422,7 +423,7 @@ fn served() -> Served {
     let (dir, bus) = (private_dir(0o700), bus::new());
     let listener = porthmos_node::bind(&dir.path().join("node.sock")).unwrap();
     let (data, db) = node_store();
-    tokio::spawn(porthmos_node::serve::<()>(listener, CONNECTION_LIMIT, db, open_audit(&data), bus.clone()));
+    tokio::spawn(porthmos_node::serve::<()>(listener, CONNECTION_LIMIT, db, audit(&data), bus.clone()));
     Served { dir, data, bus }
 }
 
@@ -442,7 +443,7 @@ impl Served {
         peer.read_to_end(&mut reply).await.unwrap();
         match &messages(&reply)[..] {
             [Message::Hello(hello), Message::EventBatch { boot, next, lost, events }] => {
-                assert_eq!(hello.capabilities, ["events", "control", "discovery"]);
+                assert_eq!(hello.capabilities, ["events", "control", "discovery", "write"]);
                 Batch { boot: boot.clone(), next: *next, lost: *lost, events: events.clone() }
             }
             other => panic!("{other:?}"),

@@ -11,8 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nix::unistd::{Uid, User};
+use nix::unistd::{Gid, Group, Uid, User};
 use porthmos_api::{Hello, Message, decode, encode};
+use porthmos_node::roles::{Gate, Groups};
 use porthmos_ops::Subject;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_porthmos-node");
@@ -45,35 +46,36 @@ fn ended(mut child: Child, within: Duration) -> Output {
     child.wait_with_output().unwrap()
 }
 
-/// A running Node, stopped when dropped.
+/// A Node served from a thread of this process, so that it can take this test's own account as a role: the
+/// packaged groups do not exist here. It ends with the test.
 struct Node {
     dir: tempfile::TempDir,
-    child: Child,
 }
 
 impl Node {
     fn start() -> Self {
         let dir = private_dir();
         let (socket, database) = (dir.path().join("node.sock"), dir.path().join("node.db"));
-        let child = start(&[socket.as_os_str(), database.as_os_str()]);
-        for _ in 0..200 {
-            if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
-                break;
-            }
-            sleep(Duration::from_millis(20));
-        }
-        Self { dir, child }
+        let audit = dir.path().join("audit.jsonl");
+        let (ready, listening) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let listener = porthmos_node::bind(&socket).unwrap();
+                let db = porthmos_node::store::open(&database, porthmos_node::store::MIGRATIONS).unwrap();
+                let gate = Gate::new(porthmos_audit::AuditLog::open(&audit, chrono::Utc::now).unwrap(), my_groups());
+                let db = Arc::new(Mutex::new(db));
+                ready.send(()).unwrap();
+                let limit = porthmos_node::CONNECTION_LIMIT;
+                porthmos_node::serve::<()>(listener, limit, db, gate, porthmos_node::bus::new()).await;
+            });
+        });
+        listening.recv().unwrap();
+        Self { dir }
     }
 
     fn socket(&self) -> std::path::PathBuf {
         self.dir.path().join("node.sock")
-    }
-}
-
-impl Drop for Node {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -196,7 +198,13 @@ async fn events_are_read_through_the_bridge() {
     let log = porthmos_audit::AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
     let bus = porthmos_node::bus::new();
     let limit = porthmos_node::CONNECTION_LIMIT;
-    tokio::spawn(porthmos_node::serve::<()>(listener, limit, Arc::new(Mutex::new(db)), log, bus.clone()));
+    tokio::spawn(porthmos_node::serve::<()>(
+        listener,
+        limit,
+        Arc::new(Mutex::new(db)),
+        Gate::new(log, my_groups()),
+        bus.clone(),
+    ));
 
     let mut child = bridge(&socket);
     let subject = Subject::user(User::from_uid(Uid::effective()).unwrap().unwrap().name);
@@ -216,4 +224,10 @@ async fn events_are_read_through_the_bridge() {
     let replies: Vec<_> = output.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty()).collect();
     let Ok(Message::EventBatch { events, next: 1, lost: false, .. }) = decode(replies[1]) else { panic!("{output:?}") };
     assert_eq!(events[0].about, "nginx");
+}
+
+/// The groups that make this test's own account an owner.
+fn my_groups() -> Groups {
+    let mine = Group::from_gid(Gid::effective()).unwrap().unwrap().name;
+    Groups { viewer: mine.clone(), operator: mine.clone(), owner: mine }
 }

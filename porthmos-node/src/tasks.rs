@@ -55,7 +55,9 @@ pub fn queue(db: &mut Connection, log: &AuditLog, by: &Subject, operation: &str)
         .map_err(failed)?;
     let id = entry.last_insert_rowid();
     entry.execute("DELETE FROM task WHERE id <= ?1 AND state IN ('done', 'failed')", [id - KEPT]).map_err(failed)?;
-    let payload = json!({ "subject": by.label(), "resource": format!("task/{id}"), "operation": operation });
+    let payload = json!({
+        "subject": by.label(), "role": by.roles.first(), "resource": format!("task/{id}"), "operation": operation,
+    });
     handler::append(log, by, "node.task_queued", Outcome::Ok, payload)?;
     entry.commit().map_err(failed)?;
     Ok(id as u64)
@@ -125,7 +127,7 @@ pub async fn run(db: Arc<Mutex<Connection>>, log: AuditLog) {
     }
 }
 
-/// No role is granted: whoever queued, only operations that read are allowed until there are roles.
+/// No role is granted here: whoever queued, only operations that read are run.
 fn handler(db: Arc<Mutex<Connection>>, log: AuditLog) -> Handler<ControlEngine> {
     Handler::new("control", ControlEngine(db), Grants::default(), Policy::default(), LIMITS, log)
 }
@@ -156,7 +158,9 @@ async fn next(db: &Mutex<Connection>, handler: &Handler<ControlEngine>) -> Resul
         .optional()
         .map_err(failed)?;
     let Some((id, name, queued_by)) = claimed else { return Ok(false) };
-    let subject: Subject = serde_json::from_str(&queued_by).map_err(failed)?;
+    let mut subject: Subject = serde_json::from_str(&queued_by).map_err(failed)?;
+    // The role let them queue it; to the handler, which grants no role anything, it would mean "ask first".
+    subject.roles.clear();
     let operation = Operation::new(subject, name, format!("task/{id}"), Risk::Read);
     let (state, result, code) = match handler.call(operation).await {
         Ok(result) => ("done", Some(result.to_string()), None),

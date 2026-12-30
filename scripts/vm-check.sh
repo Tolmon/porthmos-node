@@ -71,12 +71,14 @@ cp "$sandbox_test" "$tmp/sandbox-test"
 cp "$probe" "$tmp/probe"
 cp "$discovery_probe" "$tmp/discovery_probe"
 scp "${options[@]}" -P "$port" "$tmp/node.deb" "$tmp/sandbox-test" "$tmp/probe" "$tmp/discovery_probe" \
-    "$here/helper-check.sh" "$here/module-check.sh" "$here/sshd-check.sh" "$here/hello.py" "$here/discovery-check.py" check@127.0.0.1:
+    "$here/helper-check.sh" "$here/module-check.sh" "$here/sshd-check.sh" "$here/roles-check.sh" "$here/hello.py" "$here/discovery-check.py" check@127.0.0.1:
 guest 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./node.deb'
 guest 'sleep 2'
 
 if [ "$expect" = supported ]; then
     guest 'systemctl is-active porthmos-node && sudo ./sshd-check.sh'
+    echo "== roles: what each may do, and what the log says"
+    guest 'sudo ./roles-check.sh'
     # Each call is a new session, so it has the new group.
     guest 'sudo usermod -aG porthmos check'
     discovered() {

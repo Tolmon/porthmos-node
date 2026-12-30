@@ -3,6 +3,7 @@ use std::{path::PathBuf, process::ExitCode};
 use porthmos_audit::AuditLog;
 use porthmos_node::{
     CONNECTION_LIMIT, bridge, bus, control, helper,
+    roles::{Gate, Groups},
     secrets::Secrets,
     supervisor::{Limits, supervise},
     tasks,
@@ -95,5 +96,5 @@ async fn main() -> ExitCode {
         let socket = PathBuf::from(format!("/run/porthmos-modules/{name}.sock"));
         tokio::spawn(supervise(name, socket, Limits::default(), bus.clone()));
     }
-    porthmos_node::serve(listener, CONNECTION_LIMIT, secrets.database(), log, bus).await
+    porthmos_node::serve(listener, CONNECTION_LIMIT, secrets.database(), Gate::new(log, Groups::default()), bus).await
 }

@@ -33,10 +33,19 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn word(self) -> &'static str {
+    pub(crate) fn word(self) -> &'static str {
         match self {
             Self::Server => "server",
             Self::Desired => "desired",
+        }
+    }
+}
+
+impl From<ItemKind> for Kind {
+    fn from(kind: ItemKind) -> Self {
+        match kind {
+            ItemKind::Server => Self::Server,
+            ItemKind::Desired => Self::Desired,
         }
     }
 }
@@ -83,7 +92,8 @@ pub fn change(
     }
     .map_err(failed)?;
     let action = if body.is_some() { "node.control_set" } else { "node.control_remove" };
-    let payload = json!({ "subject": by.label(), "resource": format!("{kind}/{name}"), "revision": made });
+    let resource = format!("{kind}/{name}");
+    let payload = json!({ "subject": by.label(), "role": by.roles.first(), "resource": resource, "revision": made });
     handler::append(log, by, action, Outcome::Ok, payload)?;
     entry.commit().map_err(failed)?;
     Ok(made as u64)
@@ -112,10 +122,7 @@ pub fn status(db: &mut Connection) -> Result<Value, Error> {
 pub fn page(
     db: &mut Connection, after: Option<&ItemKey>, budget: usize,
 ) -> Result<(u64, Vec<Item>, Option<ItemKey>), Error> {
-    let word = |kind| match kind {
-        ItemKind::Server => Kind::Server.word(),
-        ItemKind::Desired => Kind::Desired.word(),
-    };
+    let word = |kind| Kind::from(kind).word();
     // No name is empty, so this is before the first.
     let (kind, name) = after.map_or(("", ""), |key| (word(key.kind), key.name.as_str()));
     let read = db.transaction().map_err(failed)?;

@@ -4,29 +4,46 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     os::unix::{fs::PermissionsExt, net::UnixStream},
-    path::Path,
-    process::{Child, Command, Stdio},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
     thread::sleep,
     time::{Duration, Instant},
 };
 
-use nix::unistd::{Uid, User};
+use nix::unistd::{Gid, Group, Uid, User};
 use porthmos_api::{
     Hello, Message,
     control::{self, ItemKind, TaskState},
     decode, encode,
 };
-use porthmos_node::{control::MAX_BODY_BYTES, store};
+use porthmos_audit::AuditLog;
+use porthmos_node::{
+    bus,
+    control::MAX_BODY_BYTES,
+    roles::{Gate, Groups},
+    store, tasks,
+};
 use porthmos_ops::Subject;
 use serde_json::json;
 
-struct Node(Child);
-
-impl Drop for Node {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+/// The Node's socket and scheduler on a thread of this process, which takes this test's own account as a
+/// viewer: the packaged groups do not exist here.
+fn node(socket: PathBuf, database: PathBuf) {
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let mine = Group::from_gid(Gid::effective()).unwrap().unwrap().name;
+            let none = String::from("porthmos-test-nobody");
+            let groups = Groups { viewer: mine, operator: none.clone(), owner: none };
+            let log = AuditLog::open(&database.with_file_name("audit.jsonl"), chrono::Utc::now).unwrap();
+            let db = Arc::new(Mutex::new(store::open(&database, store::MIGRATIONS).unwrap()));
+            tokio::spawn(tasks::run(db.clone(), log.clone()));
+            let listener = porthmos_node::bind(&socket).unwrap();
+            let gate = Gate::new(log, groups);
+            porthmos_node::serve::<()>(listener, porthmos_node::CONNECTION_LIMIT, db, gate, bus::new()).await;
+        });
+    });
 }
 
 fn control(database: &Path, words: &[&str], stdin: &str) -> bool {
@@ -57,10 +74,6 @@ fn page(socket: &Path, question: &control::Message) -> control::Message {
 
 #[test]
 fn a_task_queued_with_no_client_runs_and_its_result_is_read_later() {
-    // The Node does not start on a kernel it cannot sandbox modules on.
-    if porthmos_node::check_kernel().is_err() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let database = dir.path().join("node.db");
@@ -78,8 +91,7 @@ fn a_task_queued_with_no_client_runs_and_its_result_is_read_later() {
     assert!(!control(&database, &["set", "desired", "c"], &deep));
     assert!(control(&database, &["queue", "control.summary"], ""));
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_porthmos-node"));
-    let _node = Node(command.arg(&socket).arg(&database).spawn().unwrap());
+    node(socket.clone(), database.clone());
     let started = Instant::now();
     while UnixStream::connect(&socket).is_err() {
         assert!(started.elapsed() < Duration::from_secs(10), "the Node did not start");
