@@ -2,6 +2,9 @@ u porthmos - "Porthmos Node"
 # Roles, given with `usermod -aG` besides porthmos: see the README.
 g porthmos-operator -
 g porthmos-owner -
+# Who may open Caddy's admin socket (the `caddy` blueprint); the proxy module's unit adds the group to it.
+g porthmos-caddy -
 u porthmos-module-discovery - "Porthmos module discovery"
 u porthmos-module-metrics - "Porthmos module metrics"
+u porthmos-module-proxy - "Porthmos module proxy"
 u porthmos-module-scrape - "Porthmos module scrape"

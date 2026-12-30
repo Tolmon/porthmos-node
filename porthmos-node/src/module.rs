@@ -4,7 +4,7 @@
 //! its socket and hands it over as stdin. `run` takes the Node's connection from it and then applies Landlock
 //! and seccomp, so the module speaks on stdin and stdout and can reach nothing else.
 //!
-//! The further accesses that can be declared are `Access::ReadHost` and `Access::Loopback`. What is
+//! The further accesses that can be declared are `Access::ReadHost`, `Access::Loopback` and `Access::Caddy`. What is
 //! root-equivalent (Docker, packages, services) never is: the discovery module alone holds a connection to the
 //! helper, which only lists (containers and what they use, services, interface addresses) and changes nothing.
 
@@ -47,6 +47,11 @@ pub enum Access {
     /// another address (`IPAddressAllow=localhost`). It listens on nothing, has no UDP, and of TCP only the
     /// ports it names at its start (`run_scrape`). Only scrape has it.
     Loopback,
+    /// Opens Caddy's admin socket and writes the routes Caddy imports (see the `caddy` blueprint), as a member
+    /// of the `porthmos-caddy` group. Whoever can do that rewrites Caddy's whole configuration. It has no
+    /// network, and of `/run` it is shown only that socket's folder and what says it is alive: Landlock cannot
+    /// say which Unix socket a process connects to. Only proxy has it.
+    Caddy,
 }
 
 /// The files that declare one module, to be shipped in the package as they are.
@@ -74,12 +79,25 @@ pub fn units(name: &str, program: &str, access: Access) -> io::Result<Units> {
     }
     let unit = format!("porthmos-module-{name}");
     let (mut allowed, mut families) = ("", "AF_UNIX");
+    let mut umask = "0077";
     let (network, home, hostname, processes) = match access {
         Access::Nothing => ("PrivateNetwork=yes\n", "yes", "yes", "ProcSubset=pid"),
         Access::Loopback => {
             (allowed, families) = ("IPAddressAllow=localhost\n", "AF_UNIX AF_INET AF_INET6");
             let declared = "# Declared: the server's loopback addresses, in the host's network namespace. The kernel\n\
                             # drops everything to or from any other address.\n";
+            (declared, "yes", "yes", "ProcSubset=pid")
+        }
+        Access::Caddy => {
+            // What it writes is for Caddy's group to read.
+            umask = "0027";
+            let declared = "# Declared: Caddy's admin socket and the routes it imports. Nothing else of /run is there, so\n\
+                            # that no other service's socket is.\n\
+                            SupplementaryGroups=porthmos-caddy\n\
+                            TemporaryFileSystem=/run:ro\n\
+                            BindReadOnlyPaths=/run/systemd/notify -/run/porthmos-caddy\n\
+                            ReadWritePaths=-/var/lib/porthmos-caddy\n\
+                            PrivateNetwork=yes\n";
             (declared, "yes", "yes", "ProcSubset=pid")
         }
         // Home is read-only rather than hidden so that its disk is still counted; Landlock keeps it unread.
@@ -117,7 +135,7 @@ User={unit}
 Group={unit}
 StateDirectory=porthmos-modules/{name}
 StateDirectoryMode=0700
-UMask=0077
+UMask={umask}
 
 MemoryMax=64M
 MemorySwapMax=0
@@ -190,6 +208,11 @@ pub fn run_scrape<C, T, W: Future<Output = T>>(
     load: impl FnOnce() -> io::Result<(C, Vec<u16>)>, work: impl FnOnce(C) -> W,
 ) -> io::Result<T> {
     enter(Access::Loopback, load, work)
+}
+
+/// `run` for the proxy module, which connects to Caddy's admin socket each time it has something for it.
+pub fn run_proxy<T>(work: impl Future<Output = T>) -> io::Result<T> {
+    enter(Access::Caddy, || Ok(((), Vec::new())), |()| work)
 }
 
 /// `run` for the discovery module, which may ask the helper (see `helper`) what only root can read: its
@@ -276,6 +299,8 @@ fn confine_files(folder: &Path, access: Access, ports: &[u16]) -> Result<(), Box
         & !(AccessFs::Execute | AccessFs::MakeSock | AccessFs::MakeFifo | AccessFs::MakeChar | AccessFs::MakeBlock);
     let host: &[&str] = match access {
         Access::Nothing | Access::Loopback => &[],
+        // The folder, as the file in it may be replaced.
+        Access::Caddy => &["/etc/caddy"],
         // The two KVM modules for `nested` alone; one that is not loaded is left out.
         Access::ReadHost => {
             &["/proc", "/sys/class/net", "/sys/devices", "/sys/module/kvm_intel", "/sys/module/kvm_amd"]
@@ -286,6 +311,11 @@ fn confine_files(folder: &Path, access: Access, ports: &[u16]) -> Result<(), Box
         for port in ports {
             rules = rules.add_rule(NetPort::new(*port, AccessNet::ConnectTcp))?;
         }
+    }
+    if access == Access::Caddy {
+        // Where it replaces the routes file. Skipped while the blueprint has not made it.
+        let replace = read | AccessFs::WriteFile | AccessFs::MakeReg | AccessFs::RemoveFile | AccessFs::Truncate;
+        rules = rules.add_rules(path_beneath_rules(["/var/lib/porthmos-caddy"], replace))?;
     }
     rules
         .set_compatibility(CompatLevel::BestEffort)
@@ -306,9 +336,12 @@ fn rules(access: Access) -> Result<RulesetCreated, RulesetError> {
         .handle_access(AccessFs::from_all(FILES))?
         // A module signals neither the Node nor another module. This is what needs Linux 6.12.
         .scope(Scope::Signal)?;
-    // The other modules can make no socket at all.
-    if access == Access::Loopback {
-        rules = rules.handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)?;
+    match access {
+        Access::Loopback => rules = rules.handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)?,
+        // Its sockets are files; the ones without a file stay out of reach.
+        Access::Caddy => rules = rules.scope(Scope::AbstractUnixSocket)?,
+        // These can make no socket at all.
+        Access::Nothing | Access::ReadHost => {}
     }
     rules.create()
 }
@@ -352,6 +385,12 @@ fn confine_calls(access: Access) -> Result<(), Box<dyn std::error::Error + Send 
         rules.insert(libc::SYS_listen, Vec::new());
         rules.insert(libc::SYS_socket, all_but_tcp()?);
     }
+    if access == Access::Caddy {
+        // A Unix stream socket, to connect: which one, only its unit can say. The socket to systemd could now be
+        // turned towards another local datagram socket.
+        rules.remove(&libc::SYS_connect);
+        rules.insert(libc::SYS_socket, all_but_unix_stream()?);
+    }
     // `sendto` with an address; without one it is `send`, to whoever the socket already talks to.
     let addressed = SeccompCondition::new(4, SeccompCmpArgLen::Qword, SeccompCmpOp::Ne, 0)?;
     rules.insert(libc::SYS_sendto, vec![SeccompRule::new(vec![addressed])?]);
@@ -364,6 +403,16 @@ fn confine_calls(access: Access) -> Result<(), Box<dyn std::error::Error + Send 
     .try_into()?;
     seccompiler::apply_filter(&filter)?;
     Ok(())
+}
+
+/// When to refuse `socket(family, type, protocol)`: unless it is a Unix stream socket.
+fn all_but_unix_stream() -> Result<Vec<SeccompRule>, seccompiler::BackendError> {
+    let is = |argument, op, value: i32| SeccompCondition::new(argument, SeccompCmpArgLen::Dword, op, value as u64);
+    let mut rules = vec![SeccompRule::new(vec![is(0, SeccompCmpOp::Ne, libc::AF_UNIX)?])?];
+    for kind in [libc::SOCK_DGRAM, libc::SOCK_RAW, libc::SOCK_SEQPACKET] {
+        rules.push(SeccompRule::new(vec![is(1, SeccompCmpOp::MaskedEq(0xf), kind)?])?);
+    }
+    Ok(rules)
 }
 
 /// When to refuse `socket(family, type, protocol)`: unless it is an internet stream socket of TCP. MPTCP and

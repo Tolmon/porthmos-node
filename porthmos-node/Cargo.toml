@@ -15,6 +15,7 @@ chrono.workspace = true
 porthmos-manifest.workspace = true
 porthmos-module-discovery = { path = "../porthmos-module-discovery" }
 porthmos-module-metrics = { path = "../porthmos-module-metrics" }
+porthmos-module-proxy = { path = "../porthmos-module-proxy" }
 porthmos-module-scrape = { path = "../porthmos-module-scrape" }
 porthmos-monitor.workspace = true
 porthmos-error.workspace = true
@@ -49,6 +50,7 @@ systemd-units = [
     { enable = true },
     { unit-name = "porthmos-module-discovery", enable = true },
     { unit-name = "porthmos-module-metrics", enable = true },
+    { unit-name = "porthmos-module-proxy", enable = true },
     { unit-name = "porthmos-module-scrape", enable = true },
     # Socket-activated: it serves on the socket systemd holds.
     { unit-name = "porthmos-helper", enable = true },
@@ -57,5 +59,6 @@ assets = [
     ["target/release/porthmos-node", "usr/bin/", "755"],
     ["target/release/porthmos-module-discovery", "usr/bin/", "755"],
     ["target/release/porthmos-module-metrics", "usr/bin/", "755"],
+    ["target/release/porthmos-module-proxy", "usr/bin/", "755"],
     ["target/release/porthmos-module-scrape", "usr/bin/", "755"],
 ]

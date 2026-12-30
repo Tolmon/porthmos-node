@@ -6,8 +6,8 @@
 //! A subscriber that falls more than `CAPACITY` events behind loses the oldest. For clients, the `Bus` also
 //! keeps the newest events in memory, numbered; a restart forgets them.
 //!
-//! On the same connection the Node can also tell one module something: a report for it to record, or a question
-//! it answers (`Bus::ask`, `told` and `answer`).
+//! On the same connection the Node can also tell one module something: a report for it to record, the routes to serve, or a
+//! question it answers (`Bus::ask`, `told` and `answer`).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -265,6 +265,7 @@ pub fn report(report: &[u8]) -> io::Result<()> {
 /// number and the rest.
 const ASK: &[u8] = b"ask ";
 pub(crate) const SCRAPED: &[u8] = b"scraped ";
+pub(crate) const ROUTES: &[u8] = b"routes ";
 pub(crate) const ANSWER: &[u8] = b"answer ";
 /// The longest line of an answer: the word, the number and a message.
 pub(crate) const MAX_ANSWER_BYTES: usize = ANSWER.len() + 21 + MAX_MESSAGE_BYTES;
@@ -276,6 +277,8 @@ pub enum Told {
     Report(Vec<u8>),
     /// A reading of the Prometheus endpoints to record, unchecked.
     Scraped(Vec<u8>),
+    /// The routes the desired state holds, unchecked.
+    Routes(Vec<u8>),
     /// A question to give `answer` with the same number.
     Asked(u64, Vec<u8>),
 }
@@ -286,6 +289,9 @@ fn parse_told(line: &[u8]) -> Option<Told> {
     }
     if let Some(scrape) = line.strip_prefix(SCRAPED) {
         return Some(Told::Scraped(scrape.to_vec()));
+    }
+    if let Some(routes) = line.strip_prefix(ROUTES) {
+        return Some(Told::Routes(routes.to_vec()));
     }
     let line = line.strip_prefix(ASK)?;
     let space = line.iter().position(|byte| *byte == b' ')?;
@@ -351,6 +357,7 @@ mod tests {
         assert_eq!(parse_told(b"report {}"), Some(Told::Report(b"{}".to_vec())));
         assert_eq!(parse_told(b"ask 7 {\"a\": 1}"), Some(Told::Asked(7, b"{\"a\": 1}".to_vec())));
         assert_eq!(parse_told(b"scraped {}"), Some(Told::Scraped(b"{}".to_vec())));
+        assert_eq!(parse_told(b"routes []"), Some(Told::Routes(b"[]".to_vec())));
         for other in [&b"ask x {}"[..], b"ask 7", b"{\"kind\":\"a\",\"about\":\"\"}", b""] {
             assert_eq!(parse_told(other), None);
         }

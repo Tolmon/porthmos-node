@@ -659,6 +659,9 @@ version = "0.1.0"
 dependencies = [
  "porthmos-error 0.13.0",
  "porthmos-manifest",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -697,6 +700,7 @@ dependencies = [
  "porthmos-manifest",
  "porthmos-module-discovery",
  "porthmos-module-metrics",
+ "porthmos-module-proxy",
  "porthmos-module-scrape",
  "porthmos-monitor",
  "porthmos-ops",
