@@ -6,7 +6,7 @@ use std::{
 };
 
 use nix::unistd::{Uid, User};
-use porthmos_api::{Hello, MAX_MESSAGE_BYTES, Message, decode, encode};
+use porthmos_api::{Hello, MAX_MESSAGE_BYTES, Message, decode, discovery, encode};
 use porthmos_audit::{Actor, AuditLog, Entry, Outcome, Record, Rotation};
 use porthmos_error::Error;
 use porthmos_node::{
@@ -442,7 +442,7 @@ impl Served {
         peer.read_to_end(&mut reply).await.unwrap();
         match &messages(&reply)[..] {
             [Message::Hello(hello), Message::EventBatch { boot, next, lost, events }] => {
-                assert_eq!(hello.capabilities, ["events", "control"]);
+                assert_eq!(hello.capabilities, ["events", "control", "discovery"]);
                 Batch { boot: boot.clone(), next: *next, lost: *lost, events: events.clone() }
             }
             other => panic!("{other:?}"),
@@ -585,4 +585,24 @@ async fn reading_events_in_another_name_is_refused_and_audited() {
     assert_eq!(messages(&reply).last(), Some(&refused("node.identity_mismatch", None)));
     assert_eq!(records(&dir)[0].action, "node.events");
     assert_eq!(records(&dir)[0].outcome, Outcome::Denied);
+}
+
+#[tokio::test]
+async fn discovery_is_answered_to_its_own_user_with_what_the_node_has() {
+    let served = served();
+    let name = me();
+    let ask = async |user: &str| {
+        let question = discovery::Message::Discovery { subject: Subject::user(user) };
+        let mut lines = line(&Message::Hello(Hello::new("porthmos 0.1.0")));
+        lines.extend([discovery::encode(&question).unwrap(), b"\n".to_vec()].concat());
+        let mut peer = UnixStream::connect(served.dir.path().join("node.sock")).await.unwrap();
+        peer.write_all(&lines).await.unwrap();
+        let mut reply = Vec::new();
+        peer.read_to_end(&mut reply).await.unwrap();
+        String::from_utf8(reply).unwrap().lines().last().unwrap().to_owned()
+    };
+
+    // No module has reported.
+    assert_eq!(ask(&name).await, r#"{"type":"discovery_report"}"#);
+    assert!(ask("someone-else").await.contains("node.identity_mismatch"));
 }

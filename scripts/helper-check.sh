@@ -81,6 +81,8 @@ nsenter -t "$pid" -m -- /usr/bin/true 2>/dev/null && fail "could run another pro
 
 echo "== the discovery module connects, then shuts itself in"
 install -m 755 "$probe" /usr/local/bin/discovery_probe
+# The probe takes the installed module's place, and this script the Node's, so neither may be running.
+systemctl stop porthmos-node porthmos-module-discovery.socket porthmos-module-discovery.service
 tmp=$(mktemp -d)
 (cd "$tmp" && /usr/local/bin/discovery_probe units /usr/local/bin/discovery_probe)
 install -m 644 "$tmp/$unit.service" "$tmp/$unit.socket" /etc/systemd/system/
@@ -96,6 +98,11 @@ cat "$report" || fail "no report"
 [ "$(grep -c '^Ok(.*name: "web"' "$report")" = 2 ] || fail "the module was not given the list"
 grep -qx 'another connection: false' "$report" || fail "it could connect again"
 kill "$hold"
+# The installed module and the Node, back in their places.
+systemctl stop "$unit.socket" "$unit.service"
+rm "/etc/systemd/system/$unit.service" "/etc/systemd/system/$unit.socket"
+systemctl daemon-reload
+systemctl start "$unit.socket" porthmos-node
 
 echo "== without Docker it says so"
 systemctl stop docker.socket docker.service

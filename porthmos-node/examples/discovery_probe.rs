@@ -8,7 +8,7 @@ use porthmos_node::{helper, module};
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let done = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["units", program] => module::units("discovery", program).and_then(|units| {
+        ["units", program] => module::units("discovery", program, module::Access::ReadHost).and_then(|units| {
             fs::write("porthmos-module-discovery.service", units.service)?;
             fs::write("porthmos-module-discovery.socket", units.socket)
         }),

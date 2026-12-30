@@ -1,8 +1,8 @@
-use porthmos_node::module::units;
+use porthmos_node::module::{Access, units};
 
 #[test]
 fn a_unit_gives_a_module_its_own_user_its_limits_and_no_network() {
-    let units = units("probe", "/usr/lib/porthmos-node/probe").unwrap();
+    let units = units("probe", "/usr/lib/porthmos-node/probe", Access::Nothing).unwrap();
     let lines: Vec<&str> = units.service.lines().collect();
     for expected in [
         "User=porthmos-module-probe",
@@ -32,13 +32,41 @@ fn a_unit_gives_a_module_its_own_user_its_limits_and_no_network() {
 fn nothing_but_a_name_and_a_path_reaches_a_unit() {
     let program = "/usr/bin/module";
     for name in ["", "Root", "a b", "a\nUser=root", "../x", "a.b", "a%i", "1a", "-a", "abcdefghijklmnop"] {
-        assert!(units(name, program).is_err(), "{name:?}");
+        assert!(units(name, program, Access::Nothing).is_err(), "{name:?}");
     }
-    assert!(units("abcdefghijklmno", program).is_ok());
+    assert!(units("abcdefghijklmno", program, Access::Nothing).is_ok());
     for program in
         ["module", "/bin/sh", "/usr/bin/a b", "/usr/bin/a\nUser=root", "/usr/../bin/sh", "/usr/bin/%h", "+/usr/bin/a"]
     {
-        assert!(units("a", program).is_err(), "{program:?}");
+        assert!(units("a", program, Access::Nothing).is_err(), "{program:?}");
+    }
+}
+
+#[test]
+fn reading_the_host_changes_only_what_it_says() {
+    let program = "/usr/lib/porthmos-node/probe";
+    let own = units("probe", program, Access::Nothing).unwrap().service;
+    let host = units("probe", program, Access::ReadHost).unwrap().service;
+    let only = |of: &str, not_in: &str| {
+        let others: Vec<&str> = not_in.lines().collect();
+        of.lines().filter(|line| !line.starts_with('#') && !others.contains(line)).map(String::from).collect::<Vec<_>>()
+    };
+    assert_eq!(only(&own, &host), ["PrivateNetwork=yes", "ProtectHome=yes", "ProtectHostname=yes", "ProcSubset=pid"]);
+    assert_eq!(only(&host, &own), ["ProtectHome=read-only", "ProtectHostname=no", "ProcSubset=all"]);
+}
+
+/// The package ships these files; they must say what `units` says.
+#[test]
+fn the_packaged_units_are_the_ones_units_writes() {
+    let units = units("discovery", "/usr/bin/porthmos-module-discovery", Access::ReadHost).unwrap();
+    // One sysusers file for the package: its postinst applies only the one named after it.
+    assert!(include_str!("../debian/porthmos-node.sysusers").contains(&units.sysusers));
+    for (file, expected) in [("service", units.service), ("socket", units.socket)] {
+        let path = format!("{}/debian/porthmos-module-discovery.{file}", env!("CARGO_MANIFEST_DIR"));
+        if std::env::var_os("WRITE_UNITS").is_some() {
+            std::fs::write(&path, &expected).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected, "{path}; rewrite with WRITE_UNITS=1");
     }
 }
 

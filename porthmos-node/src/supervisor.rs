@@ -6,6 +6,7 @@
 
 use std::{convert::Infallible, future::Future, path::PathBuf, time::Duration};
 
+use porthmos_api::discovery::MAX_REPORT_BYTES;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{
@@ -58,6 +59,8 @@ pub fn supervise(name: &str, socket: PathBuf, limits: Limits, bus: Bus) -> impl 
                         never = feed(to, name, &mut events) => match never {},
                     };
                     tracing::warn!("module {name} {why}");
+                    // Whatever it last read is not current any more.
+                    bus.set_report(name, None);
                     if alive {
                         // Nobody listening is not a failure.
                         let _ =
@@ -75,23 +78,37 @@ pub fn supervise(name: &str, socket: PathBuf, limits: Limits, bus: Bus) -> impl 
     }
 }
 
-/// Reads the module's beats (empty lines) and events until it goes wrong, and says how. `alive` is set once
+/// Reads the module's beats (empty lines), reports and events until it goes wrong, and says how. `alive` is set once
 /// it has said something.
 async fn listen(from: OwnedReadHalf, name: &str, silence: Duration, bus: &Bus, alive: &mut bool) -> &'static str {
     let mut from = BufReader::new(from);
     let mut line = Vec::new();
     loop {
         line.clear();
-        let mut capped = (&mut from).take(MAX_EVENT_BYTES as u64 + 1);
-        match timeout(silence, capped.read_until(b'\n', &mut line)).await {
-            Err(_) => return "went silent",
-            Ok(Ok(0) | Err(_)) => return "closed its connection",
-            Ok(Ok(_)) => *alive = true,
-        }
-        if line.len() > MAX_EVENT_BYTES {
-            return "sent too long a line";
+        // As long as an event first; only a report may go on.
+        let mut most = MAX_EVENT_BYTES;
+        loop {
+            let mut capped = (&mut from).take((most + 1 - line.len()) as u64);
+            match timeout(silence, capped.read_until(b'\n', &mut line)).await {
+                Err(_) => return "went silent",
+                Ok(Ok(0) | Err(_)) => return "closed its connection",
+                Ok(Ok(_)) => *alive = true,
+            }
+            if line.len() <= most {
+                if line.ends_with(b"\n") {
+                    break;
+                }
+            } else if most == MAX_EVENT_BYTES && line.starts_with(bus::REPORT) {
+                most = bus::REPORT.len() + MAX_REPORT_BYTES + 1;
+            } else {
+                return "sent too long a line";
+            }
         }
         if line == b"\n" {
+            continue;
+        }
+        if let Some(report) = line.strip_prefix(bus::REPORT) {
+            bus.set_report(name, Some(report.trim_ascii_end().to_vec()));
             continue;
         }
         match bus::parse(&line, name) {

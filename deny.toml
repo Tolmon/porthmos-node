@@ -39,4 +39,7 @@ multiple-versions = "warn"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = ["https://github.com/Tolmon/porthmos-common"]
+allow-git = [
+    "https://github.com/Tolmon/porthmos-common",
+    "https://github.com/Tolmon/porthmos-monitor",
+]

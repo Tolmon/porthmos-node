@@ -15,6 +15,10 @@ pub mod store;
 pub mod supervisor;
 pub mod tasks;
 
+/// The modules the package ships, each with its units in `debian/`.
+pub const MODULES: [&str; 1] = [DISCOVERY];
+const DISCOVERY: &str = "discovery";
+
 pub use module::check_kernel;
 
 use std::{
@@ -28,7 +32,8 @@ use std::{
 use bus::Bus;
 use nix::unistd::{Uid, User};
 use porthmos_api::{
-    API_VERSIONS, EVENTS_CAPABILITY, Hello, MAX_MESSAGE_BYTES, Message, control as wire, decode, encode, negotiate,
+    API_VERSIONS, EVENTS_CAPABILITY, Hello, MAX_MESSAGE_BYTES, Message, control as wire, decode, discovery, encode,
+    negotiate,
 };
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
@@ -173,13 +178,26 @@ async fn converse(
     };
     // Ours goes out before the versions are compared, so the peer can tell which side to update.
     let mut hello = Hello::new(concat!("porthmos-node ", env!("CARGO_PKG_VERSION")));
-    hello.capabilities.extend([EVENTS_CAPABILITY.into(), wire::CAPABILITY.into()]);
+    hello.capabilities.extend([EVENTS_CAPABILITY.into(), wire::CAPABILITY.into(), discovery::CAPABILITY.into()]);
     send(stream, &Message::Hello(hello)).await?;
     negotiate(&API_VERSIONS, &peer)?;
 
     while let Some(incoming) = read(stream).await? {
         let message = match incoming {
             Incoming::Node(message) => message,
+            Incoming::Discovery(discovery::Message::Discovery { subject }) => {
+                let action = "node.discovery_read".into();
+                let asked =
+                    pending.insert(Pending { action, operation_id: None, claim: subject, user: user.name.clone() });
+                check_claim(&asked.claim, &user.name)?;
+                *pending = None;
+                let report = latest_discovery(bus);
+                let answer = discovery::Message::DiscoveryReport { report };
+                return send_line(stream, discovery::encode(&answer)?).await;
+            }
+            Incoming::Discovery(discovery::Message::DiscoveryReport { .. }) => {
+                return Err(Error::new("node.unexpected_message"));
+            }
             // As for events: one page, then the connection ends.
             Incoming::Control(wire::Message::Control { subject, after }) => {
                 let action = "node.control_read".into();
@@ -243,6 +261,15 @@ async fn converse(
     Ok(())
 }
 
+/// What the discovery module last read. It runs apart from us, so what it says is checked like a peer's.
+fn latest_discovery(bus: &Bus) -> Option<Box<discovery::Report>> {
+    let report = discovery::decode_report(&bus.report(DISCOVERY)?);
+    report
+        .map_err(|error| tracing::warn!("module {DISCOVERY} sent a report we cannot read: {}", error.code))
+        .ok()
+        .map(Box::new)
+}
+
 async fn send(stream: &mut BufReader<UnixStream>, message: &Message) -> Result<(), Error> {
     send_line(stream, encode(message)?).await
 }
@@ -280,15 +307,20 @@ async fn read(stream: &mut BufReader<UnixStream>) -> Result<Option<Incoming>, Er
     }
     match decode(&line) {
         Ok(message) => Ok(Some(Incoming::Node(message))),
-        // Neither set reads it: the first reason stands.
-        Err(error) => wire::decode(&line).map(|message| Some(Incoming::Control(message))).map_err(|_| error),
+        // No set reads it: the first reason stands.
+        Err(error) => wire::decode(&line)
+            .map(Incoming::Control)
+            .or_else(|_| discovery::decode(&line).map(Incoming::Discovery))
+            .map(Some)
+            .map_err(|_| error),
     }
 }
 
-/// A message of either set.
+/// A message of any set.
 enum Incoming {
     Node(Message),
     Control(wire::Message),
+    Discovery(discovery::Message),
 }
 
 fn io_error(error: io::Error) -> Error {

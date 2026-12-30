@@ -112,3 +112,27 @@ async fn an_endless_line_ends_the_connection() {
 
     assert_eq!(next(&mut events).await, owned("test", "module.stopped", "sent too long a line"));
 }
+
+#[tokio::test]
+async fn the_latest_report_is_kept_until_the_module_is_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("module.sock");
+    let module = UnixListener::bind(&socket).unwrap();
+    let (_node, mut events, bus) = start(&socket);
+
+    let mut stream = accept(&module).await;
+    // Far longer than an event may be.
+    let long = "x".repeat(4000);
+    stream.write_all(format!("report 1\nreport {long}\n").as_bytes()).await.unwrap();
+    timeout(Duration::from_secs(20), async {
+        while bus.report("test").as_deref() != Some(long.as_bytes()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    drop(stream);
+    assert_eq!(next(&mut events).await, owned("test", "module.stopped", "closed its connection"));
+    assert_eq!(bus.report("test"), None);
+}

@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Asks the installed Node what it sees of this server and compares it with the server itself.
+
+Run by a member of the porthmos group: python3 discovery-check.py /run/porthmos-node/node.sock [name...]
+The names are the containers Docker has; with none, the report must say that Docker could not be asked.
+"""
+import getpass, json, os, platform, socket, sys, time
+
+
+def ask(path):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(20)
+    s.connect(path)
+    lines = [
+        {"type": "hello", "api_versions": {"start": 1, "end": 1}, "product_version": "check 0"},
+        {"type": "discovery", "subject": {"kind": "user", "id": getpass.getuser()}},
+    ]
+    s.sendall("".join(json.dumps(line) + "\n" for line in lines).encode())
+    hello, answer = (json.loads(line) for line in s.makefile("r"))
+    assert "discovery" in hello["capabilities"], hello
+    assert answer["type"] == "discovery_report", answer
+    return answer.get("report")
+
+
+def meminfo(key):
+    with open("/proc/meminfo") as f:
+        return next(int(line.split()[1]) * 1024 for line in f if line.startswith(key + ":"))
+
+
+def listening(table, state):
+    with open("/proc/net/" + table) as f:
+        return sum(1 for line in list(f)[1:] if line.split()[3] == state)
+
+
+# A reading taken from now on, so nothing that has just stopped is still in it; the first one has no rates.
+since = time.time() * 1000
+names = set(sys.argv[2:])
+
+
+def listed(report):
+    return {c["name"] for c in report["containers"]} if "containers" in report else set()
+
+
+# A minute passes before Docker is asked again, so longer than that.
+for _ in range(150):
+    report = ask(sys.argv[1])
+    if report and report["at"] > since and "percent" in report["cpu"] and listed(report) == names:
+        break
+    time.sleep(1)
+print(json.dumps(report, indent=1))
+
+assert report["problems"] == ([] if names else ["containers"]) and not report["truncated"], report
+assert listed(report) == names and ("containers" in report) == bool(names), report
+assert report["host"]["hostname"] == platform.node()
+assert report["host"]["kernel"] == platform.release()
+assert report["host"]["os"] == platform.freedesktop_os_release()["PRETTY_NAME"]
+assert report["cpu"]["cores"] == os.cpu_count()
+assert report["memory"]["total"] == meminfo("MemTotal")
+root = os.statvfs("/")
+assert next(d for d in report["disks"] if d["mount"] == "/")["total"] == root.f_blocks * root.f_frsize
+# Every disk the server itself lists, but for the ones only in memory.
+mine = {line.split()[5] for line in os.popen("df -P -k -x tmpfs -x devtmpfs -x efivarfs").read().splitlines()[1:]}
+assert mine == {d["mount"] for d in report["disks"]}, (mine, report["disks"])
+assert {i["name"] for i in report["interfaces"]} == set(os.listdir("/sys/class/net"))
+assert all("mac" in i and "mtu" in i for i in report["interfaces"])
+tcp = [s for s in report["listening"] if s["protocol"] == "tcp"]
+assert len(tcp) == listening("tcp", "0A") + listening("tcp6", "0A"), tcp
+assert any(s["local"].endswith(":22") for s in tcp), tcp
+print("the report matches the server")

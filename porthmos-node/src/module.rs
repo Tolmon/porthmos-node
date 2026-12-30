@@ -4,8 +4,9 @@
 //! its socket and hands it over as stdin. `run` takes the Node's connection from it and then applies Landlock
 //! and seccomp, so the module speaks on stdin and stdout and can reach nothing else.
 //!
-//! No access can be granted beyond that yet. What is root-equivalent (Docker, packages, services) never is:
-//! the discovery module alone holds a connection to the helper, which lists containers and does nothing else.
+//! The only further access that can be declared is `Access::ReadHost`. What is root-equivalent (Docker,
+//! packages, services) never is: the discovery module alone holds a connection to the helper, which lists
+//! containers and does nothing else.
 
 use std::{
     collections::BTreeMap,
@@ -19,7 +20,7 @@ use std::{
 };
 
 use landlock::{
-    ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreated,
+    ABI, Access as _, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreated,
     RulesetCreatedAttr, RulesetError, Scope, path_beneath_rules,
 };
 use nix::libc;
@@ -33,6 +34,16 @@ use crate::helper;
 /// How often a module says it is alive. Well below `WatchdogSec` and the Node's `Limits::silence`.
 const BEAT: Duration = Duration::from_secs(1);
 
+/// What a module may access beyond its own folder. Both its unit and its own sandbox are written from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Nothing,
+    /// Reads how the server is doing: `/proc`, its devices and its network's counters and sockets. It shares
+    /// the host's network namespace to see them, and still can open no socket. Other users' processes stay
+    /// hidden.
+    ReadHost,
+}
+
 /// The files that declare one module, to be shipped in the package as they are.
 pub struct Units {
     /// `porthmos-module-<name>.service`
@@ -45,7 +56,7 @@ pub struct Units {
 
 /// The units of module `name`, which runs `program`. Refuses whatever could say more in a unit file than
 /// a name or a path.
-pub fn units(name: &str, program: &str) -> io::Result<Units> {
+pub fn units(name: &str, program: &str, access: Access) -> io::Result<Units> {
     let refuse = |why| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
     // A user name is at most 31 bytes, and the prefix takes 16.
     let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
@@ -57,6 +68,17 @@ pub fn units(name: &str, program: &str) -> io::Result<Units> {
         return refuse("a module's program is a plain path under /usr");
     }
     let unit = format!("porthmos-module-{name}");
+    let (network, home, hostname, processes) = match access {
+        Access::Nothing => ("PrivateNetwork=yes\n", "yes", "yes", "ProcSubset=pid"),
+        // Home is read-only rather than hidden so that its disk is still counted; Landlock keeps it unread.
+        // A hostname of its own would not follow the server's.
+        Access::ReadHost => (
+            "# Declared: the host's network namespace, to read its interfaces and sockets.\n",
+            "read-only",
+            "no",
+            "ProcSubset=all",
+        ),
+    };
     let service = format!(
         "[Unit]
 Description=Porthmos module {name}
@@ -93,11 +115,10 @@ CPUQuota=25%
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes
-PrivateNetwork=yes
-IPAddressDeny=any
+{network}IPAddressDeny=any
 RestrictAddressFamilies=AF_UNIX
 ProtectSystem=strict
-ProtectHome=yes
+ProtectHome={home}
 PrivateTmp=yes
 PrivateDevices=yes
 PrivateIPC=yes
@@ -106,9 +127,9 @@ ProtectControlGroups=yes
 ProtectKernelLogs=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
-ProtectHostname=yes
+ProtectHostname={hostname}
 ProtectProc=invisible
-ProcSubset=pid
+{processes}
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
@@ -147,8 +168,8 @@ WantedBy=sockets.target
 /// it starts. Anything missing is an error, so a module never runs less confined than this.
 ///
 /// shortcut: work that waits for ever without blocking still beats; its handler's time limit is for that.
-pub fn run<T>(work: impl Future<Output = T>) -> io::Result<T> {
-    enter(|| Ok(()), |()| work)
+pub fn run<T>(access: Access, work: impl Future<Output = T>) -> io::Result<T> {
+    enter(access, || Ok(()), |()| work)
 }
 
 /// `run` for the discovery module, which may ask the helper (see `helper`) for Docker's containers: its
@@ -161,12 +182,12 @@ pub fn run_discovery<T, W: Future<Output = T>>(work: impl FnOnce(helper::Client)
     };
     // Only a socket that will not register with the runtime can fail here.
     let client = |stream| tokio::net::UnixStream::from_std(stream).map(helper::Client::new);
-    enter(connect, |stream| async move { Ok(work(client(stream)?).await) }).and_then(|done| done)
+    enter(Access::ReadHost, connect, |stream| async move { Ok(work(client(stream)?).await) }).and_then(|done| done)
 }
 
 /// Makes what `connect` makes while that is still allowed, then shuts in and does the work with it.
 fn enter<C, T, W: Future<Output = T>>(
-    connect: impl FnOnce() -> io::Result<C>, work: impl FnOnce(C) -> W,
+    access: Access, connect: impl FnOnce() -> io::Result<C>, work: impl FnOnce(C) -> W,
 ) -> io::Result<T> {
     let missing = |what| io::Error::other(format!("{what}: a module is started by its systemd unit"));
     let folder = env::var_os("STATE_DIRECTORY").map(PathBuf::from).filter(|path| path.is_absolute());
@@ -185,7 +206,7 @@ fn enter<C, T, W: Future<Output = T>>(
     let made = connect()?;
 
     env::set_current_dir(&folder)?;
-    confine_files(&folder).map_err(io::Error::other)?;
+    confine_files(&folder, access).map_err(io::Error::other)?;
     confine_calls().map_err(io::Error::other)?;
     systemd.send(b"READY=1")?;
 
@@ -226,17 +247,22 @@ pub fn check_kernel() -> io::Result<()> {
 /// The file rights the sandbox decides on, truncating included.
 const FILES: ABI = ABI::V3;
 
-/// A module reads and writes its own folder and reads and runs what is under `/usr`.
-fn confine_files(folder: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+/// A module reads and writes its own folder, reads and runs what is under `/usr`, and reads what it declared.
+fn confine_files(folder: &Path, access: Access) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let read = AccessFs::ReadFile | AccessFs::ReadDir;
     let run = read | AccessFs::Execute;
     let own = AccessFs::from_all(FILES)
         & !(AccessFs::Execute | AccessFs::MakeSock | AccessFs::MakeFifo | AccessFs::MakeChar | AccessFs::MakeBlock);
+    let host: &[&str] = match access {
+        Access::Nothing => &[],
+        Access::ReadHost => &["/proc", "/sys/class/net", "/sys/devices"],
+    };
     rules()?
         .set_compatibility(CompatLevel::BestEffort)
         .add_rule(PathBeneath::new(PathFd::new(folder)?, own))?
         // These skip a path that is not there.
         .add_rules(path_beneath_rules(["/usr"], run))?
+        .add_rules(path_beneath_rules(host, read))?
         .add_rules(path_beneath_rules(["/etc/ld.so.cache", "/dev/zero", "/dev/random", "/dev/urandom"], read))?
         .add_rules(path_beneath_rules(["/dev/null"], AccessFs::ReadFile | AccessFs::WriteFile))?
         .restrict_self()?;

@@ -90,12 +90,12 @@ async fn probe() -> io::Result<()> {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let done = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["units", program] => module::units("probe", program).and_then(|units| {
+        ["units", program] => module::units("probe", program, module::Access::Nothing).and_then(|units| {
             fs::write("porthmos-module-probe.service", units.service)?;
             fs::write("porthmos-module-probe.socket", units.socket)?;
             fs::write("porthmos-module-probe.conf", units.sysusers)
         }),
-        [] => module::run(probe()).and_then(|done| done),
+        [] => module::run(module::Access::Nothing, probe()).and_then(|done| done),
         _ => Err(io::Error::other("usage: probe [units <program>]")),
     };
     match done {
