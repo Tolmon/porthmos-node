@@ -232,7 +232,7 @@ One Linux account per person. Its role is the groups root puts it in; SSH keys a
 | Role | Groups | May |
 | --- | --- | --- |
 | viewer | `porthmos` | read what the socket offers |
-| operator | `porthmos`, `porthmos-operator` | also set and remove desired state (but not [routes](#routes)) and server entries, and queue tasks |
+| operator | `porthmos`, `porthmos-operator` | also set and remove desired state (but not [routes](#routes)) and server entries, queue tasks, and [search logs](#log-search) |
 | owner | `porthmos`, `porthmos-owner` | all of that; also set and remove [checks](#checks), set and delete secrets, and send `request` |
 
 ```sh
