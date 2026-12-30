@@ -10,7 +10,7 @@ use std::{
 use nix::unistd::Uid;
 use porthmos_audit::AuditLog;
 use porthmos_node::{
-    helper::{self, Address, Client, Container, Port, Services, Sources, Unit, UnitFile},
+    helper::{self, Address, Client, Container, Port, Services, Sources, Unit, UnitFile, Usage},
     refusals::Refusals,
 };
 use serde_json::{Value, json};
@@ -29,6 +29,11 @@ struct Helper {
 impl Helper {
     /// A helper that answers `caller`, over a Docker that says `answer` to whatever it is asked, or nothing.
     fn start(caller: u32, answer: Option<Vec<u8>>) -> Self {
+        Self::start_with(caller, answer, None)
+    }
+
+    /// As `start`, with another answer to whoever asks what a container uses.
+    fn start_with(caller: u32, answer: Option<Vec<u8>>, stats: Option<Vec<u8>>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let docker = UnixListener::bind(dir.path().join("docker.sock")).unwrap();
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -39,8 +44,10 @@ impl Helper {
                 let (mut stream, _) = docker.accept().await.unwrap();
                 let mut request = [0; 1024];
                 let length = stream.read(&mut request).await.unwrap();
-                seen.lock().unwrap().push(String::from_utf8_lossy(&request[..length]).into_owned());
-                match &answer {
+                let request = String::from_utf8_lossy(&request[..length]).into_owned();
+                let answer = if request.contains("/stats") { &stats } else { &answer };
+                seen.lock().unwrap().push(request);
+                match answer {
                     Some(answer) => drop(stream.write_all(answer).await),
                     None => held.push(stream),
                 }
@@ -126,6 +133,38 @@ async fn the_caller_gets_the_containers_and_nothing_else_about_them() {
     for request in helper.asked.lock().unwrap().iter() {
         assert_eq!(request, "GET /containers/json?all=true HTTP/1.0\r\nHost: docker\r\n\r\n");
     }
+}
+
+#[tokio::test]
+async fn usage_is_asked_only_of_running_containers_with_an_id_fit_for_a_request() {
+    let container = |id: &str, state: &str| json!({"Id": id, "Image": "i", "State": state, "Status": ""});
+    let listed = json!([
+        container("abc123", "running"),
+        container("def456", "exited"),
+        container("../../images/json", "running"),
+        container("a HTTP/1.0", "running"),
+    ]);
+    let stats = json!({
+        "cpu_stats": {"cpu_usage": {"total_usage": 5}, "system_cpu_usage": 50, "online_cpus": 2},
+        "memory_stats": {"usage": 900, "stats": {"inactive_file": 100}},
+        "name": "/hunter2"
+    });
+    let helper = Helper::start_with(me(), http("200 OK", &listed.to_string()), http("200 OK", &stats.to_string()));
+    let mut client = Client::new(helper.connect().await);
+    let used = Usage { id: "abc123".into(), cpu_ns: 5, system_ns: 50, cpus: 2, memory_bytes: 800 };
+    assert_eq!(client.usage().await.unwrap(), [used]);
+    let asked = helper.asked.lock().unwrap().clone();
+    assert_eq!(
+        asked[1..],
+        ["GET /containers/abc123/stats?stream=false&one-shot=true HTTP/1.0\r\nHost: docker\r\n\r\n"]
+    );
+
+    // One that has gone is left out; a Docker that answers nonsense gives no list at all.
+    let gone = Helper::start_with(me(), http("200 OK", &listed.to_string()), http("404 Not Found", "{}"));
+    assert_eq!(Client::new(gone.connect().await).usage().await.unwrap(), []);
+    let broken = Helper::start_with(me(), http("200 OK", &listed.to_string()), http("200 OK", "nonsense"));
+    let error = Client::new(broken.connect().await).usage().await.unwrap_err();
+    assert_eq!(error.code, "helper.usage_unavailable");
 }
 
 #[tokio::test]

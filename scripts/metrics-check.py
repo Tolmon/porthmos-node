@@ -32,7 +32,11 @@ names = set(sys.argv[2:])
 for _ in range(180):
     now = int(time.time() * 1000)
     samples = ask(sys.argv[1], 0, now)
-    if samples and {c["name"] for c in samples[-1].get("containers", [])} == names and "cpu_percent" in samples[-1]:
+    last = samples[-1] if samples else {}
+    listed = last.get("containers", [])
+    # A container's CPU needs two readings.
+    measured = all("cpu_millicores" in c for c in listed if c["state"] == "running")
+    if {c["name"] for c in listed} == names and "cpu_percent" in last and measured:
         break
     time.sleep(1)
 print(json.dumps(samples[-1:], indent=1), file=sys.stderr)
@@ -43,6 +47,10 @@ assert 0 <= last["cpu_percent"] <= 100 and last["memory"]["total"] == meminfo("M
 assert any(d["mount"] == "/" for d in last["disks"]), last
 assert {i["name"] for i in last["interfaces"]} == {n for n in os.listdir("/sys/class/net") if n != "lo" and not n.startswith("veth")}, last
 assert not last["truncated"], last
+for c in last["containers"]:
+    running = c["state"] == "running"
+    assert ("cpu_millicores" in c) == running == ("memory_bytes" in c), c
+    assert not running or 0 < c["memory_bytes"] < 100 << 20 and c["cpu_millicores"] < 100, c
 assert ask(sys.argv[1], last["at"], last["at"]) == [last]
 hour = ask(sys.argv[1], 0, now, 3600000)
 assert hour and len(hour) <= len(samples) and hour[0]["at"] % 3600000 == 0, hour

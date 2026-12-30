@@ -6,6 +6,7 @@
 //! owners of sockets are not read.
 
 use std::{
+    collections::HashMap,
     convert::Infallible,
     io,
     process::Stdio,
@@ -30,11 +31,22 @@ const ASK_AGAIN_AFTER: u32 = 12;
 /// The last reading's counters, and when they were taken.
 pub type Previous = Option<(Sample, Instant)>;
 
+/// What a container has used since it started, and the server's CPU time in all to set it against.
+#[derive(Clone, Debug)]
+pub struct Usage {
+    pub id: String,
+    pub cpu_ns: u64,
+    pub system_ns: u64,
+    pub cpus: u32,
+    pub memory_bytes: u64,
+}
+
 /// What only root can read. Each gives `None` while it cannot be had. An error means nothing can ever be
 /// asked again, and ends the work.
 #[allow(async_fn_in_trait)]
 pub trait Root {
     async fn containers(&mut self) -> io::Result<Option<Vec<Container>>>;
+    async fn usage(&mut self) -> io::Result<Option<Vec<Usage>>>;
     async fn services(&mut self) -> io::Result<Option<Units>>;
     /// Each interface's number with an address and its prefix.
     async fn addresses(&mut self) -> io::Result<Option<Vec<(u32, String)>>>;
@@ -67,9 +79,16 @@ macro_rules! unless_waiting {
 /// Reads the server for ever, handing each report to `send`. A failed reading is logged and tried again.
 pub async fn work(mut root: impl Root, send: impl Fn(&[u8]) -> io::Result<()>) -> io::Result<Infallible> {
     let mut previous = None;
-    let (mut no_docker, mut no_services, mut no_addresses) = (0, 0, 0);
+    let (mut no_docker, mut no_usage, mut no_services, mut no_addresses) = (0, 0, 0, 0);
+    let mut used = HashMap::new();
     loop {
-        let containers = unless_waiting!(no_docker, root.containers());
+        let mut containers = unless_waiting!(no_docker, root.containers());
+        if let Some(listed) = &mut containers {
+            match unless_waiting!(no_usage, root.usage()) {
+                Some(usage) => with_usage(listed, usage, &mut used),
+                None => used.clear(),
+            }
+        }
         let services = unless_waiting!(no_services, root.services());
         let addresses = unless_waiting!(no_addresses, root.addresses());
         let complete = |report| {
@@ -172,6 +191,22 @@ fn boot_word(state: BootState) -> &'static str {
         BootState::Generated => "generated",
         BootState::Other => "other",
     }
+}
+
+/// Puts on each container what it uses: the CPU since the reading `before`, and its memory now.
+fn with_usage(listed: &mut [Container], usage: Vec<Usage>, before: &mut HashMap<String, Usage>) {
+    let now: HashMap<String, Usage> = usage.into_iter().map(|usage| (usage.id.clone(), usage)).collect();
+    for container in listed {
+        let Some(usage) = now.get(&container.id) else { continue };
+        container.memory_bytes = Some(usage.memory_bytes);
+        container.cpu_millicores = before.get(&usage.id).and_then(|before| {
+            // A restart counts from nothing again.
+            let own = usage.cpu_ns.checked_sub(before.cpu_ns)?;
+            let all = usage.system_ns.checked_sub(before.system_ns).filter(|all| *all > 0)?;
+            u32::try_from(u128::from(own) * u128::from(usage.cpus) * 1000 / u128::from(all)).ok()
+        });
+    }
+    *before = now;
 }
 
 /// Adds what Docker listed, leaving out whatever a report cannot carry and saying so.
@@ -440,12 +475,33 @@ mod tests {
         assert_eq!(sent.services, Some(vec![service("failed")]));
     }
 
+    #[test]
+    fn a_containers_cpu_is_what_it_had_since_the_reading_before() {
+        let usage = |cpu_ns, system_ns| Usage { id: "a".into(), cpu_ns, system_ns, cpus: 4, memory_bytes: 7 };
+        let mut before = HashMap::new();
+        let mut read = |usage| {
+            let mut listed = [Container { id: "a".into(), ..Container::default() }, Container::default()];
+            with_usage(&mut listed, vec![usage], &mut before);
+            assert_eq!((listed[1].cpu_millicores, listed[1].memory_bytes), (None, None));
+            (listed[0].cpu_millicores, listed[0].memory_bytes)
+        };
+        assert_eq!(read(usage(100, 1000)), (None, Some(7)));
+        // 150 of the server's 400 across four CPUs: one and a half.
+        assert_eq!(read(usage(250, 1400)), (Some(1500), Some(7)));
+        // Restarted, so its counter is lower; then a clock that did not move.
+        assert_eq!(read(usage(10, 1800)), (None, Some(7)));
+        assert_eq!(read(usage(20, 1800)), (None, Some(7)));
+    }
+
     #[tokio::test]
     async fn losing_the_way_to_docker_ends_the_work() {
         struct Gone;
         impl Root for Gone {
             async fn containers(&mut self) -> io::Result<Option<Vec<Container>>> {
                 Err(io::Error::other("gone"))
+            }
+            async fn usage(&mut self) -> io::Result<Option<Vec<Usage>>> {
+                Ok(None)
             }
             async fn services(&mut self) -> io::Result<Option<Units>> {
                 Ok(None)

@@ -4,7 +4,7 @@ use std::{io, process::ExitCode, time::Duration};
 
 use porthmos_api::discovery::{Container, Port};
 use porthmos_error::Error;
-use porthmos_module_discovery::{Root, Units};
+use porthmos_module_discovery::{Root, Units, Usage};
 use porthmos_node::{bus, helper, module};
 use tokio::time::timeout;
 
@@ -30,6 +30,18 @@ impl Root for Helper {
     async fn containers(&mut self) -> io::Result<Option<Vec<Container>>> {
         let listed = answer(self.0.containers(), "helper.docker_unavailable").await?;
         Ok(listed.map(|all| all.into_iter().map(wire).collect()))
+    }
+
+    async fn usage(&mut self) -> io::Result<Option<Vec<Usage>>> {
+        let listed = answer(self.0.usage(), "helper.usage_unavailable").await?;
+        let used = |helper::Usage { id, cpu_ns, system_ns, cpus, memory_bytes }| Usage {
+            id,
+            cpu_ns,
+            system_ns,
+            cpus,
+            memory_bytes,
+        };
+        Ok(listed.map(|all| all.into_iter().map(used).collect()))
     }
 
     async fn services(&mut self) -> io::Result<Option<Units>> {
@@ -63,5 +75,6 @@ async fn answer<T>(asked: impl Future<Output = Result<T, Error>>, unavailable: &
 fn wire(container: helper::Container) -> Container {
     let helper::Container { id, name, image, state, status, ports } = container;
     let port = |helper::Port { ip, private, public, protocol }| Port { ip, private, public, protocol };
-    Container { id, name, image, state, status, ports: ports.into_iter().map(port).collect() }
+    let ports = ports.into_iter().map(port).collect();
+    Container { id, name, image, state, status, ports, cpu_millicores: None, memory_bytes: None }
 }
