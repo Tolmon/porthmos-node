@@ -83,6 +83,19 @@ def addresses():
     return found
 
 
+def virtualization():
+    with open("/proc/cpuinfo") as f:
+        flags = next(line.split() for line in f if line.startswith("flags"))
+    found = {"cpu": bool({"vmx", "svm"} & set(flags)), "kvm": os.path.exists("/dev/kvm"),
+             "libvirt": any(os.path.exists("/usr/sbin/" + daemon) for daemon in ("libvirtd", "virtqemud"))}
+    for module in ("kvm_intel", "kvm_amd"):
+        path = f"/sys/module/{module}/parameters/nested"
+        if os.path.exists(path):
+            with open(path) as f:
+                found["nested"] = f.read().strip() in ("Y", "1")
+    return found
+
+
 # A minute passes before Docker is asked again, so longer than that. Services come and go (our own session's
 # among them), so wait for a report that agrees with the server read just before or after it.
 for _ in range(150):
@@ -109,6 +122,7 @@ mine = {line.split()[5] for line in os.popen("df -P -k -x tmpfs -x devtmpfs -x e
 assert mine == {d["mount"] for d in report["disks"]}, (mine, report["disks"])
 assert {i["name"] for i in report["interfaces"]} == set(os.listdir("/sys/class/net"))
 assert all("mac" in i and "mtu" in i for i in report["interfaces"])
+assert report["virtualization"] == virtualization(), (report["virtualization"], virtualization())
 got, want = reported(report), normal(services())
 differs = {name: (got.get(name), want.get(name)) for name in got.keys() | want.keys() if got.get(name) != want.get(name)}
 assert not differs, differs

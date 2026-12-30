@@ -276,7 +276,10 @@ fn confine_files(folder: &Path, access: Access, ports: &[u16]) -> Result<(), Box
         & !(AccessFs::Execute | AccessFs::MakeSock | AccessFs::MakeFifo | AccessFs::MakeChar | AccessFs::MakeBlock);
     let host: &[&str] = match access {
         Access::Nothing | Access::Loopback => &[],
-        Access::ReadHost => &["/proc", "/sys/class/net", "/sys/devices"],
+        // The two KVM modules for `nested` alone; one that is not loaded is left out.
+        Access::ReadHost => {
+            &["/proc", "/sys/class/net", "/sys/devices", "/sys/module/kvm_intel", "/sys/module/kvm_amd"]
+        }
     };
     let mut rules = rules(access)?;
     if access == Access::Loopback {
