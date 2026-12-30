@@ -1,7 +1,7 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use porthmos_audit::AuditLog;
-use porthmos_node::{CONNECTION_LIMIT, bridge, bus, control, secrets::Secrets, tasks};
+use porthmos_node::{CONNECTION_LIMIT, bridge, bus, control, helper, secrets::Secrets, tasks};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -37,11 +37,20 @@ async fn main() -> ExitCode {
             }
         };
     }
+    if args.next_if(|arg| arg == "helper").is_some() {
+        let (Some(audit), None) = (args.next().map(PathBuf::from), args.next()) else {
+            eprintln!("usage: porthmos-node helper <audit log path>");
+            return ExitCode::from(2);
+        };
+        let Err(error) = helper::run(&audit).await;
+        eprintln!("the helper cannot serve: {error}");
+        return ExitCode::FAILURE;
+    }
     let (Some(path), Some(database), None) =
         (args.next().map(PathBuf::from), args.next().map(PathBuf::from), args.next())
     else {
         eprintln!(
-            "usage: porthmos-node <socket path> <database path> | bridge [socket path] | control <database path> ..."
+            "usage: porthmos-node <socket path> <database path> | bridge [socket path] | control <database path> ... | helper <audit log path>"
         );
         return ExitCode::from(2);
     };

@@ -49,7 +49,7 @@ The Node needs Linux 6.12 or later with Landlock enabled, and refuses to start w
 There are no modules yet, so the Node starts and connects to none. Each will be a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
 
 - **User and files:** its own system user, and one folder, `/var/lib/porthmos-modules/<name>`, closed to everyone else. It cannot read the Node's key, database or audit log, or another module's folder.
-- **Network:** none. No access beyond this can be declared yet, and nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module.
+- **Network:** none. No access beyond this can be declared yet, and nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. The one question the discovery module may put to the [privileged helper](#privileged-helper) grants none of them.
 - **Limits:** 64 MiB of memory and no swap, 32 tasks, a quarter of one CPU.
 - **Itself:** at its start (`module::run`) it also applies Landlock and seccomp: it writes only its folder, reads and runs what is under `/usr`, and can open no socket.
 - **Restarts:** systemd restarts a module that fails, or whose watchdog stops for 10 seconds, after a pause that grows from 100 ms to 30 seconds.
@@ -61,6 +61,23 @@ Modules tell each other what happened over the event bus (`bus` in the library):
 A client reads events with `events` (the capability `events` in `hello`), and gets at most 64 at once with a cursor for the next request. With nothing new the Node waits up to 7 seconds, unless 32 requests are waiting already, then answers and closes. It keeps the newest 512 events, at most 128 from one source, in memory: a restart forgets them, and `lost` in the answer tells the client to re-read the current state. Everyone who can open the socket sees every event, so `about` is a name, never a path with credentials, a command or a value.
 
 A module is a crate named `porthmos-module-*`. CI fails if one depends on another.
+
+## Privileged helper
+
+Docker's socket is as good as root, so only a small helper of its own (`porthmos-node helper`, units `porthmos-helper.socket` and `.service`) touches it. It does one thing:
+
+```
+-> {"operation":"containers.list"}
+<- {"containers":[{"id":"…","name":"web-1","image":"nginx:1","state":"running","status":"Up 2 hours",
+                   "ports":[{"ip":"0.0.0.0","private":80,"public":8080,"protocol":"tcp"}]}]}
+```
+
+- **Who:** the socket `/run/porthmos-helper.sock` is mode 0600 and owned by `porthmos-module-discovery`, and the helper checks the peer's user id from the kernel too. The Node and the other modules cannot reach it. The discovery module connects before it shuts itself in (`module::run_discovery`).
+- **What:** only that line. There are no arguments: another operation or any extra field is refused, the connection closes, and the refusal is written to `/var/lib/porthmos-helper/audit.jsonl` (rate limited like the Node's). Answered requests are not logged.
+- **How:** one fixed `GET /containers/json?all=true` on `/run/docker.sock`, at most 4 MiB and 5 seconds, one at a time. Labels, the environment and the command line are never read. If Docker is absent or answers badly the reply is `{"error":"helper.docker_unavailable"}`, never part of a list. Podman and other runtimes are not supported.
+- **Held by systemd:** root with no capabilities, no network, a read-only system, filtered system calls, and only its own program and `/usr/lib` executable. It never starts a program or a shell.
+
+`sudo scripts/helper-check.sh` checks this against a real Docker. CI runs it in the Debian and Ubuntu virtual machines.
 
 ## Install
 

@@ -4,14 +4,15 @@
 //! its socket and hands it over as stdin. `run` takes the Node's connection from it and then applies Landlock
 //! and seccomp, so the module speaks on stdin and stdout and can reach nothing else.
 //!
-//! No access can be granted beyond that yet. What is root-equivalent (Docker, packages, services) never is.
+//! No access can be granted beyond that yet. What is root-equivalent (Docker, packages, services) never is:
+//! the discovery module alone holds a connection to the helper, which lists containers and does nothing else.
 
 use std::{
     collections::BTreeMap,
     env, fs, io,
     os::{
         fd::AsFd,
-        unix::net::{UnixDatagram, UnixListener},
+        unix::net::{UnixDatagram, UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     time::Duration,
@@ -26,6 +27,8 @@ use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule,
 };
 use tokio::time::interval;
+
+use crate::helper;
 
 /// How often a module says it is alive. Well below `WatchdogSec` and the Node's `Limits::silence`.
 const BEAT: Duration = Duration::from_secs(1);
@@ -145,6 +148,26 @@ WantedBy=sockets.target
 ///
 /// shortcut: work that waits for ever without blocking still beats; its handler's time limit is for that.
 pub fn run<T>(work: impl Future<Output = T>) -> io::Result<T> {
+    enter(|| Ok(()), |()| work)
+}
+
+/// `run` for the discovery module, which may ask the helper (see `helper`) for Docker's containers: its
+/// connection is made first, as none can be made once shut in. The helper answers no other user.
+pub fn run_discovery<T, W: Future<Output = T>>(work: impl FnOnce(helper::Client) -> W) -> io::Result<T> {
+    let connect = || {
+        let stream = UnixStream::connect(helper::SOCKET)?;
+        stream.set_nonblocking(true)?;
+        Ok(stream)
+    };
+    // Only a socket that will not register with the runtime can fail here.
+    let client = |stream| tokio::net::UnixStream::from_std(stream).map(helper::Client::new);
+    enter(connect, |stream| async move { Ok(work(client(stream)?).await) }).and_then(|done| done)
+}
+
+/// Makes what `connect` makes while that is still allowed, then shuts in and does the work with it.
+fn enter<C, T, W: Future<Output = T>>(
+    connect: impl FnOnce() -> io::Result<C>, work: impl FnOnce(C) -> W,
+) -> io::Result<T> {
     let missing = |what| io::Error::other(format!("{what}: a module is started by its systemd unit"));
     let folder = env::var_os("STATE_DIRECTORY").map(PathBuf::from).filter(|path| path.is_absolute());
     let folder = folder.ok_or_else(|| missing("no STATE_DIRECTORY"))?;
@@ -159,6 +182,7 @@ pub fn run<T>(work: impl Future<Output = T>) -> io::Result<T> {
     nix::unistd::dup2_stdin(&node)?;
     nix::unistd::dup2_stdout(&node)?;
     drop(node);
+    let made = connect()?;
 
     env::set_current_dir(&folder)?;
     confine_files(&folder).map_err(io::Error::other)?;
@@ -166,7 +190,7 @@ pub fn run<T>(work: impl Future<Output = T>) -> io::Result<T> {
     systemd.send(b"READY=1")?;
 
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    Ok(runtime.block_on(beat(work, &systemd)))
+    Ok(runtime.block_on(async { beat(work(made), &systemd).await }))
 }
 
 async fn beat<T>(work: impl Future<Output = T>, systemd: &UnixDatagram) -> T {

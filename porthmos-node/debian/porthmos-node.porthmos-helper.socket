@@ -1,0 +1,13 @@
+[Unit]
+Description=Porthmos privileged helper socket
+
+[Socket]
+ListenStream=/run/porthmos-helper.sock
+# The discovery module, and nobody else; the helper checks the caller again.
+SocketUser=porthmos-module-discovery
+SocketGroup=porthmos-module-discovery
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
