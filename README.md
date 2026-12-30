@@ -47,7 +47,19 @@ It does not report **which process owns a socket**, which would need more than t
 
 A client reads a time range with `metrics` (the capability `metrics` in `hello`), and with a `step` in milliseconds one sample for each such stretch (rounded up to whole minutes, averaged as the minutes are), oldest first, one page per connection: a `next` in the answer is the `from` to ask with for the rest. Every account with a role can read it, and nothing can be changed over it. While the module is away the answer is `refused` with `node.metrics_unavailable`.
 
-The samples are in the module's folder, one file a day, only for itself to read. It keeps today and the 7 days before, and at most 64 MiB, dropping the oldest day first. The minute being read is lost when the module stops. It records only while the Node runs, does not scrape Prometheus, and records nothing about a container that is not running but its name and state.
+The samples are in the module's folder, one file a day, only for itself to read. It keeps today and the 7 days before, and at most 64 MiB, dropping the oldest day first. The minute being read is lost when the module stops. It records only while the Node runs, and records nothing about a container that is not running but its name and state.
+
+### Prometheus endpoints
+
+`porthmos-module-scrape` reads the Prometheus endpoints that the server's owner lists, on the server's own loopback addresses only, so that their figures are in the history too. It does nothing until there is a list: `/etc/porthmos-node/scrape.conf`, a file only root can write (mode 0644; one that others could have written is ignored). Nothing sent to the Node changes it. One endpoint a line, an IP address (not a name), port and path, then the metrics to keep:
+
+```
+# at most 8 endpoints
+127.0.0.1:9100/metrics node_load1 node_filesystem_avail_bytes
+[::1]:8080/metrics process_resident_memory_bytes
+```
+
+After a change: `sudo systemctl restart porthmos-module-scrape`. A line it does not take (any other address, no metric named) is said in its log. Endpoints are read every 30 seconds over plain HTTP, without authentication or redirects, at most 1 MiB and 5 seconds each. A sample keeps at most 32 series, in the list's order, each with its labels and its last value of the minute (never an average), and is marked `truncated` when some were left out. Keep the list short: each series is written every minute, within the history's 64 MiB.
 
 ## Supported systems
 
@@ -60,13 +72,14 @@ The Node needs Linux 6.12 or later with Landlock enabled, and refuses to start w
 
 ## Modules
 
-Each module (discovery and metrics) is a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
+Each module (discovery, metrics and scrape) is a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
 
 - **User and files:** its own system user, and one folder, `/var/lib/porthmos-modules/<name>`, closed to everyone else. It cannot read the Node's key, database or audit log, or another module's folder.
-- **Network:** none. Nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. The four questions the discovery module may put to the [privileged helper](#privileged-helper) grant none of them.
-- **Reading the host** (`Access::ReadHost`, only discovery): it may read `/proc`, `/sys/class/net` and `/sys/devices`, and shares the host's network namespace to see its interfaces and sockets. It still can open no socket, and does not see other users' processes. No other access can be declared yet.
+- **Network:** none, but for scrape's loopback. Nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. The four questions the discovery module may put to the [privileged helper](#privileged-helper) grant none of them.
+- **Reading the host** (`Access::ReadHost`, only discovery): it may read `/proc`, `/sys/class/net` and `/sys/devices`, and shares the host's network namespace to see its interfaces and sockets. It still can open no socket, and does not see other users' processes.
+- **Loopback** (`Access::Loopback`, only scrape): it shares the host's network namespace, and systemd has the kernel drop every packet between its processes and any address but loopback (`IPAddressDeny=any`, `IPAddressAllow=localhost`). By its own Landlock and seccomp it makes only TCP sockets (no UDP, raw or MPTCP), connects only to the ports in its list and never listens. It may turn a Unix socket it already has towards another local one, which the others may not. No other access can be declared yet.
 - **Limits:** 64 MiB of memory and no swap, 32 tasks, a quarter of one CPU.
-- **Itself:** at its start (`module::run`) it also applies Landlock and seccomp: it writes only its folder, reads and runs what is under `/usr`, reads what it declared, and can open no socket.
+- **Itself:** at its start (`module::run`) it also applies Landlock and seccomp: it writes only its folder, reads and runs what is under `/usr`, reads what it declared, and can open no socket (scrape: only those above).
 - **Restarts:** systemd restarts a module that fails, or whose watchdog stops for 10 seconds, after a pause that grows from 100 ms to 30 seconds.
 
 The Node connects to `/run/porthmos-modules/<name>.sock`, which only the `porthmos` user can, and that starts the module (`supervisor` in the library). It publishes `module.stopped` when it loses one.

@@ -4,9 +4,9 @@
 //! its socket and hands it over as stdin. `run` takes the Node's connection from it and then applies Landlock
 //! and seccomp, so the module speaks on stdin and stdout and can reach nothing else.
 //!
-//! The only further access that can be declared is `Access::ReadHost`. What is root-equivalent (Docker,
-//! packages, services) never is: the discovery module alone holds a connection to the helper, which only
-//! lists (containers, services, interface addresses) and changes nothing.
+//! The further accesses that can be declared are `Access::ReadHost` and `Access::Loopback`. What is
+//! root-equivalent (Docker, packages, services) never is: the discovery module alone holds a connection to the
+//! helper, which only lists (containers and what they use, services, interface addresses) and changes nothing.
 
 use std::{
     collections::BTreeMap,
@@ -20,8 +20,8 @@ use std::{
 };
 
 use landlock::{
-    ABI, Access as _, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreated,
-    RulesetCreatedAttr, RulesetError, Scope, path_beneath_rules,
+    ABI, Access as _, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, PathBeneath, PathFd, Ruleset, RulesetAttr,
+    RulesetCreated, RulesetCreatedAttr, RulesetError, Scope, path_beneath_rules,
 };
 use nix::libc;
 use seccompiler::{
@@ -42,6 +42,11 @@ pub enum Access {
     /// the host's network namespace to see them, and still can open no socket. Other users' processes stay
     /// hidden.
     ReadHost,
+    /// Opens TCP connections to the server's own loopback addresses, and nothing else on any network. It shares
+    /// the host's network namespace to reach them, and systemd has the kernel drop every packet to or from
+    /// another address (`IPAddressAllow=localhost`). It listens on nothing, has no UDP, and of TCP only the
+    /// ports it names at its start (`run_scrape`). Only scrape has it.
+    Loopback,
 }
 
 /// The files that declare one module, to be shipped in the package as they are.
@@ -68,8 +73,15 @@ pub fn units(name: &str, program: &str, access: Access) -> io::Result<Units> {
         return refuse("a module's program is a plain path under /usr");
     }
     let unit = format!("porthmos-module-{name}");
+    let (mut allowed, mut families) = ("", "AF_UNIX");
     let (network, home, hostname, processes) = match access {
         Access::Nothing => ("PrivateNetwork=yes\n", "yes", "yes", "ProcSubset=pid"),
+        Access::Loopback => {
+            (allowed, families) = ("IPAddressAllow=localhost\n", "AF_UNIX AF_INET AF_INET6");
+            let declared = "# Declared: the server's loopback addresses, in the host's network namespace. The kernel\n\
+                            # drops everything to or from any other address.\n";
+            (declared, "yes", "yes", "ProcSubset=pid")
+        }
         // Home is read-only rather than hidden so that its disk is still counted; Landlock keeps it unread.
         // A hostname of its own would not follow the server's.
         Access::ReadHost => (
@@ -116,7 +128,7 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes
 {network}IPAddressDeny=any
-RestrictAddressFamilies=AF_UNIX
+{allowed}RestrictAddressFamilies={families}
 ProtectSystem=strict
 ProtectHome={home}
 PrivateTmp=yes
@@ -169,7 +181,15 @@ WantedBy=sockets.target
 ///
 /// shortcut: work that waits for ever without blocking still beats; its handler's time limit is for that.
 pub fn run<T>(access: Access, work: impl Future<Output = T>) -> io::Result<T> {
-    enter(access, || Ok(()), |()| work)
+    enter(access, || Ok(((), Vec::new())), |()| work)
+}
+
+/// `run` for a module with `Access::Loopback`. `load` reads what it is to connect to while files outside its
+/// folder can still be read, and names the only TCP ports it may then reach.
+pub fn run_scrape<C, T, W: Future<Output = T>>(
+    load: impl FnOnce() -> io::Result<(C, Vec<u16>)>, work: impl FnOnce(C) -> W,
+) -> io::Result<T> {
+    enter(Access::Loopback, load, work)
 }
 
 /// `run` for the discovery module, which may ask the helper (see `helper`) what only root can read: its
@@ -178,16 +198,17 @@ pub fn run_discovery<T, W: Future<Output = T>>(work: impl FnOnce(helper::Client)
     let connect = || {
         let stream = UnixStream::connect(helper::SOCKET)?;
         stream.set_nonblocking(true)?;
-        Ok(stream)
+        Ok((stream, Vec::new()))
     };
     // Only a socket that will not register with the runtime can fail here.
     let client = |stream| tokio::net::UnixStream::from_std(stream).map(helper::Client::new);
     enter(Access::ReadHost, connect, |stream| async move { Ok(work(client(stream)?).await) }).and_then(|done| done)
 }
 
-/// Makes what `connect` makes while that is still allowed, then shuts in and does the work with it.
+/// Makes what `connect` makes while that is still allowed, then shuts in and does the work with it. The ports
+/// it gives are for `Access::Loopback`.
 fn enter<C, T, W: Future<Output = T>>(
-    access: Access, connect: impl FnOnce() -> io::Result<C>, work: impl FnOnce(C) -> W,
+    access: Access, connect: impl FnOnce() -> io::Result<(C, Vec<u16>)>, work: impl FnOnce(C) -> W,
 ) -> io::Result<T> {
     let missing = |what| io::Error::other(format!("{what}: a module is started by its systemd unit"));
     let folder = env::var_os("STATE_DIRECTORY").map(PathBuf::from).filter(|path| path.is_absolute());
@@ -203,11 +224,11 @@ fn enter<C, T, W: Future<Output = T>>(
     nix::unistd::dup2_stdin(&node)?;
     nix::unistd::dup2_stdout(&node)?;
     drop(node);
-    let made = connect()?;
+    let (made, ports) = connect()?;
 
     env::set_current_dir(&folder)?;
-    confine_files(&folder, access).map_err(io::Error::other)?;
-    confine_calls().map_err(io::Error::other)?;
+    confine_files(&folder, access, &ports).map_err(io::Error::other)?;
+    confine_calls(access).map_err(io::Error::other)?;
     systemd.send(b"READY=1")?;
 
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -237,7 +258,7 @@ async fn beat<T>(work: impl Future<Output = T>, systemd: &UnixDatagram) -> T {
 /// Fails where no module could be confined, so an older kernel is refused at start rather than sandboxed
 /// less. Asks the kernel what it can do, not its version, and restricts nothing.
 pub fn check_kernel() -> io::Result<()> {
-    rules().map(drop).map_err(|error| {
+    rules(Access::Loopback).map(drop).map_err(|error| {
         io::Error::other(format!(
             "porthmos-node needs Linux 6.12 or later with Landlock enabled, as in Debian 13 and Ubuntu 26.04: {error}"
         ))
@@ -248,16 +269,22 @@ pub fn check_kernel() -> io::Result<()> {
 const FILES: ABI = ABI::V3;
 
 /// A module reads and writes its own folder, reads and runs what is under `/usr`, and reads what it declared.
-fn confine_files(folder: &Path, access: Access) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn confine_files(folder: &Path, access: Access, ports: &[u16]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let read = AccessFs::ReadFile | AccessFs::ReadDir;
     let run = read | AccessFs::Execute;
     let own = AccessFs::from_all(FILES)
         & !(AccessFs::Execute | AccessFs::MakeSock | AccessFs::MakeFifo | AccessFs::MakeChar | AccessFs::MakeBlock);
     let host: &[&str] = match access {
-        Access::Nothing => &[],
+        Access::Nothing | Access::Loopback => &[],
         Access::ReadHost => &["/proc", "/sys/class/net", "/sys/devices"],
     };
-    rules()?
+    let mut rules = rules(access)?;
+    if access == Access::Loopback {
+        for port in ports {
+            rules = rules.add_rule(NetPort::new(*port, AccessNet::ConnectTcp))?;
+        }
+    }
+    rules
         .set_compatibility(CompatLevel::BestEffort)
         .add_rule(PathBeneath::new(PathFd::new(folder)?, own))?
         // These skip a path that is not there.
@@ -269,18 +296,22 @@ fn confine_files(folder: &Path, access: Access) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
-/// What every module is held to; a kernel that cannot do all of it gets an error.
-fn rules() -> Result<RulesetCreated, RulesetError> {
-    Ruleset::default()
+/// What a module is held to; a kernel that cannot do all of it gets an error.
+fn rules(access: Access) -> Result<RulesetCreated, RulesetError> {
+    let mut rules = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(AccessFs::from_all(FILES))?
         // A module signals neither the Node nor another module. This is what needs Linux 6.12.
-        .scope(Scope::Signal)?
-        .create()
+        .scope(Scope::Signal)?;
+    // The other modules can make no socket at all.
+    if access == Access::Loopback {
+        rules = rules.handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)?;
+    }
+    rules.create()
 }
 
 /// Refuses what Landlock does not cover.
-fn confine_calls() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn confine_calls(access: Access) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let refused = [
         // The network, and every local socket, the Node's included. io_uring can open one unseen.
         libc::SYS_socket,
@@ -311,6 +342,13 @@ fn confine_calls() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         466,
     ];
     let mut rules: BTreeMap<_, _> = refused.into_iter().map(|call| (call, Vec::new())).collect();
+    if access == Access::Loopback {
+        // It may make a TCP socket and connect it: any other kind, and listening, stay refused. The socket to
+        // systemd could now be turned towards another local one; Landlock and seccomp cannot tell them apart.
+        rules.remove(&libc::SYS_connect);
+        rules.insert(libc::SYS_listen, Vec::new());
+        rules.insert(libc::SYS_socket, all_but_tcp()?);
+    }
     // `sendto` with an address; without one it is `send`, to whoever the socket already talks to.
     let addressed = SeccompCondition::new(4, SeccompCmpArgLen::Qword, SeccompCmpOp::Ne, 0)?;
     rules.insert(libc::SYS_sendto, vec![SeccompRule::new(vec![addressed])?]);
@@ -323,4 +361,20 @@ fn confine_calls() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     .try_into()?;
     seccompiler::apply_filter(&filter)?;
     Ok(())
+}
+
+/// When to refuse `socket(family, type, protocol)`: unless it is an internet stream socket of TCP. MPTCP and
+/// SCTP are refused because Landlock's port rules do not cover them.
+fn all_but_tcp() -> Result<Vec<SeccompRule>, seccompiler::BackendError> {
+    let is = |argument, op, value: i32| SeccompCondition::new(argument, SeccompCmpArgLen::Dword, op, value as u64);
+    let not = |argument, value| is(argument, SeccompCmpOp::Ne, value);
+    let mut rules = vec![
+        SeccompRule::new(vec![not(0, libc::AF_INET)?, not(0, libc::AF_INET6)?])?,
+        SeccompRule::new(vec![not(2, 0)?, not(2, libc::IPPROTO_TCP)?])?,
+    ];
+    // The type's low bits; the rest are flags.
+    for kind in [libc::SOCK_DGRAM, libc::SOCK_RAW, libc::SOCK_RDM, libc::SOCK_SEQPACKET, libc::SOCK_DCCP] {
+        rules.push(SeccompRule::new(vec![is(1, SeccompCmpOp::MaskedEq(0xf), kind)?])?);
+    }
+    Ok(rules)
 }

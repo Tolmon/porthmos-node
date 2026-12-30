@@ -4,7 +4,7 @@ use std::{path::PathBuf, process::ExitCode};
 
 use porthmos_api::{
     discovery::decode_report,
-    metrics::{Message, decode, encode},
+    metrics::{Message, decode, decode_scrape, encode},
 };
 use porthmos_module_metrics::Recorder;
 use porthmos_node::{
@@ -32,6 +32,10 @@ fn main() -> ExitCode {
                         Err(error) => tracing::warn!("a report cannot be read: {}", error.code),
                     }
                 }
+                Told::Scraped(scrape) => match decode_scrape(&scrape) {
+                    Ok(scrape) => recorder.scraped(scrape),
+                    Err(error) => tracing::warn!("a scrape cannot be read: {}", error.code),
+                },
                 Told::Asked(id, question) => {
                     // An empty answer tells the Node there is none, without making it wait.
                     let answer = answer(&recorder, &question).unwrap_or_else(|why| {

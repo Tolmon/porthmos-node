@@ -1,0 +1,18 @@
+[package]
+name = "porthmos-module-scrape"
+description = "Reads the Prometheus endpoints the server's owner lists, on loopback only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+porthmos-api.workspace = true
+tokio = { workspace = true, features = ["time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["rt"] }

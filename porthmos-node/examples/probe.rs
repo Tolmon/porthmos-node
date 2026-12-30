@@ -6,7 +6,7 @@
 
 use std::{
     env, fs, io,
-    net::{TcpStream, UdpSocket},
+    net::{TcpListener, TcpStream, UdpSocket},
     os::unix::{
         fs::PermissionsExt,
         net::{UnixDatagram, UnixStream},
@@ -87,6 +87,27 @@ async fn probe() -> io::Result<()> {
     std::future::pending().await
 }
 
+/// What a module with `Access::Loopback` and the one port `PROBE_PORT` may and may not do, written as `attempts`.
+async fn loopback() -> io::Result<()> {
+    let port = |name| env::var(name).ok().and_then(|port| port.parse::<u16>().ok()).unwrap_or(0);
+    let path = |name| env::var_os(name).map(PathBuf::from).unwrap_or_default();
+    let tcp = |port| TcpStream::connect(("127.0.0.1", port)).is_ok();
+    let tried = [
+        ("connect to its port", tcp(port("PROBE_PORT"))),
+        ("connect to another port", tcp(port("PROBE_OTHER_PORT"))),
+        ("listen", TcpListener::bind("127.0.0.1:0").is_ok()),
+        ("open a UDP socket", UdpSocket::bind("127.0.0.1:0").is_ok()),
+        ("open a Unix socket", UnixDatagram::unbound().is_ok()),
+        ("connect to the Node's socket", UnixStream::connect(path("PROBE_SOCKET")).is_ok()),
+        ("read another module's file", fs::read(path("PROBE_OTHER").join("file")).is_ok()),
+    ];
+    let report: String = tried.iter().map(|(what, worked)| format!("{worked} {what}\n")).collect();
+    fs::write("report.part", report)?;
+    fs::rename("report.part", "report")?;
+    bus::publish("probe.done", "")?;
+    std::future::pending().await
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let done = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -96,6 +117,10 @@ fn main() -> ExitCode {
             fs::write("porthmos-module-probe.conf", units.sysusers)
         }),
         [] => module::run(module::Access::Nothing, probe()).and_then(|done| done),
+        ["loopback"] => {
+            let allowed = env::var("PROBE_PORT").ok().and_then(|port| port.parse().ok()).into_iter().collect();
+            module::run_scrape(|| Ok(((), allowed)), |()| loopback()).and_then(|done| done)
+        }
         _ => Err(io::Error::other("usage: probe [units <program>]")),
     };
     match done {
