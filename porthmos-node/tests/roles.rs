@@ -189,6 +189,42 @@ async fn an_operator_writes_and_the_log_names_them_and_the_role() {
 }
 
 #[tokio::test]
+async fn only_an_owner_writes_checks() {
+    let node = Node::new();
+    let (owner, operator) = (node.gate(Some(Role::Owner)), node.gate(Some(Role::Operator)));
+    let check = |id: &str, body: Value| {
+        let mut message = set(id, "web", body);
+        if let write::Message::SetItem { kind, .. } = &mut message {
+            *kind = ItemKind::Check;
+        }
+        message
+    };
+    let remove_check = |id: &str| {
+        let mut message = remove(id, "web");
+        if let write::Message::RemoveItem { kind, .. } = &mut message {
+            *kind = ItemKind::Check;
+        }
+        message
+    };
+    let body = json!({ "type": "tcp", "target": "127.0.0.1:5432" });
+    let changed = |id: &str, revision| write::Message::Changed { operation_id: id.into(), revision };
+    // The server command's validation.
+    assert_eq!(node.refused(&owner, bytes(&check("a", json!({})))).await, "node.control_invalid");
+    assert_eq!(node.write(&owner, &check("b", body.clone())).await, changed("b", 1));
+    // Not even the body that is there already.
+    for question in [check("c", body), remove_check("d")] {
+        assert_eq!(node.refused(&operator, bytes(&question)).await, "node.needs_owner");
+    }
+    let record = &node.records()[0];
+    assert_eq!((record.action.as_str(), record.outcome), ("node.control_remove", Outcome::Denied));
+    assert_eq!(record.payload["resource"], "check/web");
+    assert_eq!(node.write(&owner, &remove_check("e")).await, changed("e", 2));
+    let record = &node.records()[0];
+    assert_eq!((record.action.as_str(), record.outcome), ("node.control_remove", Outcome::Ok));
+    assert_eq!(record.payload["role"], "owner");
+}
+
+#[tokio::test]
 async fn only_an_owner_adds_changes_or_removes_routes() {
     let node = Node::new();
     let (owner, operator) = (node.gate(Some(Role::Owner)), node.gate(Some(Role::Operator)));

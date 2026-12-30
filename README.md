@@ -95,7 +95,7 @@ echo '{"type":"email","server":"smtp.example.com:587","from":"porthmos@example.c
 
 ## Checks
 
-`porthmos-module-checks` asks an address on a schedule and says when it stops answering. A check is an entry written on the server:
+`porthmos-module-checks` asks an address on a schedule and says when it stops answering. A check is an entry written on the server (or over the socket, see below):
 
 ```sh
 db=/var/lib/porthmos-node/node.db
@@ -110,7 +110,8 @@ sudo -u porthmos porthmos-node control $db remove check database
 - **Groups:** checks with the same `group` are told of as one: `check.failed` when the first of them fails, `check.recovered` when all pass again. A check without one is its own group, under its name. [Notifications](#notifications) sends both.
 - **Silence:** `"silence_until":"2026-12-31T06:00:00Z"` on a check. It runs and shows as before and causes no message; what still holds when the time passes is told then.
 - **State:** a client asks the Node `checks` for how each stands and why it last missed; the journal has each miss (`journalctl -u porthmos-module-checks`). It is kept, so a restart tells nothing again; a new target starts over. An event published while the Node is down is lost.
-- **Addresses:** any but link-local and multicast ones, so private and loopback ones can be checked. A target is stored as written, so put no password or token in one. Checks are written with `control` on the server only, not over the socket.
+- **Addresses:** any but link-local and multicast ones, so private and loopback ones can be checked. A target is stored as written, so put no password or token in one.
+- **Over the socket:** an owner, and no other role, may set and remove a check (`set_item` and `remove_item` of kind `check`), judged as by `control`: whoever writes one can have the server probe private addresses. Reading the control plane does not list checks.
 - A server cannot report its own death: check it from a second one.
 
 ## Supported systems
@@ -190,7 +191,7 @@ One Linux account per person. Its role is the groups root puts it in; SSH keys a
 | --- | --- | --- |
 | viewer | `porthmos` | read what the socket offers |
 | operator | `porthmos`, `porthmos-operator` | also set and remove desired state (but not [routes](#routes)) and server entries, and queue tasks |
-| owner | `porthmos`, `porthmos-owner` | all of that; also set and delete secrets, and send `request` |
+| owner | `porthmos`, `porthmos-owner` | all of that; also set and remove [checks](#checks), set and delete secrets, and send `request` |
 
 ```sh
 sudo usermod -aG porthmos,porthmos-operator anna
