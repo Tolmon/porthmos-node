@@ -189,6 +189,36 @@ async fn an_operator_writes_and_the_log_names_them_and_the_role() {
 }
 
 #[tokio::test]
+async fn only_an_owner_adds_changes_or_removes_routes() {
+    let node = Node::new();
+    let (owner, operator) = (node.gate(Some(Role::Owner)), node.gate(Some(Role::Operator)));
+    let routed =
+        |port, replicas| json!({ "routes": { "a.example.com": { "app": "web", "port": port } }, "replicas": replicas });
+    node.write(&owner, &set("a", "web", routed(8080, 1))).await;
+
+    for question in [
+        set("b", "new", routed(8081, 1)),
+        set("c", "new", json!({ "routes": {} })),
+        set("d", "web", routed(22, 1)),
+        set("e", "web", json!({ "replicas": 1 })),
+        remove("f", "web"),
+    ] {
+        assert_eq!(node.refused(&operator, bytes(&question)).await, "node.needs_owner");
+    }
+    let records = node.records();
+    let denied: Vec<_> = records.iter().filter(|record| record.outcome == Outcome::Denied).collect();
+    assert_eq!(denied.len(), 5);
+    assert_eq!(denied[0].payload["role"], "operator");
+    assert_eq!(denied[0].payload["code"], "node.needs_owner");
+
+    // The rest of an entry stays the operator's, its routes unchanged.
+    node.write(&operator, &set("g", "web", routed(8080, 2))).await;
+    node.write(&owner, &remove("h", "web")).await;
+    let changes: i64 = node.db.lock().unwrap().query_row("SELECT count(*) FROM change", [], |r| r.get(0)).unwrap();
+    assert_eq!(changes, 3);
+}
+
+#[tokio::test]
 async fn a_write_cannot_name_an_epoch() {
     let node = Node::new();
     let gate = node.gate(Some(Role::Owner));
