@@ -9,7 +9,7 @@ probe=$1
 sock=/run/porthmos-helper.sock
 audit=/var/lib/porthmos-helper/audit.jsonl
 unit=porthmos-module-discovery
-fail() { echo "FAILED: $*" >&2; journalctl -u porthmos-helper -u "$unit" --no-pager | tail -n 30 >&2; exit 1; }
+fail() { echo "FAILED: $*" >&2; journalctl -u porthmos-helper -u "$unit" -u netlink-check --no-pager | tail -n 30 >&2; exit 1; }
 as() { local user=$1; shift; setpriv --reuid="$user" --regid="$(id -g "$user")" --clear-groups "$@"; }
 
 # An image made of this machine's own `sleep`, so nothing is pulled.
@@ -124,7 +124,10 @@ sed -e 's/^ExecStart=.*/ExecStart=\/usr\/bin\/python3 \/usr\/local\/lib\/netlink
     -e 's/^ExecPaths=.*/ExecPaths=\/usr/' -e 's/^Restart=.*/Restart=no/' -e '/^Requires=/d' -e '/^After=/d' \
     /usr/lib/systemd/system/porthmos-helper.service >/etc/systemd/system/netlink-check.service
 cat >/usr/local/lib/netlink-check.py <<'END'
-import os, socket, struct
+import os, socket, struct, sys
+# What it finds goes back on the connection that started it: the journal is late, and searching it by time is fragile.
+with socket.socket(fileno=3) as listener:
+    sys.stdout = listener.accept()[0].makefile("w")
 try:
     socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
     print("MADE a netlink socket")
@@ -147,18 +150,12 @@ else:
     write("a new route", 24, 0x600, struct.pack("=BBBBBBBBI", socket.AF_INET, 32, 0, 0, 254, 3, 253, 1, 0)
           + attribute(1, bytes([10, 9, 9, 8])) + attribute(4, struct.pack("=I", 1)))
     write("the loopback set down", 16, 0, struct.pack("=BxHiII", 0, 0, 1, 0, 1))
-with socket.socket(fileno=3) as listener:
-    listener.accept()[0].sendall(b"done\n")
 END
 # `try`: runs it once, and gives what it said.
 try() {
-    local since
     systemctl daemon-reload
-    since=$(date '+%Y-%m-%d %H:%M:%S.%6N')
     systemctl start netlink-check.socket
-    python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.settimeout(20); s.connect("/run/netlink-check.sock"); s.recv(9)'
-    sleep 1
-    journalctl -u netlink-check -o cat --no-pager --since "$since"
+    python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.settimeout(20); s.connect("/run/netlink-check.sock"); print(s.makefile().read(), end="")'
     systemctl stop netlink-check.socket netlink-check.service
 }
 said=$(try)
