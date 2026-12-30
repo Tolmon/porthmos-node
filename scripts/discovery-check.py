@@ -97,13 +97,17 @@ def virtualization():
 
 
 # A minute passes before Docker is asked again, so longer than that. Services come and go (our own session's
-# among them), so wait for a report that agrees with the server read just before or after it.
+# among them), so wait for a report that agrees with the server read just before or after it. That reading is
+# kept: systemd-timedated, started on demand, can be gone by the next one.
 for _ in range(150):
-    before = normal(services())
+    want = normal(services())
     report = ask(sys.argv[1])
     if (report and report["at"] > since and "percent" in report["cpu"] and listed(report) == names
-            and "services" in report and reported(report) in (before, normal(services()))):
-        break
+            and "services" in report):
+        if reported(report) != want:
+            want = normal(services())
+        if reported(report) == want:
+            break
     time.sleep(1)
 print(json.dumps(report, indent=1))
 print(len(report.get("services", [])), "services,", len(json.dumps(report, separators=(",", ":"))), "bytes")
@@ -123,7 +127,7 @@ assert mine == {d["mount"] for d in report["disks"]}, (mine, report["disks"])
 assert {i["name"] for i in report["interfaces"]} == set(os.listdir("/sys/class/net"))
 assert all("mac" in i and "mtu" in i for i in report["interfaces"])
 assert report["virtualization"] == virtualization(), (report["virtualization"], virtualization())
-got, want = reported(report), normal(services())
+got = reported(report)
 differs = {name: (got.get(name), want.get(name)) for name in got.keys() | want.keys() if got.get(name) != want.get(name)}
 assert not differs, differs
 here = addresses()
