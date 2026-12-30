@@ -132,6 +132,23 @@ async fn reads_the_manifest_again_only_when_asked_and_keeps_the_last_good_one() 
 }
 
 #[tokio::test]
+async fn a_fetch_that_twice_never_ended_is_given_up() {
+    let server = Server::new();
+    let marker = server.fetcher.folder.join("tried-shop");
+    // As left by a module that was killed during its second try.
+    fs::write(&marker, format!("{} 2", digest(&server.named(0)))).unwrap();
+    server.apply(vec![server.named(0)]).await;
+    assert_eq!(*server.told.lock().unwrap(), ["repo.failed shop"]);
+    assert!(!server.dir.path().join("arguments").exists(), "nothing is fetched");
+
+    // One try that never ended is tried once more, and `check` starts over.
+    fs::write(&marker, format!("{} 1", digest(&server.named(0)))).unwrap();
+    server.apply(vec![server.named(0)]).await;
+    server.apply(vec![server.named(1)]).await;
+    assert_eq!(server.told.lock().unwrap()[1..], ["repo.read shop", "repo.read shop"]);
+}
+
+#[tokio::test]
 async fn refuses_what_is_not_a_plain_small_manifest() {
     let server = Server::new();
     let code = async |check| server.fetcher.fetch(&server.named(check)).await;

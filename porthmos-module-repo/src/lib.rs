@@ -44,10 +44,20 @@ async fn apply(fetcher: &Fetcher, config: &Config, publish: &Publish) {
         }
         let marker = fetcher.folder.join(format!("tried-{}", named.name));
         let entry = digest(named);
-        if fs::read_to_string(&marker).ok().as_deref() == Some(&entry) {
+        let noted = fs::read_to_string(&marker).unwrap_or_default();
+        if noted == entry {
             continue;
         }
-        match fetcher.fetch(named).await {
+        // Noted before the fetch too: one that takes the module with it (the memory limit, the watchdog) must not
+        // be repeated for ever, nor keep the others waiting.
+        let started = noted.strip_prefix(&entry).and_then(|count| count.trim().parse().ok()).unwrap_or(0);
+        let fetched = if started < ATTEMPTS {
+            note(&marker, &format!("{entry} {}", started + 1));
+            fetcher.fetch(named).await
+        } else {
+            Err("repo.interrupted")
+        };
+        match fetched {
             Ok(commit) => {
                 tracing::info!("repo {}: read commit {commit}", named.name);
                 publish("repo.read", &named.name);
@@ -58,9 +68,13 @@ async fn apply(fetcher: &Fetcher, config: &Config, publish: &Publish) {
             }
         }
         // After a failure too: the next try is for whoever raises `check`.
-        if let Err(error) = fs::write(marker, entry) {
-            tracing::warn!("cannot note a fetch: {}", error.kind());
-        }
+        note(&marker, &entry);
+    }
+}
+
+fn note(marker: &Path, text: &str) {
+    if let Err(error) = fs::write(marker, text) {
+        tracing::warn!("cannot note a fetch: {}", error.kind());
     }
 }
 
@@ -88,6 +102,8 @@ fn forget_removed(fetcher: &Fetcher, config: &Config) {
 }
 
 const CHECKOUTS: &str = "checkout";
+/// How often one fetch is started before it is given up, as it never ended.
+const ATTEMPTS: u32 = 2;
 
 #[cfg(test)]
 mod tests;
