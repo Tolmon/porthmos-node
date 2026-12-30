@@ -120,11 +120,11 @@ async fn listen(from: OwnedReadHalf, name: &str, silence: Duration, bus: &Bus, a
         if let Some(report) = line.strip_prefix(bus::REPORT) {
             let report = report.trim_ascii_end();
             // Metrics records what the others read, and reads nothing itself.
-            match name {
+            let _ = match name {
                 DISCOVERY => bus.tell(METRICS, bus::REPORT, report),
                 SCRAPE => bus.tell(METRICS, bus::SCRAPED, report),
-                _ => {}
-            }
+                _ => false,
+            };
             bus.set_report(name, Some(report.to_vec()));
             continue;
         }
