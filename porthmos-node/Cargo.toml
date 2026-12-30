@@ -14,6 +14,7 @@ porthmos-audit.workspace = true
 chrono.workspace = true
 porthmos-manifest.workspace = true
 porthmos-module-discovery = { path = "../porthmos-module-discovery" }
+porthmos-monitor.workspace = true
 porthmos-error.workspace = true
 porthmos-log.workspace = true
 porthmos-ops.workspace = true
@@ -40,7 +41,7 @@ maintainer = "Giannis Smyrnis <Tolmon@users.noreply.github.com>"
 copyright = "2026 Smyrnis Giannis"
 license-file = ["../LICENSE", "0"]
 section = "admin"
-depends = "$auto, systemd"
+depends = "$auto, systemd, default-dbus-system-bus | dbus-system-bus"
 maintainer-scripts = "debian/"
 systemd-units = [
     { enable = true },

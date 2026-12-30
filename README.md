@@ -37,9 +37,9 @@ The running Node runs queued tasks one at a time, whether or not a client is con
 
 ## Discovery
 
-`porthmos-module-discovery` reads the server every 5 seconds with the same scripts and parser the desktop uses over SSH ([`porthmos-monitor`](https://github.com/Tolmon/porthmos-monitor)). A client reads the newest report with `discovery` (the capability `discovery` in `hello`): OS, kernel, uptime, CPU, load, memory, disks, network interfaces, listening sockets, and Docker's containers as the [privileged helper](#privileged-helper) lists them. Everyone who can open the socket can read it.
+`porthmos-module-discovery` reads the server every 5 seconds with the same scripts and parser the desktop uses over SSH ([`porthmos-monitor`](https://github.com/Tolmon/porthmos-monitor)). A client reads the newest report with `discovery` (the capability `discovery` in `hello`): OS, kernel, uptime, CPU, load, memory, disks, network interfaces, listening sockets, and, as the [privileged helper](#privileged-helper) lists them, interface addresses, systemd's services (merged by the desktop's parser) and Docker's containers. Everyone who can open the socket can read it.
 
-It does not report what an unprivileged user with no sockets cannot read: **services, interface addresses, or which process owns a socket**. Established connections and processes are left out too. A report holds at most 64 disks, 64 interfaces, 256 listening sockets and 256 containers, and says so when some were left out. Without a Docker to ask, the report has no container list, names `containers` in `problems`, and Docker is asked again a minute later. If the module loses the helper it ends, and systemd starts it again.
+It does not report **which process owns a socket**, which would need more than these requests. Established connections and processes are left out too. A report holds at most 64 disks, 64 interfaces (64 addresses each), 256 listening sockets, 256 containers and 2000 services, and must fit in one message of 64 KiB: if it does not, services that are not running (`inactive`) go first, then half of the sockets, containers or services at a time, and `truncated` is set. What the helper cannot list is named in `problems` (`containers`, `services` or `addresses`) and asked for again a minute later. If the module loses the helper it ends, and systemd starts it again.
 
 ## Supported systems
 
@@ -55,7 +55,7 @@ The Node needs Linux 6.12 or later with Landlock enabled, and refuses to start w
 Each module (so far only discovery) is a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
 
 - **User and files:** its own system user, and one folder, `/var/lib/porthmos-modules/<name>`, closed to everyone else. It cannot read the Node's key, database or audit log, or another module's folder.
-- **Network:** none. Nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. The one question the discovery module may put to the [privileged helper](#privileged-helper) grants none of them.
+- **Network:** none. Nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. The three questions the discovery module may put to the [privileged helper](#privileged-helper) grant none of them.
 - **Reading the host** (`Access::ReadHost`, only discovery): it may read `/proc`, `/sys/class/net` and `/sys/devices`, and shares the host's network namespace to see its interfaces and sockets. It still can open no socket, and does not see other users' processes. No other access can be declared yet.
 - **Limits:** 64 MiB of memory and no swap, 32 tasks, a quarter of one CPU.
 - **Itself:** at its start (`module::run`) it also applies Landlock and seccomp: it writes only its folder, reads and runs what is under `/usr`, reads what it declared, and can open no socket.
@@ -73,20 +73,28 @@ To add one: its crate, a `src/bin/porthmos-module-<name>.rs` in `porthmos-node` 
 
 ## Privileged helper
 
-Docker's socket is as good as root, so only a small helper of its own (`porthmos-node helper`, units `porthmos-helper.socket` and `.service`) touches it. It does one thing:
+Docker's socket is as good as root, so only a small helper of its own (`porthmos-node helper`, units `porthmos-helper.socket` and `.service`) touches it. It answers three questions:
 
 ```
 -> {"operation":"containers.list"}
 <- {"containers":[{"id":"…","name":"web-1","image":"nginx:1","state":"running","status":"Up 2 hours",
                    "ports":[{"ip":"0.0.0.0","private":80,"public":8080,"protocol":"tcp"}]}]}
+-> {"operation":"services.list"}
+<- {"services":{"units":[{"name":"ssh.service","load":"loaded","active":"active","sub":"running","description":"…"}],
+                "files":[{"name":"ssh.service","state":"enabled"}]}}
+-> {"operation":"interfaces.list"}
+<- {"addresses":[{"index":2,"address":"10.0.0.2","prefix":24}]}
 ```
 
 - **Who:** the socket `/run/porthmos-helper.sock` is mode 0600 and owned by `porthmos-module-discovery`, and the helper checks the peer's user id from the kernel too. The Node and the other modules cannot reach it. The discovery module connects before it shuts itself in (`module::run_discovery`).
-- **What:** only that line. There are no arguments: another operation or any extra field is refused, the connection closes, and the refusal is written to `/var/lib/porthmos-helper/audit.jsonl` (rate limited like the Node's). Answered requests are not logged.
-- **How:** one fixed `GET /containers/json?all=true` on `/run/docker.sock`, at most 4 MiB and 5 seconds, one at a time. Labels, the environment and the command line are never read. If Docker is absent or answers badly the reply is `{"error":"helper.docker_unavailable"}`, never part of a list. Podman and other runtimes are not supported.
-- **Held by systemd:** root with no capabilities, no network, a read-only system, filtered system calls, and only its own program and `/usr/lib` executable. It never starts a program or a shell.
+- **What:** only those three lines. There are no arguments: another operation or any extra field is refused, the connection closes, and the refusal is written to `/var/lib/porthmos-helper/audit.jsonl` (rate limited like the Node's). Answered requests are not logged.
+- **Containers:** one fixed `GET /containers/json?all=true` on `/run/docker.sock`. Labels, the environment and the command line are never read. Podman and other runtimes are not supported.
+- **Services:** `ListUnits` and `ListUnitFiles` on systemd over `/run/dbus/system_bus_socket`, spoken by the helper itself: `systemctl` is not run.
+- **Addresses:** one `RTM_GETADDR` dump on a netlink route socket that systemd makes in the host's network namespace and passes in (`ListenNetlink=route`). The helper stays in a network of its own and cannot make such a socket; with no capability it can change nothing over this one. It could still use it to read the host's links, addresses and routes, or to listen for their changes.
+- **Limits:** each answer within 4 MiB and 5 seconds, one at a time. What cannot be had is answered `{"error":"helper.docker_unavailable"}` (or `services_`, `interfaces_`), never part of a list.
+- **Held by systemd:** root with no capabilities, no network but that one socket, a read-only system, filtered system calls, and only its own program and `/usr/lib` executable. It never starts a program or a shell.
 
-`sudo scripts/helper-check.sh` checks this against a real Docker. CI runs it in the Debian and Ubuntu virtual machines.
+`sudo scripts/helper-check.sh` checks this against a real Docker and systemd. CI runs it in the Debian and Ubuntu virtual machines.
 
 ## Install
 
