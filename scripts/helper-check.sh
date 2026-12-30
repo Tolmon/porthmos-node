@@ -86,7 +86,8 @@ tmp=$(mktemp -d)
 install -m 644 "$tmp/$unit.service" "$tmp/$unit.socket" /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now "$unit.socket"
-as porthmos python3 -c 'import socket, time; s = socket.socket(socket.AF_UNIX); s.connect("/run/porthmos-modules/discovery.sock"); time.sleep(600)' &
+# Not through `as`: `$!` would be the function's subshell, and killing it would leave the sleeper.
+setpriv --reuid=porthmos --regid=porthmos --clear-groups python3 -c 'import socket, time; s = socket.socket(socket.AF_UNIX); s.connect("/run/porthmos-modules/discovery.sock"); time.sleep(600)' &
 hold=$!
 trap 'kill $hold 2>/dev/null || true' EXIT
 report=/var/lib/porthmos-modules/discovery/containers
