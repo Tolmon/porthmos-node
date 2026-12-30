@@ -45,7 +45,7 @@ It does not report **which process owns a socket**, which would need more than t
 
 `porthmos-module-metrics` records one sample a minute of what [discovery](#discovery) reads: CPU and each interface's traffic averaged over the minute; load, memory, disks and each container's name and state as last read. It reads nothing from the server itself (the Node passes it discovery's reports) and has no access of its own. Loopback and `veth` interfaces are left out; a sample holds at most 16 disks, 16 interfaces and 64 containers, the running ones first, and says so when some were left out.
 
-A client reads a time range with `metrics` (the capability `metrics` in `hello`), oldest first, one page per connection: a `next` in the answer is the `from` to ask with for the rest. Every account with a role can read it, and nothing can be changed over it. While the module is away the answer is `refused` with `node.metrics_unavailable`.
+A client reads a time range with `metrics` (the capability `metrics` in `hello`), and with a `step` in milliseconds one sample for each such stretch (rounded up to whole minutes, averaged as the minutes are), oldest first, one page per connection: a `next` in the answer is the `from` to ask with for the rest. Every account with a role can read it, and nothing can be changed over it. While the module is away the answer is `refused` with `node.metrics_unavailable`.
 
 The samples are in the module's folder, one file a day, only for itself to read. It keeps today and the 7 days before, and at most 64 MiB, dropping the oldest day first. The minute being read is lost when the module stops. It records only while the Node runs, does not scrape Prometheus, and has no figures of a container's CPU or memory.
 

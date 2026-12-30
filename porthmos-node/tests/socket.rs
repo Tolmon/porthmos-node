@@ -648,7 +648,7 @@ async fn metrics_gets_what_discovery_reads_and_answers_through_the_node() {
     let served = served();
     let name = me();
     let ask = async |user: &str| {
-        let question = metrics::Message::Metrics { subject: Subject::user(user), from: 1, to: 2 };
+        let question = metrics::Message::Metrics { subject: Subject::user(user), from: 1, to: 2, step: None };
         let mut lines = line(&Message::Hello(Hello::new("porthmos 0.1.0")));
         lines.extend([metrics::encode(&question).unwrap(), b"\n".to_vec()].concat());
         let mut peer = UnixStream::connect(served.dir.path().join("node.sock")).await.unwrap();

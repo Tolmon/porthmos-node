@@ -28,8 +28,6 @@ pub const MAX_BYTES: u64 = 64 << 20;
 const DAY_MS: u64 = 86_400_000;
 /// Room for the samples of a page, and so the longest one, leaving the rest of the message for its frame.
 const PAGE_BYTES: usize = MAX_MESSAGE_BYTES - 1024;
-/// The most readings averaged into one sample.
-const MAX_READINGS: usize = 60;
 
 pub struct Recorder {
     folder: PathBuf,
@@ -38,11 +36,70 @@ pub struct Recorder {
     open: Option<Open>,
 }
 
+/// Readings, or samples, being averaged into one.
 struct Open {
-    /// As the last report said; `cpu_percent` and `interfaces` are made when it is written.
+    /// As the last one said, but for `at`, the stretch's start; `cpu_percent` and `interfaces` are made at the end.
     sample: Sample,
-    cpu: Vec<f32>,
-    interfaces: Vec<Traffic>,
+    cpu: Mean,
+    interfaces: Vec<(String, Mean, Mean)>,
+}
+
+#[derive(Default)]
+struct Mean {
+    sum: f64,
+    count: u32,
+}
+
+impl Mean {
+    fn add(&mut self, value: Option<f64>) {
+        if let Some(value) = value {
+            self.sum += value;
+            self.count += 1;
+        }
+    }
+
+    fn get(&self) -> Option<f64> {
+        (self.count > 0).then(|| self.sum / f64::from(self.count))
+    }
+}
+
+impl Open {
+    fn new(at: u64) -> Self {
+        Self { sample: Sample { at, ..Sample::default() }, cpu: Mean::default(), interfaces: Vec::new() }
+    }
+
+    fn add(&mut self, mut next: Sample) {
+        next.at = self.sample.at;
+        next.truncated |= self.sample.truncated;
+        self.cpu.add(next.cpu_percent.take().map(f64::from));
+        for interface in std::mem::take(&mut next.interfaces) {
+            let found = self.interfaces.iter().position(|(name, ..)| *name == interface.name);
+            let index = match found {
+                Some(index) => index,
+                None if self.interfaces.len() < MAX_SAMPLE_INTERFACES => {
+                    self.interfaces.push((interface.name, Mean::default(), Mean::default()));
+                    self.interfaces.len() - 1
+                }
+                None => {
+                    next.truncated = true;
+                    continue;
+                }
+            };
+            let (_, rx, tx) = &mut self.interfaces[index];
+            rx.add(interface.rx_per_second.map(|rate| rate as f64));
+            tx.add(interface.tx_per_second.map(|rate| rate as f64));
+        }
+        self.sample = next;
+    }
+
+    fn finish(self) -> Sample {
+        let interfaces = self.interfaces.into_iter().map(|(name, rx, tx)| Traffic {
+            name,
+            rx_per_second: rx.get().map(|rate| rate as u64),
+            tx_per_second: tx.get().map(|rate| rate as u64),
+        });
+        Sample { cpu_percent: self.cpu.get().map(|cpu| cpu as f32), interfaces: interfaces.collect(), ..self.sample }
+    }
 }
 
 impl Recorder {
@@ -54,36 +111,12 @@ impl Recorder {
     pub fn record(&mut self, now: u64, report: &Report) -> io::Result<()> {
         let at = now - now % RESOLUTION_MS;
         let done = self.open.take_if(|open| open.sample.at != at);
-        let open = self.open.get_or_insert_with(|| Open { sample: Sample::default(), cpu: vec![], interfaces: vec![] });
-        let (sample, truncated) = latest(at, report);
-        open.sample = Sample { truncated: truncated || open.sample.truncated, ..sample };
-        if open.cpu.len() < MAX_READINGS {
-            open.cpu.extend(report.cpu.as_ref().and_then(|cpu| cpu.percent));
-        }
-        // Loopback says nothing, and containers' interfaces come and go with them.
-        let real = report.interfaces.iter().filter(|i| i.name != "lo" && !i.name.starts_with("veth"));
-        for interface in real {
-            if open.interfaces.len() < MAX_SAMPLE_INTERFACES * MAX_READINGS {
-                open.interfaces.push(Traffic {
-                    name: interface.name.clone(),
-                    rx_per_second: interface.rx_per_second,
-                    tx_per_second: interface.tx_per_second,
-                });
-            }
-        }
-        done.map_or(Ok(()), |done| self.write(finish(done)))
+        self.open.get_or_insert_with(|| Open::new(at)).add(reading(at, report));
+        done.map_or(Ok(()), |done| self.write(done.finish()))
     }
 
     fn write(&self, mut sample: Sample) -> io::Result<()> {
-        let mut line = serde_json::to_vec(&sample)?;
-        while line.len() >= PAGE_BYTES {
-            let Some(containers) = sample.containers.as_mut().filter(|all| !all.is_empty()) else {
-                return Err(io::Error::other("a sample is too long to keep"));
-            };
-            containers.truncate(containers.len() / 2);
-            sample.truncated = true;
-            line = serde_json::to_vec(&sample)?;
-        }
+        let mut line = fit(&mut sample)?;
         line.push(b'\n');
         let today = sample.at / DAY_MS;
         let mut file = OpenOptions::new().create(true).append(true).read(true).open(self.file(today))?;
@@ -141,38 +174,75 @@ impl Recorder {
         Ok(days)
     }
 
-    /// The `metrics_page` of the samples from `from` to `to`. Samples written after the clock was set back are
-    /// left out until it has passed the ones before them.
-    pub fn page(&self, from: u64, to: u64) -> io::Result<Message> {
-        let (mut samples, mut bytes): (Vec<Sample>, usize) = (Vec::new(), 0);
+    /// The `metrics_page` of the samples from `from` to `to`, averaged over stretches of `step` milliseconds if
+    /// one is asked for, rounded up to whole minutes. Samples written after the clock was set back are left out
+    /// until it has passed the ones before them.
+    pub fn page(&self, from: u64, to: u64, step: Option<u64>) -> io::Result<Message> {
+        // As narrow as this, every sample is a stretch of its own.
+        let width = step.map_or(1, |step| step.div_ceil(RESOLUTION_MS).max(1).saturating_mul(RESOLUTION_MS));
+        let mut page = Page { samples: Vec::new(), bytes: 0 };
+        let (mut open, mut last): (Option<Open>, Option<u64>) = (None, None);
         for (day, _) in self.days()? {
             if day < from / DAY_MS || day > to / DAY_MS {
                 continue;
             }
             for line in lines(&self.file(day))? {
-                let line = line?;
-                let Ok(sample) = serde_json::from_slice::<Sample>(&line) else { continue };
-                let past = samples.last().is_some_and(|last| sample.at <= last.at);
-                if sample.at < from || sample.at > to || past {
+                let Ok(sample) = serde_json::from_slice::<Sample>(&line?) else { continue };
+                if sample.at < from || sample.at > to || last.is_some_and(|last| sample.at <= last) {
                     continue;
                 }
-                bytes += line.len() + 1;
-                if samples.len() == MAX_SAMPLES || bytes > PAGE_BYTES {
-                    return Ok(Message::MetricsPage { next: Some(sample.at), samples });
+                last = Some(sample.at);
+                let at = sample.at - sample.at % width;
+                if let Some(done) = open.take_if(|open| open.sample.at != at)
+                    && let Some(next) = page.push(done.finish())?
+                {
+                    return Ok(Message::MetricsPage { samples: page.samples, next: Some(next) });
                 }
-                samples.push(sample);
+                open.get_or_insert_with(|| Open::new(at)).add(sample);
             }
         }
-        Ok(Message::MetricsPage { samples, next: None })
+        let next = open.map(|open| page.push(open.finish())).transpose()?.flatten();
+        Ok(Message::MetricsPage { samples: page.samples, next })
     }
+}
+
+struct Page {
+    samples: Vec<Sample>,
+    bytes: usize,
+}
+
+impl Page {
+    /// Adds `sample`, or gives its `at` back as the cursor when there is no room.
+    fn push(&mut self, mut sample: Sample) -> io::Result<Option<u64>> {
+        self.bytes += fit(&mut sample)?.len() + 1;
+        if self.samples.len() == MAX_SAMPLES || self.bytes > PAGE_BYTES {
+            return Ok(Some(sample.at));
+        }
+        self.samples.push(sample);
+        Ok(None)
+    }
+}
+
+/// The sample as written, with containers left out until a page can hold it.
+fn fit(sample: &mut Sample) -> io::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(sample)?;
+    while line.len() >= PAGE_BYTES {
+        let Some(containers) = sample.containers.as_mut().filter(|all| !all.is_empty()) else {
+            return Err(io::Error::other("a sample is too long to keep"));
+        };
+        containers.truncate(containers.len() / 2);
+        sample.truncated = true;
+        line = serde_json::to_vec(sample)?;
+    }
+    Ok(line)
 }
 
 fn lines(file: &Path) -> io::Result<io::Split<BufReader<File>>> {
     Ok(BufReader::new(File::open(file)?).split(b'\n'))
 }
 
-/// What a report says of the things that are not averaged, and whether some did not fit.
-fn latest(at: u64, report: &Report) -> (Sample, bool) {
+/// A report as a sample of its own.
+fn reading(at: u64, report: &Report) -> Sample {
     let mut disks = report.disks.clone();
     let mut truncated = disks.len() > MAX_SAMPLE_DISKS;
     disks.truncate(MAX_SAMPLE_DISKS);
@@ -185,38 +255,16 @@ fn latest(at: u64, report: &Report) -> (Sample, bool) {
         all.truncate(MAX_SAMPLE_CONTAINERS);
         all
     });
-    let load = report.load.map(|load| load.one);
-    (Sample { at, load, memory: report.memory, disks, containers, ..Sample::default() }, truncated)
-}
-
-/// The sample of a stretch: its averages filled in.
-fn finish(open: Open) -> Sample {
-    let Open { mut sample, cpu, interfaces } = open;
-    sample.cpu_percent = (!cpu.is_empty()).then(|| cpu.iter().sum::<f32>() / cpu.len() as f32);
-    let average = |rates: Vec<u64>| {
-        let sum: u128 = rates.iter().map(|rate| u128::from(*rate)).sum();
-        (!rates.is_empty()).then(|| (sum / rates.len() as u128) as u64)
-    };
-    let mut names: Vec<&str> = Vec::new();
-    for interface in &interfaces {
-        if !names.contains(&interface.name.as_str()) {
-            names.push(&interface.name);
-        }
-    }
-    sample.truncated |= names.len() > MAX_SAMPLE_INTERFACES;
-    sample.interfaces = names
-        .into_iter()
-        .take(MAX_SAMPLE_INTERFACES)
-        .map(|name| {
-            let of = || interfaces.iter().filter(|i| i.name == name);
-            Traffic {
-                name: name.to_owned(),
-                rx_per_second: average(of().filter_map(|i| i.rx_per_second).collect()),
-                tx_per_second: average(of().filter_map(|i| i.tx_per_second).collect()),
-            }
-        })
+    // Loopback says nothing, and containers' interfaces come and go with them.
+    let interfaces = report
+        .interfaces
+        .iter()
+        .filter(|i| i.name != "lo" && !i.name.starts_with("veth"))
+        .map(|i| Traffic { name: i.name.clone(), rx_per_second: i.rx_per_second, tx_per_second: i.tx_per_second })
         .collect();
-    sample
+    let cpu_percent = report.cpu.as_ref().and_then(|cpu| cpu.percent);
+    let load = report.load.map(|load| load.one);
+    Sample { at, cpu_percent, load, memory: report.memory, disks, interfaces, containers, truncated }
 }
 
 #[cfg(test)]
@@ -253,7 +301,11 @@ mod tests {
     }
 
     fn read(recorder: &Recorder, from: u64, to: u64) -> (Vec<Sample>, Option<u64>) {
-        let page = recorder.page(from, to).unwrap();
+        read_by(recorder, from, to, None)
+    }
+
+    fn read_by(recorder: &Recorder, from: u64, to: u64, step: Option<u64>) -> (Vec<Sample>, Option<u64>) {
+        let page = recorder.page(from, to, step).unwrap();
         // It goes on the wire as it is.
         assert_eq!(decode(&encode(&page).unwrap()).unwrap(), page);
         let Message::MetricsPage { samples, next } = page else { panic!("{page:?}") };
@@ -302,6 +354,29 @@ mod tests {
         }
         // Minute 1400 was still open at the restart.
         assert_eq!(seen, (1..1_400).chain([1_401]).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_step_averages_the_samples_of_each_stretch() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut recorder = Recorder::new(folder.path().into());
+        for minute in 0..=1_200_u16 {
+            let report = report(f32::from(minute % 2) * 10.0, u64::from(minute % 2) * 100);
+            recorder.record(NOW + u64::from(minute) * RESOLUTION_MS, &report).unwrap();
+        }
+        // Two minutes, however the step is short of them; the stretches are whole multiples of it.
+        let (samples, next) = read_by(&recorder, NOW + RESOLUTION_MS, u64::MAX, Some(RESOLUTION_MS + 1));
+        assert_eq!((samples[0].at, samples[0].cpu_percent), (NOW, Some(10.0)));
+        assert_eq!((samples[1].at, samples[1].cpu_percent), (NOW + 2 * RESOLUTION_MS, Some(5.0)));
+        assert_eq!(samples[1].interfaces[0].rx_per_second, Some(50));
+        // Past a page, the cursor carries on at the next stretch.
+        let next = next.unwrap();
+        assert_eq!(next, samples.last().unwrap().at + 2 * RESOLUTION_MS);
+        let (rest, _) = read_by(&recorder, next, u64::MAX, Some(2 * RESOLUTION_MS));
+        assert_eq!(rest[0].at, next);
+        // One stretch for all of it.
+        let (all, next) = read_by(&recorder, 0, u64::MAX, Some(u64::MAX));
+        assert_eq!((all.len(), all[0].cpu_percent, next), (1, Some(5.0), None));
     }
 
     #[test]
