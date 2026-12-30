@@ -88,6 +88,9 @@ if [ "$expect" = supported ]; then
     }
     echo "== the discovery module reports the server, and that there is no Docker to ask"
     discovered
+    echo "== and reading it gets nothing killed by seccomp"
+    # Two readings more. 1326 is the kernel's audit record of a seccomp kill.
+    guest 'sleep 12; ! sudo journalctl -k --no-pager | grep -m3 type=1326'
     echo "== a module shuts itself in"
     guest 'PROBE=$PWD/probe ./sandbox-test'
     echo "== and systemd holds it to its unit"

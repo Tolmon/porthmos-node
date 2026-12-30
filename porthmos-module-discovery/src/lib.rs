@@ -15,7 +15,8 @@ use std::{
 
 use porthmos_api::discovery::{
     Container, Cpu, Disk, Host, Interface, Listening, Load, MAX_ADDRESSES, MAX_CONTAINERS, MAX_DISKS, MAX_INTERFACES,
-    MAX_LISTENING, MAX_NAME_BYTES, MAX_PORTS, MAX_SERVICES, Memory, Protocol, Report, Service, encode_report,
+    MAX_LISTENING, MAX_NAME_BYTES, MAX_PORTS, MAX_SERVICES, Memory, Protocol, Report, Service, Virtualization,
+    encode_report,
 };
 use porthmos_monitor::{
     ActiveState, BootState, POLL_TIMEOUT, Parsed, ParsedPorts, ParsedServices, PortsSnapshot, SHELL_COMMAND, Sample,
@@ -242,11 +243,40 @@ pub async fn read(previous: &mut Previous) -> io::Result<Report> {
     };
     *previous = Some((sample, now));
     let token = Token::new();
-    let ParsedPorts::Linux(ports) = parse_ports(&shell(&ports_command(&token)).await?, &token) else {
+    let ParsedPorts::Linux(ports) = parse_ports(&shell(&sockets_and_interfaces(&token)).await?, &token) else {
         return Err(io::Error::other("the port list is not readable"));
     };
     let at = chrono::Utc::now().timestamp_millis().try_into().unwrap_or(0);
-    Ok(report(at, *snapshot, *ports))
+    let file = |path: &str| std::fs::read_to_string(path).ok();
+    let mut report = report(at, *snapshot, *ports);
+    report.virtualization = Some(virtualization(file, |path| std::path::Path::new(path).exists()));
+    Ok(report)
+}
+
+/// Read from files only, so it needs no more than `Access::ReadHost`: `/dev/kvm` is hidden from a module,
+/// but the device it stands for is in `/sys`.
+fn virtualization(read: impl Fn(&str) -> Option<String>, exists: impl Fn(&str) -> bool) -> Virtualization {
+    // Only x86 lists it among `flags`; elsewhere there is no telling.
+    let cpu = read("/proc/cpuinfo").and_then(|info| {
+        let flags = info.lines().find(|line| line.starts_with("flags"))?;
+        Some(flags.split_whitespace().any(|flag| flag == "vmx" || flag == "svm"))
+    });
+    let nested = ["kvm_intel", "kvm_amd"]
+        .into_iter()
+        .find_map(|module| read(&format!("/sys/module/{module}/parameters/nested")))
+        .map(|value| matches!(value.trim(), "Y" | "1"));
+    Virtualization {
+        cpu,
+        kvm: exists("/sys/devices/virtual/misc/kvm"),
+        nested,
+        libvirt: ["/usr/sbin/libvirtd", "/usr/sbin/virtqemud"].into_iter().any(exists),
+    }
+}
+
+/// The desktop's port script without its `ip`: addresses come from the helper, and `ip` drops capabilities
+/// (`capset`) as it starts, which the unit's seccomp filter kills and the kernel logs, every reading.
+fn sockets_and_interfaces(token: &Token) -> String {
+    format!("ip() {{ :; }}\n{}", ports_command(token))
 }
 
 async fn shell(script: &str) -> io::Result<Vec<u8>> {
@@ -349,6 +379,7 @@ fn report(at: u64, seen: Snapshot, ports: PortsSnapshot) -> Report {
         listening,
         containers: None,
         services: None,
+        virtualization: None,
         truncated,
         problems,
     }
@@ -409,6 +440,33 @@ mod tests {
         assert!(report.cpu.as_ref().is_some_and(|cpu| cpu.percent.is_some()), "{report:?}");
         assert!(report.listening.iter().any(|socket| socket.local == local), "{local}: {report:?}");
         assert_eq!(decode_report(&encoded(report.clone()).unwrap()), Ok(report));
+    }
+
+    #[tokio::test]
+    async fn the_port_script_does_not_run_ip() {
+        let token = Token::new();
+        let out = shell(&sockets_and_interfaces(&token)).await.unwrap();
+        let ParsedPorts::Linux(ports) = parse_ports(&out, &token) else { panic!("not readable") };
+        assert!(!ports.interfaces.is_empty());
+        assert!(ports.interfaces.iter().all(|interface| interface.addresses.is_empty()), "{ports:?}");
+    }
+
+    #[test]
+    fn virtualization_is_told_from_the_hosts_files() {
+        let found = |files: &[(&str, &str)]| {
+            let read = |path: &str| files.iter().find(|(of, _)| *of == path).map(|(_, text)| text.to_string());
+            virtualization(read, |path| read(path).is_some())
+        };
+        let intel = found(&[
+            ("/proc/cpuinfo", "processor\t: 0\nflags\t\t: fpu vmx sse\n"),
+            ("/sys/module/kvm_intel/parameters/nested", "Y\n"),
+            ("/sys/devices/virtual/misc/kvm", ""),
+            ("/usr/sbin/virtqemud", ""),
+        ]);
+        assert_eq!(intel, Virtualization { cpu: Some(true), kvm: true, nested: Some(true), libvirt: true });
+        let amd = found(&[("/proc/cpuinfo", "flags : fpu\n"), ("/sys/module/kvm_amd/parameters/nested", "0\n")]);
+        assert_eq!(amd, Virtualization { cpu: Some(false), nested: Some(false), ..Virtualization::default() });
+        assert_eq!(found(&[("/proc/cpuinfo", "Features : fp asimd\n")]), Virtualization::default());
     }
 
     #[test]
