@@ -132,6 +132,26 @@ echo '{"url":"ssh://git@github.com/you/shop.git","branch":"main","host_key":"ssh
 - **Result:** a `repo.read` or `repo.failed` event with the project's name; the journal has the commit id, or a code: `repo.no_key`, `repo.auth`, `repo.host_key`, `repo.unreachable`, `repo.no_branch`, `repo.invalid`, `repo.other_project`, `repo.unsafe_file`, `repo.too_large`, `repo.timeout`, `repo.broken`, `repo.local`, `repo.interrupted` (the module was killed twice while reading it, such as by a manifest too big to parse within its memory). After a failure the last good checkout stays.
 - **The repository is not trusted:** a shallow fetch of the one branch, over SSH only, into a throwaway bare repository with no configuration or hooks. Nothing is checked out: only `project.toml`, `env/*.toml` and `blueprints/*.toml` are written, from their blobs; a symbolic link or submodule in their place is refused, and submodules are never fetched. A fetch takes at most 2 minutes, 64 MiB of disk and 32 MiB a file, within the module's memory limit, so a large repository cannot be read; the manifest's files are at most 1 MiB each and 8 MiB together. At most 8 repositories.
 
+## Log search
+
+`porthmos-module-logs` searches a server's logs when asked: the journal, the files its owner lists and Docker's containers. Nothing is copied, stored or indexed. A file is listed on the server:
+
+```sh
+db=/var/lib/porthmos-node/node.db
+echo '{"path":"/var/log/nginx/error.log"}' | sudo -u porthmos porthmos-node control $db set logs nginx
+# one server or more, over your own ssh, merged by time
+scripts/logs-search.py --source journal --source file:nginx --source container:web --contains timeout \
+  ssh://anna@web-1 ssh://anna@web-2
+```
+
+- **Who:** the **operator** role (capability `logs` in `hello`). Lines hold more than the rest of the socket shows: every user's messages, and whatever a program was careless enough to write. Each request is audited with who, the source and the times, never the text searched for or a line. One search at a time, 300 pages an hour for one user.
+- **Question:** one source, a time range, a plain text (case and all, at most 256 bytes; empty for all) and a cursor. The answer is newest first, at most 500 lines and one message of 64 KiB, with a `next` when there may be more. It works for at most 5 seconds, so a page can be empty and still have a `next`.
+- **Secrets:** [`porthmos-redact`](https://github.com/Tolmon/porthmos-common/tree/main/porthmos-redact) removes what its patterns see, and a line that is only a long run of base64 (a private key's) is removed too. The text is looked for in what is left, so a search cannot be used to guess at a secret. **It will not catch every secret.**
+- **Lines are hostile:** escape sequences and control characters are removed, and a line is cut at 2 KiB (of which the first 8 KiB are looked at).
+- **Journal:** all of it, read by `journalctl` as a member of `systemd-journal`.
+- **Files:** under `/var/log` only, readable by the group `adm` (or anyone), at most 32. Links are followed only within `/var/log`. Only the file itself, not what was rotated away. A line has a time only if it starts with one written as RFC 3339; others are not filtered by time.
+- **Containers:** through the [privileged helper](#privileged-helper), by name. Docker with a log driver it can read back.
+
 ## Supported systems
 
 - Debian 13
@@ -143,13 +163,14 @@ The Node needs Linux 6.12 or later with Landlock enabled, and refuses to start w
 
 ## Modules
 
-Each module (discovery, metrics, proxy, scrape, notify, checks and repo) is a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
+Each module (discovery, metrics, proxy, scrape, notify, checks, repo and logs) is a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
 
 - **User and files:** its own system user, and one folder, `/var/lib/porthmos-modules/<name>`, closed to everyone else. It cannot read the Node's key, database or audit log, or another module's folder.
-- **Network:** none, but for scrape's loopback and the connections out of notify and checks (`Access::Outbound`: the host's network, anything but link-local and multicast addresses, TCP and UDP, nothing listens). Repo's is the same (`Access::Fetch`), with reading `/etc/passwd` (`ssh` looks its user up; the module restarts when that file is replaced, as by `useradd`) and a folder in memory besides. Proxy reaches [Caddy](#routes) through a Unix socket. Nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. The four questions the discovery module may put to the [privileged helper](#privileged-helper) grant none of them.
+- **Network:** none, but for scrape's loopback and the connections out of notify and checks (`Access::Outbound`: the host's network, anything but link-local and multicast addresses, TCP and UDP, nothing listens). Repo's is the same (`Access::Fetch`), with reading `/etc/passwd` (`ssh` looks its user up; the module restarts when that file is replaced, as by `useradd`) and a folder in memory besides. Proxy reaches [Caddy](#routes) through a Unix socket. Nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. What the discovery and logs modules may ask the [privileged helper](#privileged-helper) grants none of them.
 - **Reading the host** (`Access::ReadHost`, only discovery): it may read `/proc`, `/sys/class/net`, `/sys/devices`, `/sys/module/kvm_intel` and `/sys/module/kvm_amd` (for whether KVM nests), and shares the host's network namespace to see its interfaces and sockets. It still can open no socket, and does not see other users' processes.
 - **Loopback** (`Access::Loopback`, only scrape): it shares the host's network namespace, and systemd has the kernel drop every packet between its processes and any address but loopback (`IPAddressDeny=any`, `IPAddressAllow=localhost`). By its own Landlock and seccomp it makes only TCP sockets (no UDP, raw or MPTCP), connects only to the ports in its list and never listens. It may turn a Unix socket it already has towards another local one, which the others may not. No other access to the network can be declared yet.
 - **Caddy** (`Access::Caddy`, only proxy): see [Routes](#routes).
+- **Logs** (`Access::Logs`, only logs): the journal and `/var/log` as a member of `systemd-journal` and `adm`, `/proc`, and no network. It runs `journalctl`, held to the same rules. See [Log search](#log-search).
 - **Limits:** 64 MiB of memory and no swap, 32 tasks, a quarter of one CPU.
 - **Itself:** at its start (`module::run`) it also applies Landlock and seccomp: it writes only its folder, reads and runs what is under `/usr`, reads what it declared, and can open no socket (scrape, notify, checks and repo: only those above; proxy: only Unix stream sockets).
 - **Restarts:** systemd restarts a module that fails, or whose watchdog stops for 10 seconds, after a pause that grows from 100 ms to 30 seconds.
@@ -166,7 +187,7 @@ To add one: its crate, a `src/bin/porthmos-module-<name>.rs` in `porthmos-node` 
 
 ## Privileged helper
 
-Docker's socket is as good as root, so only a small helper of its own (`porthmos-node helper`, units `porthmos-helper.socket` and `.service`) touches it. It answers four questions:
+Docker's socket is as good as root, so only a small helper of its own (`porthmos-node helper`, units `porthmos-helper.socket` and `.service`) touches it. It answers five questions:
 
 ```
 -> {"operation":"containers.list"}
@@ -179,16 +200,19 @@ Docker's socket is as good as root, so only a small helper of its own (`porthmos
                 "files":[{"name":"ssh.service","state":"enabled"}]}}
 -> {"operation":"interfaces.list"}
 <- {"addresses":[{"index":2,"address":"10.0.0.2","prefix":24}]}
+-> {"operation":"containers.logs","container":"web-1","since_ns":0,"until_ns":1798711200000000000,"lines":500}
+<- {"logs":["2026-12-31T09:59:59.000000001Z GET / 200"]}
 ```
 
-- **Who:** the socket `/run/porthmos-helper.sock` is mode 0600 and owned by `porthmos-module-discovery`, and the helper checks the peer's user id from the kernel too. The Node and the other modules cannot reach it. The discovery module connects before it shuts itself in (`module::run_discovery`).
-- **What:** only those four lines. There are no arguments: another operation or any extra field is refused, the connection closes, and the refusal is written to `/var/lib/porthmos-helper/audit.jsonl` (rate limited like the Node's). Answered requests are not logged.
+- **Who:** the socket `/run/porthmos-helper.sock` is mode 0660, owned by `porthmos-module-discovery` with the group `porthmos-helper`, which the logs module's unit adds it to. The helper checks the peer's user id from the kernel too, and answers discovery the first four questions and logs the fifth, never the other's. The Node and the other modules cannot reach it. Both modules connect before they shut themselves in.
+- **What:** only those five. The first four take no arguments. Another operation or any extra field is refused, the connection closes, and the refusal is written to `/var/lib/porthmos-helper/audit.jsonl` (rate limited like the Node's). Of the answered requests only `containers.logs` is logged, with the container's name.
+- **A container's log:** the name must be one Docker allows and is only compared with the list; the request line holds the id Docker gave, two times and a count (at most 500). At most 2 KiB of each line is kept and 5 seconds spent. Docker cannot give the newest lines before a time, so for a range that ends before now it sends the whole range and the helper keeps the newest: of a very large log, ask for a narrower range (`logs.too_slow`).
 - **Usage:** that list again, then `GET /containers/{id}/stats?stream=false&one-shot=true` for each running one (at most 256; ids of hex digits only, as Docker gave them), all within 5 seconds or nothing. Only the CPU counters and the memory figures are kept.
 - **Containers:** one fixed `GET /containers/json?all=true` on `/run/docker.sock`. Labels, the environment and the command line are never read. Podman and other runtimes are not supported.
 - **Services:** `ListUnits` and `ListUnitFiles` on systemd over `/run/dbus/system_bus_socket`, spoken by the helper itself: `systemctl` is not run.
 - **Addresses:** one `RTM_GETADDR` dump on a netlink route socket that systemd makes in the host's network namespace and passes in (`ListenNetlink=route`). The helper stays in a network of its own and cannot make such a socket; with no capability it can change nothing over this one. It could still use it to read the host's links, addresses and routes, or to listen for their changes.
 - **Limits:** each answer within 4 MiB and 5 seconds, one at a time. What cannot be had is answered `{"error":"helper.docker_unavailable"}` (or `services_`, `interfaces_`), never part of a list.
-- **Held by systemd, not contained:** uid 0 with Docker's socket and systemd's bus is as good as full root, so what limits the helper is its code (fixed questions, no arguments). Its unit narrows the rest: root with no capabilities, no network but that one socket, a read-only system, filtered system calls, and only its own program and `/usr/lib` executable. It never starts a program or a shell.
+- **Held by systemd, not contained:** uid 0 with Docker's socket and systemd's bus is as good as full root, so what limits the helper is its code (fixed questions, arguments for one only). Its unit narrows the rest: root with no capabilities, no network but that one socket, a read-only system, filtered system calls, and only its own program and `/usr/lib` executable. It never starts a program or a shell.
 
 `sudo scripts/helper-check.sh` checks this against a real Docker and systemd. CI runs it in the Debian and Ubuntu virtual machines.
 

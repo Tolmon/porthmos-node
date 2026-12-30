@@ -131,6 +131,7 @@ fn the_packaged_units_are_the_ones_units_writes() {
         ("notify", Access::Outbound),
         ("checks", Access::Outbound),
         ("repo", Access::Fetch),
+        ("logs", Access::Logs),
     ];
     assert_eq!(access.map(|(name, _)| name), porthmos_node::MODULES);
     for (name, access) in access {

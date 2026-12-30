@@ -18,8 +18,8 @@ tar -chf - /bin/sleep $(ldd /bin/sleep | grep -o '/[^ )]*') | docker import - lo
 docker run -d --name web -p 127.0.0.1:8080:80 -e TOKEN=hunter2 --label secret=hunter2 local/check /bin/sleep 600 >/dev/null
 docker create --name idle -e TOKEN=hunter2 local/check /bin/sleep hunter2 >/dev/null
 
-echo "== the socket is the discovery module's alone"
-[ "$(stat -c '%a %U %G' "$sock")" = "600 $unit $unit" ] || fail "socket: $(stat -c '%a %U %G' "$sock")"
+echo "== the socket is for the discovery and logs modules alone"
+[ "$(stat -c '%a %U %G' "$sock")" = "660 $unit porthmos-helper" ] || fail "socket: $(stat -c '%a %U %G' "$sock")"
 connect='import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])'
 for user in porthmos nobody; do
     if out=$(as "$user" python3 -c "$connect" "$sock" 2>&1); then fail "$user reached the helper"; fi
@@ -197,6 +197,21 @@ systemctl stop "$unit.socket" "$unit.service"
 rm "/etc/systemd/system/$unit.service" "/etc/systemd/system/$unit.socket"
 systemctl daemon-reload
 systemctl start "$unit.socket" porthmos-node
+
+echo "== the logs module may ask for a log only, the discovery module never"
+logs=porthmos-module-logs
+# Its unit gives it the group; this does the same.
+asked() { setpriv --reuid="$logs" --regid="$logs" --groups=porthmos-helper python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(20); s.connect(sys.argv[1])
+s.sendall(sys.argv[2].encode() + b"\n"); print(s.makefile().readline(), end="")' "$sock" "$1"; }
+query='{"operation":"containers.logs","container":"web","since_ns":0,"until_ns":9000000000000000000,"lines":5}'
+grep -q '^{"logs":' <<<"$(asked "$query")" || fail "logs: $(asked "$query")"
+[ "$(asked '{"operation":"containers.list"}')" = '{"error":"helper.not_allowed"}' ] || fail "logs got the list"
+[ "$(ask "$unit" "$query")" = '{"error":"helper.not_allowed"}' ] || fail "discovery read a log"
+for name in '../x' 'web/json' 'web?tail=all'; do
+    [ "$(asked "${query/\"web\"/\"$name\"}")" = '{"error":"helper.bad_request"}' ] || fail "name $name"
+done
 
 echo "== without Docker it says so"
 systemctl stop docker.socket docker.service

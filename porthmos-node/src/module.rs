@@ -5,9 +5,10 @@
 //! and seccomp, so the module speaks on stdin and stdout and can reach nothing else.
 //!
 //! The further accesses that can be declared are `Access::ReadHost`, `Access::Loopback`, `Access::Caddy`,
-//! `Access::Outbound` and `Access::Fetch`. What is
-//! root-equivalent (Docker, packages, services) never is: the discovery module alone holds a connection to the
-//! helper, which only lists (containers and what they use, services, interface addresses) and changes nothing.
+//! `Access::Outbound`, `Access::Fetch` and `Access::Logs`. What is root-equivalent (Docker, packages, services) never is: the
+//! discovery and logs modules alone hold a connection to the helper, which only reads (for discovery,
+//! containers and what they use, services and interface addresses; for logs, one container's log) and changes
+//! nothing.
 
 use std::{
     collections::BTreeMap,
@@ -63,6 +64,10 @@ pub enum Access {
     /// names) and has a folder in memory for a key while it is used (`RuntimeDirectory=`). No file it or what it
     /// starts writes may be over 32 MiB. Only repo has it.
     Fetch,
+    /// Reads the journal (as a member of `systemd-journal`) and the log files under `/var/log` that the group
+    /// `adm` may read. It has no network. It runs `journalctl`, which is held to the same rules. Only logs has
+    /// it.
+    Logs,
 }
 
 /// The files that declare one module, to be shipped in the package as they are.
@@ -125,6 +130,15 @@ pub fn units(name: &str, program: &str, access: Access) -> io::Result<Units> {
             let declared = "# Declared: connections out, in the host's network namespace, to anything but link-local\n\
                             # and multicast addresses. It listens on nothing.\n";
             (declared, "yes", "no", "ProcSubset=pid")
+        }
+        Access::Logs => {
+            // What it reads may hold secrets: none of it goes to disk in a dump.
+            core = "LimitCORE=0\n";
+            let declared = "# Declared: the journal and the files of /var/log that the group adm may read, and the\n\
+                            # privileged helper, which answers it one question: a container's log.\n\
+                            SupplementaryGroups=systemd-journal adm porthmos-helper\n\
+                            PrivateNetwork=yes\n";
+            (declared, "yes", "yes", "ProcSubset=all")
         }
         // Home is read-only rather than hidden so that its disk is still counted; Landlock keeps it unread.
         // A hostname of its own would not follow the server's.
@@ -254,6 +268,22 @@ pub fn run_discovery<T, W: Future<Output = T>>(work: impl FnOnce(helper::Client)
     enter(Access::ReadHost, connect, |stream| async move { Ok(work(client(stream)?).await) }).and_then(|done| done)
 }
 
+/// `run` for the logs module, which may ask the helper for a container's log. `None` where the helper cannot
+/// be reached: the journal and the files can be searched all the same.
+pub fn run_logs<T, W: Future<Output = T>>(work: impl FnOnce(Option<helper::Client>) -> W) -> io::Result<T> {
+    let connect = || {
+        let stream = UnixStream::connect(helper::SOCKET)
+            .and_then(|stream| stream.set_nonblocking(true).map(|()| stream))
+            .map_err(|error| tracing::warn!("no containers' logs: cannot reach the helper: {error}"));
+        Ok((stream.ok(), Vec::new()))
+    };
+    let client = |stream| tokio::net::UnixStream::from_std(stream).map(helper::Client::new);
+    enter(Access::Logs, connect, |stream: Option<UnixStream>| async move {
+        Ok::<_, io::Error>(work(stream.map(client).transpose()?).await)
+    })
+    .and_then(|done| done)
+}
+
 /// Makes what `connect` makes while that is still allowed, then shuts in and does the work with it. The ports
 /// it gives are for `Access::Loopback`.
 fn enter<C, T, W: Future<Output = T>>(
@@ -352,6 +382,8 @@ fn confine_files(
         & !(AccessFs::Execute | AccessFs::MakeSock | AccessFs::MakeFifo | AccessFs::MakeChar | AccessFs::MakeBlock);
     let host: &[&str] = match access {
         Access::Nothing | Access::Loopback => &[],
+        // The journal in memory and on disk, the files listed, and what `journalctl` reads to tell this boot.
+        Access::Logs => &["/var/log", "/run/log/journal", "/etc/machine-id", "/proc"],
         // The folder, as the file in it may be replaced.
         Access::Caddy => &["/etc/caddy"],
         // What resolving a name and checking a certificate read. systemd-resolved and `update-ca-certificates`
@@ -409,7 +441,7 @@ fn rules(access: Access) -> Result<RulesetCreated, RulesetError> {
         Access::Outbound | Access::Fetch => {
             rules = rules.handle_access(AccessNet::BindTcp)?.scope(Scope::AbstractUnixSocket)?
         }
-        Access::Nothing | Access::ReadHost => {}
+        Access::Nothing | Access::ReadHost | Access::Logs => {}
     }
     rules.create()
 }
