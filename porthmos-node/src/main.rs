@@ -8,7 +8,7 @@ use std::{
 
 use porthmos_audit::AuditLog;
 use porthmos_node::{
-    CONNECTION_LIMIT, bridge, bus, control, helper,
+    CONNECTION_LIMIT, bridge, bus, control, helper, notify,
     roles::{Gate, Groups},
     routes,
     secrets::Secrets,
@@ -73,6 +73,18 @@ async fn main() -> ExitCode {
             }
         };
     }
+    if args.next_if(|arg| arg == "secret").is_some() {
+        return match notify::set_secret(args.collect()) {
+            Ok(out) => {
+                println!("{out}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.next_if(|arg| arg == "helper").is_some() {
         let (Some(audit), None) = (args.next().map(PathBuf::from), args.next()) else {
             eprintln!("usage: porthmos-node helper <audit log path>");
@@ -86,7 +98,7 @@ async fn main() -> ExitCode {
         (args.next().map(PathBuf::from), args.next().map(PathBuf::from), args.next())
     else {
         eprintln!(
-            "usage: porthmos-node <socket path> <database path> | bridge [socket path] | control <database path> ... | helper <audit log path>"
+            "usage: porthmos-node <socket path> <database path> | bridge [socket path] | control <database path> ... | secret set <database path> <reference> | helper <audit log path>"
         );
         return ExitCode::from(2);
     };
@@ -111,7 +123,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Owners change secrets over the socket; no module reads one yet. Makes the Node key at the first start.
+    // Owners change secrets over the socket; only notify is sent any. Makes the Node key at the first start.
     let secrets = match Secrets::open(&database, log.clone()) {
         Ok(secrets) => Arc::new(secrets),
         Err(error) => {
@@ -121,6 +133,7 @@ async fn main() -> ExitCode {
     };
     tokio::spawn(tasks::run(secrets.database(), log.clone()));
     let bus = bus::new();
+    tokio::spawn(notify::run(secrets.clone(), bus.clone()));
     for name in porthmos_node::MODULES {
         let socket = PathBuf::from(format!("/run/porthmos-modules/{name}.sock"));
         tokio::spawn(supervise(name, socket, Limits::default(), bus.clone()));

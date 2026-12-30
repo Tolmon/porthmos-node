@@ -12,7 +12,10 @@
 use std::{
     collections::{HashMap, VecDeque},
     io::{self, BufRead, Write},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -64,9 +67,13 @@ struct Shared {
     reports: Mutex<HashMap<String, Vec<u8>>>,
     /// The modules connected, to tell and ask them things.
     links: Mutex<HashMap<String, Link>>,
+    /// The connections made so far.
+    linked: AtomicU64,
 }
 
 struct Link {
+    /// Which connection this is.
+    number: u64,
     to: mpsc::Sender<Vec<u8>>,
     /// The number of the last question.
     asked: u64,
@@ -91,6 +98,7 @@ pub fn new() -> Bus {
         waiting: Semaphore::new(MAX_WAITING),
         reports: Mutex::default(),
         links: Mutex::default(),
+        linked: AtomicU64::new(0),
     }))
 }
 
@@ -116,7 +124,8 @@ impl Bus {
     /// The lines to write to module `name`, now that it is connected.
     pub(crate) fn link(&self, name: &str) -> mpsc::Receiver<Vec<u8>> {
         let (to, lines) = mpsc::channel(MAX_UNTOLD);
-        self.links().insert(name.into(), Link { to, asked: 0, waiting: HashMap::new() });
+        let number = self.0.linked.fetch_add(1, Ordering::Relaxed);
+        self.links().insert(name.into(), Link { number, to, asked: 0, waiting: HashMap::new() });
         lines
     }
 
@@ -127,10 +136,14 @@ impl Bus {
 
     /// Passes a report to module `name`, unless it is not connected or is not keeping up. `word` says whose:
     /// `REPORT` for discovery's, `SCRAPED` for scrape's.
-    pub(crate) fn tell(&self, name: &str, word: &[u8], report: &[u8]) {
-        if let Some(link) = self.links().get(name) {
-            let _ = link.to.try_send([word, report, b"\n"].concat());
-        }
+    pub(crate) fn tell(&self, name: &str, word: &[u8], report: &[u8]) -> bool {
+        let links = self.links();
+        links.get(name).is_some_and(|link| link.to.try_send([word, report, b"\n"].concat()).is_ok())
+    }
+
+    /// A number that is new each time module `name` connects, or `None` while it is not.
+    pub(crate) fn connection(&self, name: &str) -> Option<u64> {
+        self.links().get(name).map(|link| link.number)
     }
 
     /// Asks module `name` and waits until `until` for its answer. `question` has no line breaks.
@@ -266,6 +279,7 @@ pub fn report(report: &[u8]) -> io::Result<()> {
 const ASK: &[u8] = b"ask ";
 pub(crate) const SCRAPED: &[u8] = b"scraped ";
 pub(crate) const ROUTES: &[u8] = b"routes ";
+pub(crate) const CONFIG: &[u8] = b"config ";
 pub(crate) const ANSWER: &[u8] = b"answer ";
 /// The longest line of an answer: the word, the number and a message.
 pub(crate) const MAX_ANSWER_BYTES: usize = ANSWER.len() + 21 + MAX_MESSAGE_BYTES;
@@ -279,6 +293,10 @@ pub enum Told {
     Scraped(Vec<u8>),
     /// The routes the desired state holds, unchecked.
     Routes(Vec<u8>),
+    /// Notify's channels and their secrets.
+    Config(Vec<u8>),
+    /// What another module announced.
+    Event(Event),
     /// A question to give `answer` with the same number.
     Asked(u64, Vec<u8>),
 }
@@ -292,6 +310,12 @@ fn parse_told(line: &[u8]) -> Option<Told> {
     }
     if let Some(routes) = line.strip_prefix(ROUTES) {
         return Some(Told::Routes(routes.to_vec()));
+    }
+    if let Some(config) = line.strip_prefix(CONFIG) {
+        return Some(Told::Config(config.to_vec()));
+    }
+    if line.first() == Some(&b'{') {
+        return serde_json::from_slice(line).ok().map(Told::Event);
     }
     let line = line.strip_prefix(ASK)?;
     let space = line.iter().position(|byte| *byte == b' ')?;
@@ -358,7 +382,10 @@ mod tests {
         assert_eq!(parse_told(b"ask 7 {\"a\": 1}"), Some(Told::Asked(7, b"{\"a\": 1}".to_vec())));
         assert_eq!(parse_told(b"scraped {}"), Some(Told::Scraped(b"{}".to_vec())));
         assert_eq!(parse_told(b"routes []"), Some(Told::Routes(b"[]".to_vec())));
-        for other in [&b"ask x {}"[..], b"ask 7", b"{\"kind\":\"a\",\"about\":\"\"}", b""] {
+        assert_eq!(parse_told(b"config {}"), Some(Told::Config(b"{}".to_vec())));
+        let event = Event { source: String::new(), kind: "a".into(), about: String::new() };
+        assert_eq!(parse_told(b"{\"kind\":\"a\",\"about\":\"\"}"), Some(Told::Event(event)));
+        for other in [&b"ask x {}"[..], b"ask 7", b"{}", b""] {
             assert_eq!(parse_told(other), None);
         }
     }

@@ -13,6 +13,7 @@ use nix::unistd::{Uid, User};
 use porthmos_api::control::{Item, ItemKey, ItemKind, MAX_PER_PAGE};
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
+use porthmos_module_notify::{Channel, MAX_CHANNELS};
 use porthmos_ops::Subject;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
@@ -30,6 +31,9 @@ pub enum Kind {
     Server,
     /// Something that should exist.
     Desired,
+    /// Where notifications go (see `notify`). Only the `control` command writes it: whoever can, decides where
+    /// the secrets it names are sent, so it is not the operator's to write over the socket.
+    Channel,
 }
 
 impl Kind {
@@ -37,6 +41,7 @@ impl Kind {
         match self {
             Self::Server => "server",
             Self::Desired => "desired",
+            Self::Channel => "channel",
         }
     }
 }
@@ -72,6 +77,11 @@ pub(crate) fn change_in(
         return Err(invalid("a name is 1 to 128 bytes without control characters"));
     }
     let body = body.map(object).transpose()?;
+    if kind == Kind::Channel
+        && let Some(body) = &body
+    {
+        channel(entry, name, body)?;
+    }
     let kind = kind.word();
 
     let current: Option<String> = entry
@@ -107,11 +117,26 @@ pub(crate) fn change_in(
     Ok(made as u64)
 }
 
-/// The status report: the current revision, the inventory and the desired state, read at one moment.
+/// Refuses a channel that could not be used, or one more than the module takes.
+fn channel(db: &Connection, name: &str, body: &str) -> Result<(), Error> {
+    // Not serde's words, which can repeat the body.
+    let channel: Channel = serde_json::from_str(body).map_err(|_| invalid("not a channel: see the README"))?;
+    channel.check().map_err(invalid)?;
+    let others = "SELECT count(*) FROM item WHERE kind = 'channel' AND name <> ?1";
+    let others: i64 = db.query_row(others, [name], |row| row.get(0)).map_err(failed)?;
+    if others >= MAX_CHANNELS as i64 {
+        return Err(invalid("a server has at most 16 channels"));
+    }
+    Ok(())
+}
+
+/// The status report: the current revision, the inventory, the desired state and the channels, read at one
+/// moment.
 pub fn status(db: &mut Connection) -> Result<Value, Error> {
     let read = db.transaction().map_err(failed)?;
     let mut servers = Map::new();
     let mut desired = Map::new();
+    let mut channels = Map::new();
     let mut query = read.prepare("SELECT kind, name, body, revision FROM item").map_err(failed)?;
     let mut rows = query.query([]).map_err(failed)?;
     while let Some(row) = rows.next().map_err(failed)? {
@@ -119,10 +144,19 @@ pub fn status(db: &mut Connection) -> Result<Value, Error> {
         let body: String = row.get(2).map_err(failed)?;
         let body: Value = serde_json::from_str(&body).map_err(failed)?;
         let item = json!({ "revision": row.get::<_, i64>(3).map_err(failed)?, "body": body });
-        let list = if kind == Kind::Server.word() { &mut servers } else { &mut desired };
+        let list = match kind.as_str() {
+            "server" => &mut servers,
+            "channel" => &mut channels,
+            _ => &mut desired,
+        };
         list.insert(row.get(1).map_err(failed)?, item);
     }
-    Ok(json!({ "revision": revision(&read)?, "servers": servers, "desired": desired }))
+    let mut status = json!({ "revision": revision(&read)?, "servers": servers, "desired": desired });
+    // Only where there are some, so that a server without notifications reads as before.
+    if !channels.is_empty() {
+        status["channels"] = Value::Object(channels);
+    }
+    Ok(status)
 }
 
 /// The `routes` of every desired body that has them, in the order of their names, as a JSON array for the proxy
@@ -149,7 +183,9 @@ pub fn page(
     let newest = revision(&read)?;
     let mut query = read
         .prepare(
-            "SELECT kind, name, body, revision FROM item WHERE (kind, name) > (?1, ?2)
+            // A client knows only these two kinds.
+            "SELECT kind, name, body, revision FROM item
+             WHERE (kind, name) > (?1, ?2) AND kind IN ('server', 'desired')
              ORDER BY kind, name LIMIT ?3",
         )
         .map_err(failed)?;
@@ -186,13 +222,14 @@ pub(crate) fn summary(db: &Connection) -> Result<Value, Error> {
     Ok(json!({ "revision": revision(db)?, "servers": count(Kind::Server)?, "desired": count(Kind::Desired)? }))
 }
 
-/// `porthmos-node control <database> status | set <server|desired> <name> | remove <server|desired> <name>
+/// `porthmos-node control <database> status | set <server|desired|channel> <name> | remove <server|desired|channel> <name>
 /// | queue <operation>`, run on the server as the Node's own user; `set` reads the body from stdin, which keeps it out of the
 /// process list and shell history. Returns what to print.
 pub fn command(args: Vec<OsString>) -> Result<String, Error> {
     let usage = || {
         invalid(
-            "usage: control <database> status | set <server|desired> <name> | remove <server|desired> <name> \
+            "usage: control <database> status | set <server|desired|channel> <name> \
+             | remove <server|desired|channel> <name> \
              | queue <operation>",
         )
     };
@@ -203,6 +240,7 @@ pub fn command(args: Vec<OsString>) -> Result<String, Error> {
     let kind = |word: &str| match word {
         "server" => Ok(Kind::Server),
         "desired" => Ok(Kind::Desired),
+        "channel" => Ok(Kind::Channel),
         _ => Err(usage()),
     };
     let (kind, name, set) = match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -228,7 +266,7 @@ pub fn command(args: Vec<OsString>) -> Result<String, Error> {
     Ok(json!({ "revision": revision }).to_string())
 }
 
-fn audit(database: &Path) -> Result<AuditLog, Error> {
+pub(crate) fn audit(database: &Path) -> Result<AuditLog, Error> {
     AuditLog::open(&database.with_file_name("audit.jsonl"), chrono::Utc::now).map_err(failed)
 }
 
@@ -241,7 +279,7 @@ fn open(database: &Path) -> Result<Connection, Error> {
 }
 
 /// Who to record: the person behind `sudo`, else the user we run as.
-fn operator() -> Result<Subject, Error> {
+pub(crate) fn operator() -> Result<Subject, Error> {
     let name = match env::var("SUDO_USER") {
         Ok(name) => name,
         Err(_) => User::from_uid(Uid::effective()).map_err(failed)?.ok_or_else(|| failed("unknown user"))?.name,

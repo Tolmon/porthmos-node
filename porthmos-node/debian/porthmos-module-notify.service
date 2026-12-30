@@ -1,0 +1,62 @@
+[Unit]
+Description=Porthmos module notify
+Requires=porthmos-module-notify.socket
+After=porthmos-module-notify.socket
+# A module that keeps failing is retried ever more slowly, not given up.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=10
+ExecStart=/usr/bin/porthmos-module-notify
+# The listening socket; `porthmos_node::module::run` takes the Node's connection from it.
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+Restart=on-failure
+RestartSec=100ms
+RestartSteps=8
+RestartMaxDelaySec=30s
+
+User=porthmos-module-notify
+Group=porthmos-module-notify
+StateDirectory=porthmos-modules/notify
+StateDirectoryMode=0700
+UMask=0077
+
+MemoryMax=64M
+MemorySwapMax=0
+LimitCORE=0
+TasksMax=32
+CPUQuota=25%
+
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+# Declared: connections out, in the host's network namespace, to anything but link-local
+# and multicast addresses. It listens on nothing.
+IPAddressDeny=link-local multicast
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectHostname=no
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @sandbox
+SystemCallFilter=~@privileged @resources

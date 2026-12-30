@@ -25,7 +25,8 @@ pub async fn tell(database: Arc<Mutex<Connection>>, bus: Bus) {
         ticks.tick().await;
         let routes = control::routes(&database.lock().expect("no holder of the lock panics"));
         match routes {
-            Ok(routes) => bus.tell(PROXY, bus::ROUTES, &routes),
+            // Said again at the next tick, so one the module did not take is not lost.
+            Ok(routes) => _ = bus.tell(PROXY, bus::ROUTES, &routes),
             // Not told, so what is served stays.
             Err(error) => tracing::warn!("cannot read the routes: {error}"),
         }

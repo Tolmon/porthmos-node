@@ -93,6 +93,20 @@ fn caddy_is_shown_its_socket_and_nothing_else_of_run() {
     assert!(include_str!("../debian/porthmos-node.sysusers").contains("\ng porthmos-caddy -\n"));
 }
 
+#[test]
+fn outbound_access_opens_the_network_but_link_local_and_multicast() {
+    let program = "/usr/lib/porthmos-node/probe";
+    let own = units("probe", program, Access::Nothing).unwrap().service;
+    let out = units("probe", program, Access::Outbound).unwrap().service;
+    let lines: Vec<&str> = out.lines().collect();
+    for expected in
+        ["IPAddressDeny=link-local multicast", "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6", "LimitCORE=0"]
+    {
+        assert!(lines.contains(&expected) && !own.lines().any(|line| line == expected), "{expected}");
+    }
+    assert!(!out.contains("PrivateNetwork") && !out.contains("IPAddressAllow"));
+}
+
 /// The package ships these files; they must say what `units` says.
 #[test]
 fn the_packaged_units_are_the_ones_units_writes() {
@@ -101,6 +115,7 @@ fn the_packaged_units_are_the_ones_units_writes() {
         ("metrics", Access::Nothing),
         ("proxy", Access::Caddy),
         ("scrape", Access::Loopback),
+        ("notify", Access::Outbound),
     ];
     assert_eq!(access.map(|(name, _)| name), porthmos_node::MODULES);
     for (name, access) in access {

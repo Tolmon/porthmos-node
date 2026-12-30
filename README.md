@@ -1,6 +1,6 @@
 # porthmos-node
 
-The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it answers Hello, checks who is asking, records requests, reports its server and keeps a week of its figures, serves the control plane, lets operators change it and runs queued tasks.
+The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it answers Hello, checks who is asking, records requests, reports its server and keeps a week of its figures, sends notifications, serves the control plane, lets operators change it and runs queued tasks.
 
 ## What it does
 
@@ -14,7 +14,7 @@ The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks 
 - A message is at most 64 KiB, a connection lasts at most 10 seconds, and 256 run at once, 64 of one user.
 - The socket is mode 0660 in a directory that must be closed to other users.
 - Data is one SQLite file, mode 0600 in a directory closed to everyone but the Node (the service uses `/var/lib/porthmos-node/node.db`). Starting a newer Node upgrades it, whole or not at all; a database from a newer Node is refused.
-- Secrets (`secret://project/environment/name`) are encrypted in that file with `node.key`, made at the first start in a folder of its own, named as the database's with `-key` added (the service uses `/var/lib/porthmos-node-key`); a key found beside the database is moved there. Never back the two folders up to the same place. Keep a copy of the key somewhere else: without it the secrets cannot be read, and the Node does not start rather than make a new one, or take one that is not the database's. Inside the Node, a value is read only through a reader limited to an exact list of references, and only the newest value. Every read, set and delete goes into the audit log with who, the reference and the outcome, never the value, and fails if it cannot be written; a change is written as `requested` before it is made and as done after. A refused read of a name that is neither granted nor stored is logged with a keyed fingerprint instead of the text. Past 10 reads of one secret by one reader in an hour, further reads are only counted (`node.reads_suppressed`); refusals are counted as above, separately for each name and outcome. Owners set and delete them over the socket (see [Users and roles](#users-and-roles)); no module is sent one yet.
+- Secrets (`secret://project/environment/name`) are encrypted in that file with `node.key`, made at the first start in a folder of its own, named as the database's with `-key` added (the service uses `/var/lib/porthmos-node-key`); a key found beside the database is moved there. Never back the two folders up to the same place. Keep a copy of the key somewhere else: without it the secrets cannot be read, and the Node does not start rather than make a new one, or take one that is not the database's. Inside the Node, a value is read only through a reader limited to an exact list of references, and only the newest value. Every read, set and delete goes into the audit log with who, the reference and the outcome, never the value, and fails if it cannot be written; a change is written as `requested` before it is made and as done after. A refused read of a name that is neither granted nor stored is logged with a keyed fingerprint instead of the text. Past 10 reads of one secret by one reader in an hour, further reads are only counted (`node.reads_suppressed`); refusals are counted as above, separately for each name and outcome. Owners set and delete them over the socket (see [Users and roles](#users-and-roles)); only `notify` is sent the ones its channels name (see [Notifications](#notifications)).
 
 ## Control plane
 
@@ -76,6 +76,23 @@ echo '{"routes":{"shop.example.com":{"app":"web","port":8080}}}' |
 - The module posts the server's Caddyfile, with the routes in it, to Caddy's admin socket. **Whoever can open that socket controls Caddy**: any configuration, which includes serving any file Caddy can read, its certificates' keys among them. Only Caddy, root and the `porthmos-caddy` group can.
 - Landlock cannot say which Unix socket a process connects to. So the module's unit shows it, of `/run`, only that socket's folder and systemd's notification socket; it has a network of its own and, by Landlock, no abstract sockets outside it. A socket elsewhere on disk that all may write to would still be open to it.
 
+## Notifications
+
+`porthmos-module-notify` tells ntfy, a webhook or email when a module stops (and, once there are checks, of every `check.*` event). A channel is an entry written on the server:
+
+```sh
+db=/var/lib/porthmos-node/node.db
+read -rs token; printf %s "$token" | sudo -u porthmos porthmos-node secret set $db secret://node/notify/ntfy-token
+echo '{"type":"ntfy","url":"https://ntfy.sh/my-topic","token":"secret://node/notify/ntfy-token"}' | sudo -u porthmos porthmos-node control $db set channel phone
+echo '{"type":"webhook","url":"secret://node/notify/hook"}' | sudo -u porthmos porthmos-node control $db set channel hook
+echo '{"type":"email","server":"smtp.example.com:587","from":"porthmos@example.com","to":"you@example.com","user":"porthmos","password":"secret://node/notify/smtp"}' | sudo -u porthmos porthmos-node control $db set channel mail
+```
+
+- **Secrets:** `secret set` reads the value from stdin (one line break at its end is dropped), never from an argument. A channel may name only `secret://node/notify/<name>`; tokens and passwords must be secrets, and an address that is itself the credential can be one. The Node passes the values to this module only, which keeps them in memory: they are in none of its files, log lines or events. Reads are audited. Anyone who can write a channel decides where its secrets are sent, so channels are written with `control` on the server only, not over the socket.
+- **Addresses:** `https`, or `http` to loopback. Email is SMTP submission with TLS required: from the start on port 465, by STARTTLS on any other, `AUTH PLAIN`. Certificates are checked against the server's authorities. Redirects are not followed. Link-local and multicast addresses are never reached, so no cloud metadata service at `169.254.169.254` is.
+- **Test:** a new or changed channel sends a test message; raise its `test` number to send another. The result is a `notify.sent` or `notify.failed` event.
+- **Delivery:** best effort, and what is queued is lost when the Node or the module stops. Each channel has its own queue, so one that fails holds up no other. Three tries, then `notify.failed` (which is not itself sent) and a line in the journal. At most 30 messages per channel an hour; the rest are counted and told in one. A new channel, value or entry takes effect within seconds, without a restart. At most 16 channels.
+
 ## Supported systems
 
 - Debian 13
@@ -87,15 +104,15 @@ The Node needs Linux 6.12 or later with Landlock enabled, and refuses to start w
 
 ## Modules
 
-Each module (discovery, metrics, proxy and scrape) is a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
+Each module (discovery, metrics, proxy, scrape and notify) is a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
 
 - **User and files:** its own system user, and one folder, `/var/lib/porthmos-modules/<name>`, closed to everyone else. It cannot read the Node's key, database or audit log, or another module's folder.
-- **Network:** none, but for scrape's loopback. Proxy reaches [Caddy](#routes) through a Unix socket. Nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. The four questions the discovery module may put to the [privileged helper](#privileged-helper) grant none of them.
+- **Network:** none, but for scrape's loopback and notify's connections out (`Access::Outbound`: the host's network, anything but link-local and multicast addresses, TCP and UDP, nothing listens). Proxy reaches [Caddy](#routes) through a Unix socket. Nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. The four questions the discovery module may put to the [privileged helper](#privileged-helper) grant none of them.
 - **Reading the host** (`Access::ReadHost`, only discovery): it may read `/proc`, `/sys/class/net`, `/sys/devices`, `/sys/module/kvm_intel` and `/sys/module/kvm_amd` (for whether KVM nests), and shares the host's network namespace to see its interfaces and sockets. It still can open no socket, and does not see other users' processes.
 - **Loopback** (`Access::Loopback`, only scrape): it shares the host's network namespace, and systemd has the kernel drop every packet between its processes and any address but loopback (`IPAddressDeny=any`, `IPAddressAllow=localhost`). By its own Landlock and seccomp it makes only TCP sockets (no UDP, raw or MPTCP), connects only to the ports in its list and never listens. It may turn a Unix socket it already has towards another local one, which the others may not. No other access to the network can be declared yet.
 - **Caddy** (`Access::Caddy`, only proxy): see [Routes](#routes).
 - **Limits:** 64 MiB of memory and no swap, 32 tasks, a quarter of one CPU.
-- **Itself:** at its start (`module::run`) it also applies Landlock and seccomp: it writes only its folder, reads and runs what is under `/usr`, reads what it declared, and can open no socket (scrape: only those above; proxy: only Unix stream sockets).
+- **Itself:** at its start (`module::run`) it also applies Landlock and seccomp: it writes only its folder, reads and runs what is under `/usr`, reads what it declared, and can open no socket (scrape and notify: only those above; proxy: only Unix stream sockets).
 - **Restarts:** systemd restarts a module that fails, or whose watchdog stops for 10 seconds, after a pause that grows from 100 ms to 30 seconds.
 
 The Node connects to `/run/porthmos-modules/<name>.sock`, which only the `porthmos` user can, and that starts the module (`supervisor` in the library). It publishes `module.stopped` when it loses one.

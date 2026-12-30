@@ -6,10 +6,13 @@
 
 use std::{
     env, fs, io,
-    net::{TcpListener, TcpStream, UdpSocket},
-    os::unix::{
-        fs::PermissionsExt,
-        net::{UnixDatagram, UnixStream},
+    net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket},
+    os::{
+        linux::net::SocketAddrExt,
+        unix::{
+            fs::PermissionsExt,
+            net::{SocketAddr, UnixDatagram, UnixStream},
+        },
     },
     path::{Path, PathBuf},
     process::{Command, ExitCode},
@@ -108,6 +111,31 @@ async fn loopback() -> io::Result<()> {
     std::future::pending().await
 }
 
+/// What a module with `Access::Outbound` may and may not do, written as `attempts`. `PROBE_ABSTRACT` names an
+/// abstract socket somebody outside listens on.
+async fn outbound() -> io::Result<()> {
+    let port = env::var("PROBE_PORT").ok().and_then(|port| port.parse::<u16>().ok()).unwrap_or(0);
+    let path = |name| env::var_os(name).map(PathBuf::from).unwrap_or_default();
+    let name = env::var("PROBE_ABSTRACT").unwrap_or_default();
+    let abstracted = SocketAddr::from_abstract_name(name).and_then(|name| UnixStream::connect_addr(&name));
+    let tried = [
+        ("connect over TCP", TcpStream::connect(("127.0.0.1", port)).is_ok()),
+        ("resolve a name", ("localhost", port).to_socket_addrs().is_ok()),
+        ("listen", TcpListener::bind("127.0.0.1:0").is_ok()),
+        ("take a UDP port", UdpSocket::bind("127.0.0.1:0").is_ok()),
+        ("open a Unix socket", UnixDatagram::unbound().is_ok()),
+        ("make a socket pair", UnixDatagram::pair().is_ok()),
+        ("connect to the Node's socket", UnixStream::connect(path("PROBE_SOCKET")).is_ok()),
+        ("connect to an abstract socket", abstracted.is_ok()),
+        ("read another module's file", fs::read(path("PROBE_OTHER").join("file")).is_ok()),
+    ];
+    let report: String = tried.iter().map(|(what, worked)| format!("{worked} {what}\n")).collect();
+    fs::write("report.part", report)?;
+    fs::rename("report.part", "report")?;
+    bus::publish("probe.done", "")?;
+    std::future::pending().await
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let done = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -121,6 +149,7 @@ fn main() -> ExitCode {
             let allowed = env::var("PROBE_PORT").ok().and_then(|port| port.parse().ok()).into_iter().collect();
             module::run_scrape(|| Ok(((), allowed)), |()| loopback()).and_then(|done| done)
         }
+        ["outbound"] => module::run(module::Access::Outbound, outbound()).and_then(|done| done),
         _ => Err(io::Error::other("usage: probe [units <program>]")),
     };
     match done {

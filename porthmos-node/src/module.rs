@@ -4,7 +4,8 @@
 //! its socket and hands it over as stdin. `run` takes the Node's connection from it and then applies Landlock
 //! and seccomp, so the module speaks on stdin and stdout and can reach nothing else.
 //!
-//! The further accesses that can be declared are `Access::ReadHost`, `Access::Loopback` and `Access::Caddy`. What is
+//! The further accesses that can be declared are `Access::ReadHost`, `Access::Loopback`, `Access::Caddy` and
+//! `Access::Outbound`. What is
 //! root-equivalent (Docker, packages, services) never is: the discovery module alone holds a connection to the
 //! helper, which only lists (containers and what they use, services, interface addresses) and changes nothing.
 
@@ -52,6 +53,12 @@ pub enum Access {
     /// network, and of `/run` it is shown only that socket's folder and what says it is alive: Landlock cannot
     /// say which Unix socket a process connects to. Only proxy has it.
     Caddy,
+    /// Connects out to any address but link-local and multicast ones, so that no cloud metadata service is in
+    /// reach (`IPAddressDeny=`), and listens on nothing. It shares the host's network namespace, resolves names
+    /// and reads the certificate authorities. Destinations are typed by the owner after the unit is shipped, so
+    /// it cannot be narrower: that it connects only to what is configured is a rule of its code. Only notify
+    /// has it.
+    Outbound,
 }
 
 /// The files that declare one module, to be shipped in the package as they are.
@@ -78,7 +85,7 @@ pub fn units(name: &str, program: &str, access: Access) -> io::Result<Units> {
         return refuse("a module's program is a plain path under /usr");
     }
     let unit = format!("porthmos-module-{name}");
-    let (mut allowed, mut families) = ("", "AF_UNIX");
+    let (mut allowed, mut families, mut denied, mut core) = ("", "AF_UNIX", "any", "");
     let mut umask = "0077";
     let (network, home, hostname, processes) = match access {
         Access::Nothing => ("PrivateNetwork=yes\n", "yes", "yes", "ProcSubset=pid"),
@@ -99,6 +106,14 @@ pub fn units(name: &str, program: &str, access: Access) -> io::Result<Units> {
                             ReadWritePaths=-/var/lib/porthmos-caddy\n\
                             PrivateNetwork=yes\n";
             (declared, "yes", "yes", "ProcSubset=pid")
+        }
+        Access::Outbound => {
+            (families, denied) = ("AF_UNIX AF_INET AF_INET6", "link-local multicast");
+            // It holds secrets in memory: none of it goes to disk in a dump.
+            core = "LimitCORE=0\n";
+            let declared = "# Declared: connections out, in the host's network namespace, to anything but link-local\n\
+                            # and multicast addresses. It listens on nothing.\n";
+            (declared, "yes", "no", "ProcSubset=pid")
         }
         // Home is read-only rather than hidden so that its disk is still counted; Landlock keeps it unread.
         // A hostname of its own would not follow the server's.
@@ -139,13 +154,13 @@ UMask={umask}
 
 MemoryMax=64M
 MemorySwapMax=0
-TasksMax=32
+{core}TasksMax=32
 CPUQuota=25%
 
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes
-{network}IPAddressDeny=any
+{network}IPAddressDeny={denied}
 {allowed}RestrictAddressFamilies={families}
 ProtectSystem=strict
 ProtectHome={home}
@@ -301,6 +316,18 @@ fn confine_files(folder: &Path, access: Access, ports: &[u16]) -> Result<(), Box
         Access::Nothing | Access::Loopback => &[],
         // The folder, as the file in it may be replaced.
         Access::Caddy => &["/etc/caddy"],
+        // What resolving a name and checking a certificate read. systemd-resolved and `update-ca-certificates`
+        // replace their files, so their folders are named.
+        // shortcut: a replaced /etc/hosts or nsswitch.conf is not read again until the module restarts.
+        Access::Outbound => &[
+            "/etc/resolv.conf",
+            "/run/systemd/resolve",
+            "/etc/hosts",
+            "/etc/host.conf",
+            "/etc/nsswitch.conf",
+            "/etc/gai.conf",
+            "/etc/ssl/certs",
+        ],
         // The two KVM modules for `nested` alone; one that is not loaded is left out.
         Access::ReadHost => {
             &["/proc", "/sys/class/net", "/sys/devices", "/sys/module/kvm_intel", "/sys/module/kvm_amd"]
@@ -336,11 +363,14 @@ fn rules(access: Access) -> Result<RulesetCreated, RulesetError> {
         .handle_access(AccessFs::from_all(FILES))?
         // A module signals neither the Node nor another module. This is what needs Linux 6.12.
         .scope(Scope::Signal)?;
+    // Nothing and ReadHost can make no socket at all.
     match access {
         Access::Loopback => rules = rules.handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)?,
         // Its sockets are files; the ones without a file stay out of reach.
         Access::Caddy => rules = rules.scope(Scope::AbstractUnixSocket)?,
-        // These can make no socket at all.
+        // It may connect anywhere, but takes no port; nor, sharing the host's network namespace, does it
+        // reach the host's abstract Unix sockets.
+        Access::Outbound => rules = rules.handle_access(AccessNet::BindTcp)?.scope(Scope::AbstractUnixSocket)?,
         Access::Nothing | Access::ReadHost => {}
     }
     rules.create()
@@ -391,6 +421,20 @@ fn confine_calls(access: Access) -> Result<(), Box<dyn std::error::Error + Send 
         rules.remove(&libc::SYS_connect);
         rules.insert(libc::SYS_socket, all_but_unix_stream()?);
     }
+    if access == Access::Outbound {
+        // TCP, and UDP for names; nothing listens. No new Unix datagram socket, to turn towards another.
+        // shortcut: resolving a name needs `connect` and `sendmmsg`, which would also turn the socket to systemd
+        // towards another local datagram socket; refuse them by descriptor if that ever matters.
+        rules.remove(&libc::SYS_connect);
+        rules.remove(&libc::SYS_sendmmsg);
+        rules.insert(libc::SYS_bind, Vec::new());
+        rules.insert(libc::SYS_listen, Vec::new());
+        // A stream pair, which the runtime makes, cannot be turned elsewhere; a datagram pair could.
+        let other =
+            SeccompCondition::new(1, SeccompCmpArgLen::Dword, SeccompCmpOp::MaskedEq(0xf), libc::SOCK_DGRAM as u64)?;
+        rules.insert(libc::SYS_socketpair, vec![SeccompRule::new(vec![other])?]);
+        rules.insert(libc::SYS_socket, all_but_internet()?);
+    }
     // `sendto` with an address; without one it is `send`, to whoever the socket already talks to.
     let addressed = SeccompCondition::new(4, SeccompCmpArgLen::Qword, SeccompCmpOp::Ne, 0)?;
     rules.insert(libc::SYS_sendto, vec![SeccompRule::new(vec![addressed])?]);
@@ -410,6 +454,20 @@ fn all_but_unix_stream() -> Result<Vec<SeccompRule>, seccompiler::BackendError> 
     let is = |argument, op, value: i32| SeccompCondition::new(argument, SeccompCmpArgLen::Dword, op, value as u64);
     let mut rules = vec![SeccompRule::new(vec![is(0, SeccompCmpOp::Ne, libc::AF_UNIX)?])?];
     for kind in [libc::SOCK_DGRAM, libc::SOCK_RAW, libc::SOCK_SEQPACKET] {
+        rules.push(SeccompRule::new(vec![is(1, SeccompCmpOp::MaskedEq(0xf), kind)?])?);
+    }
+    Ok(rules)
+}
+
+/// When to refuse `socket(family, type, protocol)`: unless it is an internet socket of TCP or UDP.
+fn all_but_internet() -> Result<Vec<SeccompRule>, seccompiler::BackendError> {
+    let is = |argument, op, value: i32| SeccompCondition::new(argument, SeccompCmpArgLen::Dword, op, value as u64);
+    let not = |argument, value| is(argument, SeccompCmpOp::Ne, value);
+    let mut rules = vec![
+        SeccompRule::new(vec![not(0, libc::AF_INET)?, not(0, libc::AF_INET6)?])?,
+        SeccompRule::new(vec![not(2, 0)?, not(2, libc::IPPROTO_TCP)?, not(2, libc::IPPROTO_UDP)?])?,
+    ];
+    for kind in [libc::SOCK_RAW, libc::SOCK_RDM, libc::SOCK_SEQPACKET, libc::SOCK_DCCP] {
         rules.push(SeccompRule::new(vec![is(1, SeccompCmpOp::MaskedEq(0xf), kind)?])?);
     }
     Ok(rules)
