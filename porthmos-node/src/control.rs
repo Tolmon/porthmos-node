@@ -38,7 +38,8 @@ pub enum Kind {
     /// Where notifications go (see `notify`). Only the `control` command writes it: whoever can, decides where
     /// the secrets it names are sent, so it is not the operator's to write over the socket.
     Channel,
-    /// What the checks module tries (see `checks`). Only the `control` command writes it.
+    /// What the checks module tries (see `checks`). Whoever writes one can have the server probe private
+    /// addresses, so over the socket it is the owner's.
     Check,
 }
 
@@ -58,6 +59,7 @@ impl From<ItemKind> for Kind {
         match kind {
             ItemKind::Server => Self::Server,
             ItemKind::Desired => Self::Desired,
+            ItemKind::Check => Self::Check,
         }
     }
 }
@@ -83,6 +85,11 @@ pub(crate) fn change_in(
     if name.is_empty() || name.len() > MAX_NAME_BYTES || name.chars().any(char::is_control) {
         return Err(invalid("a name is 1 to 128 bytes without control characters"));
     }
+    // Only the `control` command comes without a role: whoever can run it can write the database anyway.
+    let below_owner = by.roles.first().is_some_and(|role| role != Role::Owner.word());
+    if kind == Kind::Check && below_owner {
+        return Err(Role::Owner.missing());
+    }
     let body = body.map(object).transpose()?;
     if kind == Kind::Channel
         && let Some(body) = &body
@@ -106,12 +113,8 @@ pub(crate) fn change_in(
             None => Err(Error::new("node.control_not_found")),
         };
     }
-    // Publishing a port is the owner's to decide. A rename is a remove and a set, so both are judged. Only the
-    // `control` command comes without a role: whoever can run it can write the database anyway.
-    if kind == "desired"
-        && by.roles.first().is_some_and(|role| role != Role::Owner.word())
-        && route_table(current.as_deref())? != route_table(body.as_deref())?
-    {
+    // Publishing a port is the owner's to decide. A rename is a remove and a set, so both are judged.
+    if kind == "desired" && below_owner && route_table(current.as_deref())? != route_table(body.as_deref())? {
         return Err(Role::Owner.missing());
     }
     let changed_by = serde_json::to_string(by).map_err(failed)?;
