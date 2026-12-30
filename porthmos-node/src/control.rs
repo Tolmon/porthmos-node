@@ -14,7 +14,7 @@ use porthmos_api::control::{Item, ItemKey, ItemKind, MAX_PER_PAGE};
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
 use porthmos_ops::Subject;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 
 use crate::{handler, store, tasks};
@@ -33,10 +33,19 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn word(self) -> &'static str {
+    pub(crate) fn word(self) -> &'static str {
         match self {
             Self::Server => "server",
             Self::Desired => "desired",
+        }
+    }
+}
+
+impl From<ItemKind> for Kind {
+    fn from(kind: ItemKind) -> Self {
+        match kind {
+            ItemKind::Server => Self::Server,
+            ItemKind::Desired => Self::Desired,
         }
     }
 }
@@ -49,20 +58,29 @@ impl Kind {
 pub fn change(
     db: &mut Connection, log: &AuditLog, by: &Subject, kind: Kind, name: &str, body: Option<&str>,
 ) -> Result<u64, Error> {
+    let entry = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
+    let revision = change_in(&entry, log, by, kind, name, body)?;
+    entry.commit().map_err(failed)?;
+    Ok(revision)
+}
+
+/// `change` as part of the caller's transaction, which has to be committed.
+pub(crate) fn change_in(
+    entry: &Transaction, log: &AuditLog, by: &Subject, kind: Kind, name: &str, body: Option<&str>,
+) -> Result<u64, Error> {
     if name.is_empty() || name.len() > MAX_NAME_BYTES || name.chars().any(char::is_control) {
         return Err(invalid("a name is 1 to 128 bytes without control characters"));
     }
     let body = body.map(object).transpose()?;
     let kind = kind.word();
 
-    let entry = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
     let current: Option<String> = entry
         .query_row("SELECT body FROM item WHERE kind = ?1 AND name = ?2", [kind, name], |row| row.get(0))
         .optional()
         .map_err(failed)?;
     if current == body {
         return match body {
-            Some(_) => revision(&entry),
+            Some(_) => revision(entry),
             None => Err(Error::new("node.control_not_found")),
         };
     }
@@ -83,9 +101,9 @@ pub fn change(
     }
     .map_err(failed)?;
     let action = if body.is_some() { "node.control_set" } else { "node.control_remove" };
-    let payload = json!({ "subject": by.label(), "resource": format!("{kind}/{name}"), "revision": made });
+    let resource = format!("{kind}/{name}");
+    let payload = json!({ "subject": by.label(), "role": by.roles.first(), "resource": resource, "revision": made });
     handler::append(log, by, action, Outcome::Ok, payload)?;
-    entry.commit().map_err(failed)?;
     Ok(made as u64)
 }
 
@@ -112,10 +130,7 @@ pub fn status(db: &mut Connection) -> Result<Value, Error> {
 pub fn page(
     db: &mut Connection, after: Option<&ItemKey>, budget: usize,
 ) -> Result<(u64, Vec<Item>, Option<ItemKey>), Error> {
-    let word = |kind| match kind {
-        ItemKind::Server => Kind::Server.word(),
-        ItemKind::Desired => Kind::Desired.word(),
-    };
+    let word = |kind| Kind::from(kind).word();
     // No name is empty, so this is before the first.
     let (kind, name) = after.map_or(("", ""), |key| (word(key.kind), key.name.as_str()));
     let read = db.transaction().map_err(failed)?;

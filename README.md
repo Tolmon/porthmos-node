@@ -1,6 +1,6 @@
 # porthmos-node
 
-The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it answers Hello, checks who is asking, records requests, reports its server, serves the control plane for reading and runs queued tasks; no request over the socket changes anything yet.
+The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it answers Hello, checks who is asking, records requests, reports its server, serves the control plane, lets operators change it and runs queued tasks.
 
 ## What it does
 
@@ -8,10 +8,10 @@ The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks 
 
 - One JSON message per line, from [`porthmos-api`](https://github.com/Tolmon/porthmos-common/tree/main/porthmos-api). The client sends Hello, the Node answers with its own, and closes if they share no version.
 - Who is asking comes from the socket's peer credentials. A later `asking` message must name that same user, with no roles, device or `on_behalf_of`; it gets no reply.
-- A `request` must pass the same check, carry an `operation_id` not used before and an `epoch` no lower than the highest seen. Both are kept in the database, so a restart does not forget them; only the newest 100000 ids are kept. No operation exists yet: an accepted request does nothing and gets no reply. `revision` is not checked.
-- A refused claim, request or unknown peer (but not a successful read) is written to `audit.jsonl` beside the database: a hash-chained log that rotates at 10 MiB and keeps five old files. So that nobody can rotate older entries away, at most 10 refusals per user are written in an hour; the rest are counted, and the count is written as `node.refusals_suppressed` when the hour ends (it is lost if the Node stops first). A module's handler (no module exists yet) also checks the caller's roles and the input, limits time and concurrency, answers `node.unavailable` while a module keeps failing, and audits each call before and after.
+- A `request` (owner only) must pass the same check, carry an `operation_id` not used before and `epoch` 0. The ids are kept in the database, so a restart does not forget them; only the newest 100000 are kept. No operation exists yet: an accepted request does nothing but be audited (it counts against the user's writes) and gets no reply. `revision` is not checked.
+- A refused claim, request, role or unknown peer (but not a successful read) is written to `audit.jsonl` beside the database: a hash-chained log that rotates at 10 MiB and keeps five old files. So that nobody can rotate older entries away, at most 10 refusals per user are written in an hour; the rest are counted, and the count is written as `node.refusals_suppressed` when the hour ends (it is lost if the Node stops first). A module's handler (no module exists yet) also checks the caller's roles and the input, limits time and concurrency, answers `node.unavailable` while a module keeps failing, and audits each call before and after.
 - Anything else gets `refused` with the error code (and the `operation_id`, for a request) and the connection closes. A peer's `refused` is not answered.
-- A message is at most 64 KiB, a connection lasts at most 10 seconds, and 64 run at once.
+- A message is at most 64 KiB, a connection lasts at most 10 seconds, and 256 run at once, 64 of one user.
 - The socket is mode 0660 in a directory that must be closed to other users.
 - Data is one SQLite file, mode 0600 in a directory closed to everyone but the Node (the service uses `/var/lib/porthmos-node/node.db`). Starting a newer Node upgrades it, whole or not at all; a database from a newer Node is refused.
 - Secrets (`secret://project/environment/name`) are encrypted in that file with `node.key`, made at the first start in a folder of its own, named as the database's with `-key` added (the service uses `/var/lib/porthmos-node-key`); a key found beside the database is moved there. Never back the two folders up to the same place. Keep a copy of the key somewhere else: without it the secrets cannot be read, and the Node does not start rather than make a new one, or take one that is not the database's. Inside the Node, a value is read only through a reader limited to an exact list of references, and only the newest value. Every read, set and delete goes into the audit log with who, the reference and the outcome, never the value, and fails if it cannot be written; a change is written as `requested` before it is made and as done after. A refused read of a name that is neither granted nor stored is logged with a keyed fingerprint instead of the text. Past 10 reads of one secret by one reader in an hour, further reads are only counted (`node.reads_suppressed`); refusals are counted as above, separately for each name and outcome. Nothing can set a secret over the socket yet, and no module is sent one.
@@ -31,13 +31,13 @@ sudo -u porthmos porthmos-node control $db queue control.summary   # a task for 
 
 A body is a JSON object of at most 32 KiB, stored as it is: put `secret://` references in it, never a secret. Each change gets the next revision and an entry in a change log (what later replicas will be fed), and is written to `audit.jsonl` with who ran it; if that fails, nothing changes. Recording the same body again changes nothing. It opens no port and needs no running Node.
 
-A client reads them over the socket (capability `control` in `hello`): `control` gives the inventory and the desired state, `tasks` the queued work and its results, one page per connection. Everyone who can open the socket can read all of it. Nothing can be changed or queued over the socket.
+A client reads them over the socket (capability `control` in `hello`): `control` gives the inventory and the desired state, `tasks` the queued work and its results, one page per connection. Every account with a role can read all of it. Operators change it and queue tasks over the socket (capability `write`, see [Users and roles](#users-and-roles)); the `control` command stays and needs no role.
 
 The running Node runs queued tasks one at a time, whether or not a client is connected, and keeps the result. So far the only operation is `control.summary` (the revision and how many items there are). No role is granted to a task, so only operations that read are allowed. A task runs at most once: one cut off by a restart is marked failed (`node.task_interrupted`). At most 100 wait; the newest 1000 are kept.
 
 ## Discovery
 
-`porthmos-module-discovery` reads the server every 5 seconds with the same scripts and parser the desktop uses over SSH ([`porthmos-monitor`](https://github.com/Tolmon/porthmos-monitor)). A client reads the newest report with `discovery` (the capability `discovery` in `hello`): OS, kernel, uptime, CPU, load, memory, disks, network interfaces, listening sockets, and, as the [privileged helper](#privileged-helper) lists them, interface addresses, systemd's services (merged by the desktop's parser) and Docker's containers. Everyone who can open the socket can read it.
+`porthmos-module-discovery` reads the server every 5 seconds with the same scripts and parser the desktop uses over SSH ([`porthmos-monitor`](https://github.com/Tolmon/porthmos-monitor)). A client reads the newest report with `discovery` (the capability `discovery` in `hello`): OS, kernel, uptime, CPU, load, memory, disks, network interfaces, listening sockets, and, as the [privileged helper](#privileged-helper) lists them, interface addresses, systemd's services (merged by the desktop's parser) and Docker's containers. Every account with a role can read it.
 
 It does not report **which process owns a socket**, which would need more than these requests. Established connections and processes are left out too. A report holds at most 64 disks, 64 interfaces (64 addresses each), 256 listening sockets, 256 containers and 2000 services, and must fit in one message of 64 KiB: if it does not, services that are not running (`inactive`) go first, then half of the sockets, containers or services at a time, and `truncated` is set. What the helper cannot list is named in `problems` (`containers`, `services` or `addresses`) and asked for again a minute later. If the module loses the helper it ends, and systemd starts it again.
 
@@ -65,7 +65,7 @@ The Node connects to `/run/porthmos-modules/<name>.sock`, which only the `porthm
 
 Modules tell each other what happened over the event bus (`bus` in the library): an event has a `kind` such as `service.stopped` and what it is `about`, each at most 128 bytes. A module writes it on its stdout and gets the others' on its stdin, both the Node's connection; the Node stamps the sender and announces `module.stopped` itself. A subscriber more than 256 events behind loses the oldest.
 
-A client reads events with `events` (the capability `events` in `hello`), and gets at most 64 at once with a cursor for the next request. With nothing new the Node waits up to 7 seconds, unless 32 requests are waiting already, then answers and closes. It keeps the newest 512 events, at most 128 from one source, in memory: a restart forgets them, and `lost` in the answer tells the client to re-read the current state. Everyone who can open the socket sees every event, so `about` is a name, never a path with credentials, a command or a value.
+A client reads events with `events` (the capability `events` in `hello`), and gets at most 64 at once with a cursor for the next request. With nothing new the Node waits up to 7 seconds, unless 32 requests are waiting already, then answers and closes. It keeps the newest 512 events, at most 128 from one source, in memory: a restart forgets them, and `lost` in the answer tells the client to re-read the current state. Every account with a role sees every event, so `about` is a name, never a path with credentials, a command or a value.
 
 A module is a crate named `porthmos-module-*`. CI fails if one depends on another.
 
@@ -92,7 +92,7 @@ Docker's socket is as good as root, so only a small helper of its own (`porthmos
 - **Services:** `ListUnits` and `ListUnitFiles` on systemd over `/run/dbus/system_bus_socket`, spoken by the helper itself: `systemctl` is not run.
 - **Addresses:** one `RTM_GETADDR` dump on a netlink route socket that systemd makes in the host's network namespace and passes in (`ListenNetlink=route`). The helper stays in a network of its own and cannot make such a socket; with no capability it can change nothing over this one. It could still use it to read the host's links, addresses and routes, or to listen for their changes.
 - **Limits:** each answer within 4 MiB and 5 seconds, one at a time. What cannot be had is answered `{"error":"helper.docker_unavailable"}` (or `services_`, `interfaces_`), never part of a list.
-- **Held by systemd:** root with no capabilities, no network but that one socket, a read-only system, filtered system calls, and only its own program and `/usr/lib` executable. It never starts a program or a shell.
+- **Held by systemd, not contained:** uid 0 with Docker's socket and systemd's bus is as good as full root, so what limits the helper is its code (fixed questions, no arguments). Its unit narrows the rest: root with no capabilities, no network but that one socket, a read-only system, filtered system calls, and only its own program and `/usr/lib` executable. It never starts a program or a shell.
 
 `sudo scripts/helper-check.sh` checks this against a real Docker and systemd. CI runs it in the Debian and Ubuntu virtual machines.
 
@@ -101,13 +101,35 @@ Docker's socket is as good as root, so only a small helper of its own (`porthmos
 ```sh
 cargo deb -p porthmos-node
 sudo apt install ./target/debian/porthmos-node_*.deb
-sudo usermod -aG porthmos "$USER"   # who may connect
+sudo usermod -aG porthmos "$USER"   # who may connect, as a viewer
 python3 scripts/hello.py /run/porthmos-node/node.sock   # after logging in again
 ```
 
+## Users and roles
+
+One Linux account per person. Its role is the groups root puts it in; SSH keys and certificates only decide who may log in to it.
+
+| Role | Groups | May |
+| --- | --- | --- |
+| viewer | `porthmos` | read what the socket offers |
+| operator | `porthmos`, `porthmos-operator` | also set and remove desired state and server entries, and queue tasks |
+| owner | `porthmos`, `porthmos-owner` | all of that; also send `request` |
+
+```sh
+sudo usermod -aG porthmos,porthmos-operator anna
+sudo gpasswd -d anna porthmos-operator   # takes it away
+```
+
+- The Node looks up the account's groups at each connection, not the groups of the SSH session: a removal takes effect at the next connection.
+- What a role does not allow is refused, as is an account in none of these groups (`node.no_role`, `node.needs_operator`, `node.needs_owner`).
+- Every change and every refusal is in `audit.jsonl` with the user, the role and the object (successful reads are not). A user gets 60 changes an hour (`node.write_limit`; a restart starts the count again) and 64 open connections.
+- A change over the socket has `epoch` 0, as there is no control plane yet, and an `operation_id` that is never run twice.
+- Nothing writes a secret over the socket. A user with sudo on the server is above all roles.
+- `sudo scripts/roles-check.sh` checks this on an installed test machine.
+
 ## Reaching it from another machine
 
-The server's sshd is the only way in: the Node opens no port, and sshd forwards its socket as your own account, so the Node sees you and not sshd. The account must be in the `porthmos` group (a connection opened before it joined does not count).
+The server's sshd is the only way in: the Node opens no port, and sshd forwards its socket as your own account, so the Node sees you and not sshd. The account must be in the `porthmos` group (a connection opened before it joined does not count), which makes it a [viewer](#users-and-roles).
 
 ```sh
 ssh -N -L "$XDG_RUNTIME_DIR/porthmos-node.sock:/run/porthmos-node/node.sock" you@server

@@ -12,7 +12,7 @@ use porthmos_api::control::{MAX_PER_PAGE, Task, TaskState};
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
 use porthmos_ops::{Grants, Operation, Policy, Risk, Subject};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
@@ -35,12 +35,19 @@ const LIMITS: Limits =
 /// Queues `operation` for the Node to run and returns the task's id. On disk and audited before this
 /// returns, or not queued.
 pub fn queue(db: &mut Connection, log: &AuditLog, by: &Subject, operation: &str) -> Result<u64, Error> {
+    let entry = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
+    let id = queue_in(&entry, log, by, operation)?;
+    entry.commit().map_err(failed)?;
+    Ok(id)
+}
+
+/// `queue` as part of the caller's transaction, which has to be committed.
+pub(crate) fn queue_in(entry: &Transaction, log: &AuditLog, by: &Subject, operation: &str) -> Result<u64, Error> {
     let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._".contains(&byte);
     if operation.is_empty() || operation.len() > 128 || !operation.bytes().all(plain) {
         return Err(Error::new("node.control_invalid").cause("an operation is lower case, digits, `.` and `_`"));
     }
     let queued_by = serde_json::to_string(by).map_err(failed)?;
-    let entry = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
     let waiting: i64 =
         entry.query_row("SELECT count(*) FROM task WHERE state = 'queued'", [], |row| row.get(0)).map_err(failed)?;
     if waiting >= MAX_QUEUED {
@@ -55,9 +62,10 @@ pub fn queue(db: &mut Connection, log: &AuditLog, by: &Subject, operation: &str)
         .map_err(failed)?;
     let id = entry.last_insert_rowid();
     entry.execute("DELETE FROM task WHERE id <= ?1 AND state IN ('done', 'failed')", [id - KEPT]).map_err(failed)?;
-    let payload = json!({ "subject": by.label(), "resource": format!("task/{id}"), "operation": operation });
+    let payload = json!({
+        "subject": by.label(), "role": by.roles.first(), "resource": format!("task/{id}"), "operation": operation,
+    });
     handler::append(log, by, "node.task_queued", Outcome::Ok, payload)?;
-    entry.commit().map_err(failed)?;
     Ok(id as u64)
 }
 
@@ -125,7 +133,7 @@ pub async fn run(db: Arc<Mutex<Connection>>, log: AuditLog) {
     }
 }
 
-/// No role is granted: whoever queued, only operations that read are allowed until there are roles.
+/// No role is granted here: whoever queued, only operations that read are run.
 fn handler(db: Arc<Mutex<Connection>>, log: AuditLog) -> Handler<ControlEngine> {
     Handler::new("control", ControlEngine(db), Grants::default(), Policy::default(), LIMITS, log)
 }
@@ -156,7 +164,9 @@ async fn next(db: &Mutex<Connection>, handler: &Handler<ControlEngine>) -> Resul
         .optional()
         .map_err(failed)?;
     let Some((id, name, queued_by)) = claimed else { return Ok(false) };
-    let subject: Subject = serde_json::from_str(&queued_by).map_err(failed)?;
+    let mut subject: Subject = serde_json::from_str(&queued_by).map_err(failed)?;
+    // The role let them queue it; to the handler, which grants no role anything, it would mean "ask first".
+    subject.roles.clear();
     let operation = Operation::new(subject, name, format!("task/{id}"), Risk::Read);
     let (state, result, code) = match handler.call(operation).await {
         Ok(result) => ("done", Some(result.to_string()), None),

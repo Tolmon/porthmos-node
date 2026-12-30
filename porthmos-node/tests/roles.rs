@@ -1,0 +1,244 @@
+//! What each role may send over the socket, what the audit log says of it, and the limits of one user.
+
+use std::{fs, os::unix::fs::PermissionsExt, sync::Arc, sync::Mutex, time::Duration};
+
+use nix::unistd::{Gid, Group, Uid, User};
+use porthmos_api::{
+    Hello, Message,
+    control::{self, ItemKind},
+    decode, encode, write,
+};
+use porthmos_audit::{AuditLog, Outcome, Record};
+use porthmos_node::{
+    bus,
+    roles::{Gate, Groups, MAX_WRITES, Role},
+    store,
+};
+use porthmos_ops::Subject;
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+};
+
+fn me() -> String {
+    User::from_uid(Uid::effective()).unwrap().unwrap().name
+}
+
+struct Node {
+    dir: tempfile::TempDir,
+    db: Arc<Mutex<Connection>>,
+}
+
+impl Node {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let db = Arc::new(Mutex::new(store::open(&dir.path().join("node.db"), store::MIGRATIONS).unwrap()));
+        Self { dir, db }
+    }
+
+    /// A gate that gives this test's own account `role`, and no higher one.
+    fn gate(&self, role: Option<Role>) -> Gate {
+        let mine = Group::from_gid(Gid::effective()).unwrap().unwrap().name;
+        let at = |needed| if role >= Some(needed) { mine.clone() } else { "porthmos-test-nobody".into() };
+        let groups = Groups { viewer: at(Role::Viewer), operator: at(Role::Operator), owner: at(Role::Owner) };
+        Gate::new(AuditLog::open(&self.dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap(), groups)
+    }
+
+    /// The last line the Node answers to Hello and `question`.
+    async fn ask(&self, gate: &Gate, question: Vec<u8>) -> Vec<u8> {
+        let (mut peer, node) = UnixStream::pair().unwrap();
+        let (db, gate) = (self.db.clone(), gate.clone());
+        let limit = Duration::from_secs(5);
+        let task = tokio::spawn(async move { porthmos_node::handle(node, limit, &db, &gate, &bus::new()).await });
+        let mut bytes = encode(&Message::Hello(Hello::new("porthmos 0.1.0"))).unwrap();
+        bytes.push(b'\n');
+        bytes.extend(question);
+        bytes.push(b'\n');
+        let _ = peer.write_all(&bytes).await;
+        let _ = peer.shutdown().await;
+        let mut reply = Vec::new();
+        let _ = peer.read_to_end(&mut reply).await;
+        let _ = task.await.unwrap();
+        reply.split(|byte| *byte == b'\n').rfind(|line| !line.is_empty()).unwrap().to_vec()
+    }
+
+    async fn refused(&self, gate: &Gate, question: Vec<u8>) -> String {
+        match decode(&self.ask(gate, question).await).unwrap() {
+            Message::Refused { code, .. } => code,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn write(&self, gate: &Gate, question: &write::Message) -> write::Message {
+        write::decode(&self.ask(gate, write::encode(question).unwrap()).await).unwrap()
+    }
+
+    fn records(&self) -> Vec<Record> {
+        // Newest first.
+        porthmos_audit::read(&self.dir.path().join("audit.jsonl"), 1000).unwrap().0
+    }
+}
+
+fn set(id: &str, name: &str, body: Value) -> write::Message {
+    let Value::Object(body) = body else { panic!("not an object") };
+    let subject = Subject::user(me());
+    let (operation_id, name) = (id.into(), name.into());
+    write::Message::SetItem { subject, operation_id, epoch: 0, kind: ItemKind::Desired, name, body }
+}
+
+fn remove(id: &str, name: &str) -> write::Message {
+    let (subject, operation_id, name) = (Subject::user(me()), id.into(), name.into());
+    write::Message::RemoveItem { subject, operation_id, epoch: 0, kind: ItemKind::Desired, name }
+}
+
+fn queue(id: &str) -> write::Message {
+    let (subject, operation_id) = (Subject::user(me()), id.into());
+    write::Message::QueueTask { subject, operation_id, epoch: 0, operation: "control.summary".into() }
+}
+
+fn bytes(message: &write::Message) -> Vec<u8> {
+    write::encode(message).unwrap()
+}
+
+fn request(epoch: u64) -> Vec<u8> {
+    let (operation_id, operation) = ("r".into(), "logs.search".into());
+    let subject = Subject::user(me());
+    encode(&Message::Request { operation_id, operation, subject, epoch, revision: 0 }).unwrap()
+}
+
+fn reads() -> Vec<Vec<u8>> {
+    let subject = Subject::user(me());
+    vec![
+        encode(&Message::Asking { subject: subject.clone() }).unwrap(),
+        control::encode(&control::Message::Control { subject: subject.clone(), after: None }).unwrap(),
+        control::encode(&control::Message::Tasks { subject, after: None }).unwrap(),
+    ]
+}
+
+#[tokio::test]
+async fn an_account_in_no_role_group_is_refused_everything() {
+    let node = Node::new();
+    let gate = node.gate(None);
+    let mut all = reads();
+    all.extend([bytes(&set("a", "web", json!({}))), request(0)]);
+    for question in all {
+        assert_eq!(node.refused(&gate, question).await, "node.no_role");
+    }
+    let record = &node.records()[0];
+    assert_eq!((record.action.as_str(), record.outcome), ("node.connect", Outcome::Denied));
+    assert_eq!(record.payload["subject"], format!("user:{}", me()));
+    assert_eq!(record.payload["role"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_viewer_reads_and_writes_nothing() {
+    let node = Node::new();
+    let gate = node.gate(Some(Role::Viewer));
+    let page = node.ask(&gate, reads().remove(1)).await;
+    assert!(matches!(control::decode(&page), Ok(control::Message::ControlPage { .. })));
+    for question in [set("a", "web", json!({})), remove("b", "web"), queue("c")] {
+        assert_eq!(node.refused(&gate, bytes(&question)).await, "node.needs_operator");
+    }
+    // Nor may one that could fence out the writes of others.
+    assert_eq!(node.refused(&gate, request(9)).await, "node.needs_owner");
+
+    let revision: i64 = node.db.lock().unwrap().query_row("SELECT count(*) FROM change", [], |r| r.get(0)).unwrap();
+    assert_eq!(revision, 0);
+    let records = node.records();
+    let set = records.iter().find(|record| record.action == "node.control_set").unwrap();
+    assert_eq!(set.outcome, Outcome::Denied);
+    assert_eq!(set.payload["subject"], format!("user:{}", me()));
+    assert_eq!(set.payload["role"], "viewer");
+    assert_eq!(set.payload["resource"], "desired/web");
+    assert_eq!(set.payload["code"], "node.needs_operator");
+}
+
+#[tokio::test]
+async fn an_operator_writes_and_the_log_names_them_and_the_role() {
+    let node = Node::new();
+    let gate = node.gate(Some(Role::Operator));
+    let change = set("a", "web", json!({ "replicas": 2 }));
+    let changed = |id: &str, revision| write::Message::Changed { operation_id: id.into(), revision };
+    assert_eq!(node.write(&gate, &change).await, changed("a", 1));
+    // The same id is not run twice.
+    assert_eq!(node.refused(&gate, bytes(&change)).await, "node.operation_repeated");
+    assert_eq!(node.write(&gate, &remove("b", "web")).await, changed("b", 2));
+    assert_eq!(node.refused(&gate, bytes(&remove("c", "web"))).await, "node.control_not_found");
+    let queued = write::Message::TaskQueued { operation_id: "d".into(), task: 1 };
+    assert_eq!(node.write(&gate, &queue("d")).await, queued);
+    assert_eq!(node.refused(&gate, request(0)).await, "node.needs_owner");
+
+    let records = node.records();
+    let made: Vec<_> = records.iter().rev().filter(|record| record.outcome == Outcome::Ok).collect();
+    let actions: Vec<_> = made.iter().map(|record| record.action.as_str()).collect();
+    assert_eq!(actions, ["node.control_set", "node.control_remove", "node.task_queued"]);
+    for record in made {
+        assert_eq!(record.payload["subject"], format!("user:{}", me()));
+        assert_eq!(record.payload["role"], "operator");
+    }
+}
+
+#[tokio::test]
+async fn a_write_cannot_name_an_epoch() {
+    let node = Node::new();
+    let gate = node.gate(Some(Role::Owner));
+    let mut change = set("a", "web", json!({}));
+    let write::Message::SetItem { epoch, .. } = &mut change else { unreachable!() };
+    *epoch = 1;
+    assert_eq!(node.refused(&gate, bytes(&change)).await, "node.epoch_unsupported");
+    // So the next one is not fenced out.
+    assert!(matches!(node.write(&gate, &set("b", "web", json!({}))).await, write::Message::Changed { .. }));
+}
+
+#[tokio::test]
+async fn one_user_gets_so_many_writes_an_hour() {
+    let node = Node::new();
+    let gate = node.gate(Some(Role::Operator));
+    for number in 0..MAX_WRITES {
+        let change = set(&number.to_string(), "web", json!({ "n": number }));
+        assert!(matches!(node.write(&gate, &change).await, write::Message::Changed { .. }));
+    }
+    let over = set("over", "web", json!({}));
+    assert_eq!(node.refused(&gate, bytes(&over)).await, "node.write_limit");
+    // Reads are not counted.
+    assert!(control::decode(&node.ask(&gate, reads().remove(1)).await).is_ok());
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3601)).await;
+    tokio::time::resume();
+    assert!(matches!(node.write(&gate, &over).await, write::Message::Changed { .. }));
+}
+
+#[tokio::test]
+async fn one_user_cannot_hold_every_connection() {
+    let node = Node::new();
+    let socket_dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(socket_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = socket_dir.path().join("node.sock");
+    let listener = porthmos_node::bind(&path).unwrap();
+    let gate = node.gate(Some(Role::Viewer));
+    let limit = Duration::from_secs(5);
+    tokio::spawn(porthmos_node::serve::<()>(listener, limit, node.db.clone(), gate, bus::new()));
+
+    let mut held = Vec::new();
+    for _ in 0..64 {
+        held.push(UnixStream::connect(&path).await.unwrap());
+    }
+    let mut over = UnixStream::connect(&path).await.unwrap();
+    let mut reply = Vec::new();
+    // Closed at once, well before the connection limit.
+    let closed = tokio::time::timeout(Duration::from_secs(2), over.read_to_end(&mut reply)).await;
+    assert!(closed.is_ok() && reply.is_empty());
+
+    // A closed one gives its place back.
+    drop(held.pop());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut again = UnixStream::connect(&path).await.unwrap();
+    again.write_all(b"junk\n").await.unwrap();
+    let mut reply = Vec::new();
+    again.read_to_end(&mut reply).await.unwrap();
+    assert!(!reply.is_empty());
+}

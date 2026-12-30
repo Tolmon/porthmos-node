@@ -5,14 +5,14 @@ use std::{
     time::Duration,
 };
 
-use nix::unistd::{Uid, User};
+use nix::unistd::{Gid, Group, Uid, User};
 use porthmos_api::{Hello, MAX_MESSAGE_BYTES, Message, decode, discovery, encode};
 use porthmos_audit::{Actor, AuditLog, Entry, Outcome, Record, Rotation};
 use porthmos_error::Error;
 use porthmos_node::{
     CONNECTION_LIMIT,
     bus::{self, Bus, Event},
-    refusals::Refusals,
+    roles::{Gate, Groups, Role},
     store,
 };
 use porthmos_ops::{Subject, SubjectKind};
@@ -45,9 +45,16 @@ fn open_store(dir: &tempfile::TempDir) -> Arc<Mutex<Connection>> {
     Arc::new(Mutex::new(store::open(&dir.path().join("node.db"), store::MIGRATIONS).unwrap()))
 }
 
-/// The audit log the helpers below write beside a test's database.
-fn audit(dir: &tempfile::TempDir) -> Refusals {
-    Refusals::new(open_audit(dir))
+/// The groups that give this test's own account `role`, and no higher one.
+fn groups(role: Option<Role>) -> Groups {
+    let mine = Group::from_gid(Gid::effective()).unwrap().unwrap().name;
+    let at = |needed| if role >= Some(needed) { mine.clone() } else { "porthmos-test-nobody".into() };
+    Groups { viewer: at(Role::Viewer), operator: at(Role::Operator), owner: at(Role::Owner) }
+}
+
+/// A gate that takes this test's account as owner and writes beside a test's database.
+fn audit(dir: &tempfile::TempDir) -> Gate {
+    Gate::new(open_audit(dir), groups(Some(Role::Owner)))
 }
 
 fn open_audit(dir: &tempfile::TempDir) -> AuditLog {
@@ -55,7 +62,7 @@ fn open_audit(dir: &tempfile::TempDir) -> AuditLog {
 }
 
 /// What the Node sends back and how it ends, when a peer sends `bytes` and then stops writing.
-async fn exchange_with(db: &Arc<Mutex<Connection>>, log: &Refusals, bytes: &[u8]) -> (Vec<u8>, Result<(), Error>) {
+async fn exchange_with(db: &Arc<Mutex<Connection>>, log: &Gate, bytes: &[u8]) -> (Vec<u8>, Result<(), Error>) {
     let (mut peer, node) = UnixStream::pair().unwrap();
     let db = db.clone();
     let log = log.clone();
@@ -120,33 +127,51 @@ async fn a_repeated_operation_id_is_refused_also_after_a_restart() {
     assert_eq!(ask(&open_store(&dir), &[request("a", 0)]).await, repeated);
 }
 
+/// Takes `id` at `epoch` as a control plane will, which the socket does not let anyone do yet.
+fn accept(db: &Arc<Mutex<Connection>>, id: &str, epoch: u64) -> Option<String> {
+    store::accept(&mut db.lock().unwrap(), id, epoch, |_| Ok(())).err().map(|error| error.code.into_owned())
+}
+
 #[tokio::test]
 async fn a_stale_epoch_is_refused_also_after_a_restart() {
     let (dir, db) = node_store();
-    assert_eq!(ask(&db, &[request("a", 0), request("b", 7), request("c", 7)]).await, None);
-    let stale = Some(refused("node.epoch_stale", Some("d")));
-    assert_eq!(ask(&db, &[request("d", 6)]).await, stale);
+    for (id, epoch) in [("a", 0), ("b", 7), ("c", 7)] {
+        assert_eq!(accept(&db, id, epoch), None);
+    }
+    let stale = Some("node.epoch_stale".to_owned());
+    assert_eq!(accept(&db, "d", 6), stale);
     drop(db);
     let db = open_store(&dir);
-    assert_eq!(ask(&db, &[request("d", 0)]).await, stale);
+    assert_eq!(accept(&db, "d", 0), stale);
     // The refusal did not use the id up.
-    assert_eq!(ask(&db, &[request("d", 7)]).await, None);
+    assert_eq!(accept(&db, "d", 7), None);
 }
 
 #[tokio::test]
 async fn an_epoch_is_learned_even_from_a_repeated_operation() {
     let (_dir, db) = node_store();
-    assert_eq!(ask(&db, &[request("a", 1)]).await, None);
-    assert!(ask(&db, &[request("a", 2)]).await.is_some());
-    assert_eq!(ask(&db, &[request("b", 1)]).await, Some(refused("node.epoch_stale", Some("b"))));
+    assert_eq!(accept(&db, "a", 1), None);
+    assert!(accept(&db, "a", 2).is_some());
+    assert_eq!(accept(&db, "b", 1).as_deref(), Some("node.epoch_stale"));
 }
 
 #[tokio::test]
-async fn an_epoch_the_database_cannot_hold_is_refused() {
+async fn a_user_cannot_raise_the_epoch() {
     let (_dir, db) = node_store();
-    let too_big = Some(refused("node.epoch_unsupported", Some("a")));
-    assert_eq!(ask(&db, &[request("a", u64::MAX)]).await, too_big);
+    let refusal = Some(refused("node.epoch_unsupported", Some("a")));
+    for epoch in [1, i64::MAX as u64, u64::MAX] {
+        assert_eq!(ask(&db, &[request("a", epoch)]).await, refusal);
+    }
+    // Neither the id nor anyone's later write is held up by it.
     assert_eq!(ask(&db, &[request("a", 0)]).await, None);
+}
+
+#[tokio::test]
+async fn work_that_fails_leaves_its_operation_id_free() {
+    let (_dir, db) = node_store();
+    let failing = |_: &rusqlite::Transaction| Err::<(), _>(Error::new("node.control_not_found"));
+    assert!(store::accept(&mut db.lock().unwrap(), "a", 0, failing).is_err());
+    assert_eq!(accept(&db, "a", 0), None);
 }
 
 #[tokio::test]
@@ -289,18 +314,34 @@ async fn an_unauthorised_peer_is_refused_and_audited() {
     }
     let mut actions: Vec<&str> = records.iter().map(|record| record.action.as_str()).collect();
     actions.sort();
-    assert_eq!(actions, ["logs.search", "node.asking"]);
+    assert_eq!(actions, ["node.asking", "node.request"]);
 }
 
 #[tokio::test]
-async fn a_fenced_request_is_audited_and_an_accepted_one_is_not() {
+async fn an_accepted_request_and_a_refused_one_are_audited_under_our_own_action() {
     let (dir, db) = node_store();
     let log = audit(&dir);
-    let _ = exchange_with(&db, &log, &[hello(), request("a", 0)].concat()).await;
-    assert!(records(&dir).is_empty());
-    let _ = exchange_with(&db, &log, &[hello(), request("a", 0)].concat()).await;
-    assert_eq!(records(&dir)[0].payload["code"], "node.operation_repeated");
-    assert_eq!(records(&dir)[0].payload["operation_id"], "a");
+    for _ in 0..2 {
+        let _ = exchange_with(&db, &log, &[hello(), request("a", 0)].concat()).await;
+    }
+    let seen: Vec<_> = records(&dir).into_iter().map(|r| (r.action, r.outcome, r.payload)).collect();
+    // Newest first.
+    let [(refused, Outcome::Denied, second), (accepted, Outcome::Ok, first)] = &seen[..] else { panic!("{seen:?}") };
+    assert_eq!((accepted.as_str(), refused.as_str()), ("node.request", "node.request"));
+    for payload in [first, second] {
+        assert_eq!((&payload["operation_id"], &payload["resource"]), (&"a".into(), &"logs.search".into()));
+    }
+    assert_eq!(second["code"], "node.operation_repeated");
+}
+
+#[tokio::test]
+async fn an_operator_or_owner_outside_the_viewers_has_no_role() {
+    let (dir, db) = node_store();
+    let without = Groups { viewer: "porthmos-test-nobody".into(), ..groups(Some(Role::Owner)) };
+    let gate = Gate::new(open_audit(&dir), without);
+    let (reply, end) = exchange_with(&db, &gate, &[hello(), request("a", 0)].concat()).await;
+    assert_eq!(end.unwrap_err().code, "node.no_role");
+    assert_eq!(messages(&reply), [refused("node.no_role", None)]);
 }
 
 fn private_dir(mode: u32) -> tempfile::TempDir {
@@ -344,13 +385,7 @@ async fn a_served_socket_answers_after_refusing_a_peer() {
     let dir = private_dir(0o700);
     let path = dir.path().join("node.sock");
     let (data, db) = node_store();
-    tokio::spawn(porthmos_node::serve::<()>(
-        porthmos_node::bind(&path).unwrap(),
-        LIMIT,
-        db,
-        open_audit(&data),
-        bus::new(),
-    ));
+    tokio::spawn(porthmos_node::serve::<()>(porthmos_node::bind(&path).unwrap(), LIMIT, db, audit(&data), bus::new()));
     for (sent, answered) in [(b"junk\n".to_vec(), "refused"), (hello(), "hello")] {
         let mut peer = UnixStream::connect(&path).await.unwrap();
         peer.write_all(&sent).await.unwrap();
@@ -373,7 +408,7 @@ async fn a_flood_of_refusals_does_not_rotate_older_entries_away() {
     // Small files, so that a few hundred records would be enough to lose the first one.
     let log = AuditLog::open_with(&path, chrono::Utc::now, Rotation::new(8192, 2)).unwrap();
     log.append(Entry::new(Actor::System, "test.older", Outcome::Ok)).unwrap();
-    let log = Refusals::new(log);
+    let log = Gate::new(log, groups(Some(Role::Owner)));
     for _ in 0..200 {
         let (reply, _) = exchange_with(&db, &log, &asking(Subject::system())).await;
         // A suppressed refusal is still answered.
@@ -422,7 +457,7 @@ fn served() -> Served {
     let (dir, bus) = (private_dir(0o700), bus::new());
     let listener = porthmos_node::bind(&dir.path().join("node.sock")).unwrap();
     let (data, db) = node_store();
-    tokio::spawn(porthmos_node::serve::<()>(listener, CONNECTION_LIMIT, db, open_audit(&data), bus.clone()));
+    tokio::spawn(porthmos_node::serve::<()>(listener, CONNECTION_LIMIT, db, audit(&data), bus.clone()));
     Served { dir, data, bus }
 }
 
@@ -442,7 +477,7 @@ impl Served {
         peer.read_to_end(&mut reply).await.unwrap();
         match &messages(&reply)[..] {
             [Message::Hello(hello), Message::EventBatch { boot, next, lost, events }] => {
-                assert_eq!(hello.capabilities, ["events", "control", "discovery"]);
+                assert_eq!(hello.capabilities, ["events", "control", "discovery", "write"]);
                 Batch { boot: boot.clone(), next: *next, lost: *lost, events: events.clone() }
             }
             other => panic!("{other:?}"),

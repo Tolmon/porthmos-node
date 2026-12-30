@@ -4,7 +4,7 @@ Description=Porthmos Node
 [Service]
 ExecStart=/usr/bin/porthmos-node /run/porthmos-node/node.sock /var/lib/porthmos-node/node.db
 Restart=on-failure
-# Members of the porthmos group may connect; nobody else can reach the socket.
+# Members of the porthmos group may connect; nobody else can reach the socket. What each may do is in the Node.
 User=porthmos
 Group=porthmos
 RuntimeDirectory=porthmos-node

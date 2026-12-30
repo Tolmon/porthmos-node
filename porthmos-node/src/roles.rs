@@ -1,0 +1,120 @@
+//! Who may do what over the socket. A role is a Linux group of the peer's account, which root assigns with
+//! `usermod -aG`; the account is looked up at each connection, so a removal takes effect at the next one.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    ffi::CString,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use nix::unistd::{Group, User, getgrouplist};
+use porthmos_audit::AuditLog;
+use porthmos_error::Error;
+use tokio::time::Instant;
+
+use crate::refusals::Refusals;
+
+/// Each may do what the ones before it may.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    Viewer,
+    Operator,
+    Owner,
+}
+
+impl Role {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Operator => "operator",
+            Self::Owner => "owner",
+        }
+    }
+
+    /// The code of a refusal for want of this role, so the peer can tell which group is missing.
+    pub(crate) fn missing(self) -> Error {
+        Error::new(match self {
+            Self::Viewer => "node.no_role",
+            Self::Operator => "node.needs_operator",
+            Self::Owner => "node.needs_owner",
+        })
+    }
+}
+
+/// The group that gives each role.
+#[derive(Clone, Debug)]
+pub struct Groups {
+    pub viewer: String,
+    pub operator: String,
+    pub owner: String,
+}
+
+impl Default for Groups {
+    fn default() -> Self {
+        Self { viewer: "porthmos".into(), operator: "porthmos-operator".into(), owner: "porthmos-owner".into() }
+    }
+}
+
+impl Groups {
+    /// The highest role of `user`, or `None`. Every role needs the viewer's group, so leaving it takes them all
+    /// away. A group that does not exist gives nothing; a failed lookup is an error.
+    fn role(&self, user: &User) -> Result<Option<Role>, Error> {
+        let failed = |error: nix::Error| Error::new("node.role_unknown").cause(error);
+        let name = CString::new(user.name.as_str()).map_err(|_| Error::new("node.role_unknown"))?;
+        let member = getgrouplist(&name, user.gid).map_err(failed)?;
+        let is_in = |group: &str| {
+            let group = Group::from_name(group).map_err(failed)?;
+            Ok::<_, Error>(group.is_some_and(|group| member.contains(&group.gid)))
+        };
+        if !is_in(&self.viewer)? {
+            return Ok(None);
+        }
+        Ok(Some(if is_in(&self.owner)? {
+            Role::Owner
+        } else if is_in(&self.operator)? {
+            Role::Operator
+        } else {
+            Role::Viewer
+        }))
+    }
+}
+
+/// The most writes of one user in `WINDOW`, so that one account cannot rotate older entries out of the audit log.
+pub const MAX_WRITES: usize = 60;
+const WINDOW: Duration = Duration::from_secs(60 * 60);
+
+/// What the socket needs to judge a peer. Clones share the allowances.
+///
+/// shortcut: the write counts are kept in memory, so a restart (only root's to do) forgets them.
+#[derive(Clone)]
+pub struct Gate {
+    groups: Groups,
+    pub(crate) log: AuditLog,
+    pub(crate) refusals: Refusals,
+    writes: Arc<Mutex<HashMap<u32, VecDeque<Instant>>>>,
+}
+
+impl Gate {
+    pub fn new(log: AuditLog, groups: Groups) -> Self {
+        Self { groups, refusals: Refusals::new(log.clone()), log, writes: Arc::default() }
+    }
+
+    pub(crate) fn role(&self, user: &User) -> Result<Option<Role>, Error> {
+        self.groups.role(user)
+    }
+
+    /// Takes one of `uid`'s writes, or refuses when the last hour used them all.
+    pub(crate) fn take_write(&self, uid: u32) -> Result<(), Error> {
+        let mut writes = self.writes.lock().expect("no holder of the lock panics");
+        let taken = writes.entry(uid).or_default();
+        while taken.front().is_some_and(|at| at.elapsed() >= WINDOW) {
+            taken.pop_front();
+        }
+        if taken.len() >= MAX_WRITES {
+            return Err(Error::new("node.write_limit"));
+        }
+        taken.push_back(Instant::now());
+        Ok(())
+    }
+}
