@@ -1,0 +1,160 @@
+//! What a `channel` entry of the control plane holds, and what the Node passes this module.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::url::Url;
+
+/// The only secrets a channel may name: what it names is sent wherever it says, so no other may be.
+pub const SECRETS: &str = "secret://node/notify/";
+/// The most channels on one server.
+pub const MAX_CHANNELS: usize = 16;
+
+/// One `channel` entry. Changing it, `test` included, sends a test message.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Channel {
+    Ntfy {
+        /// The topic's address, or the secret that holds it.
+        url: String,
+        /// The secret holding an access token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+        #[serde(default)]
+        test: u64,
+    },
+    Webhook {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+        #[serde(default)]
+        test: u64,
+    },
+    Email {
+        /// `host:port` of the submission server. Port 465 is TLS from the start, any other uses STARTTLS.
+        server: String,
+        from: String,
+        to: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
+        /// The secret holding the password of `user`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(default)]
+        test: u64,
+    },
+}
+
+impl Channel {
+    /// The secrets it names.
+    pub fn secrets(&self) -> impl Iterator<Item = &str> {
+        let named = match self {
+            Self::Ntfy { url, token, .. } | Self::Webhook { url, token, .. } => {
+                [url.starts_with("secret://").then_some(url.as_str()), token.as_deref()]
+            }
+            Self::Email { password, .. } => [password.as_deref(), None],
+        };
+        named.into_iter().flatten()
+    }
+
+    /// What is wrong with it, without repeating any of it.
+    pub fn check(&self) -> Result<(), &'static str> {
+        let name = |byte: u8| byte.is_ascii_alphanumeric() || b"._-".contains(&byte);
+        let ours = |reference: &str| {
+            reference.strip_prefix(SECRETS).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(name))
+        };
+        if !self.secrets().all(ours) {
+            return Err(
+                "a channel's secrets are named secret://node/notify/<name>, and tokens and passwords are only secrets",
+            );
+        }
+        match self {
+            Self::Ntfy { url, .. } | Self::Webhook { url, .. } => {
+                if !url.starts_with("secret://") {
+                    Url::parse(url)?;
+                }
+            }
+            Self::Email { server, from, to, user, password, .. } => {
+                host_port(server).ok_or("server is host:port")?;
+                if !address(from) || !address(to) {
+                    return Err("from and to are plain addresses, such as porthmos@example.com");
+                }
+                if user.is_some() != password.is_some() {
+                    return Err("user and password come together");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn host_port(server: &str) -> Option<(String, u16)> {
+    let url = Url::parse(&format!("https://{server}")).ok()?;
+    (url.path == "/" && server.contains(':') && !server.contains('/')).then_some((url.host, url.port))
+}
+
+/// Nothing that could end a line of SMTP or add a second address.
+fn address(address: &str) -> bool {
+    address.len() <= 254
+        && address.contains('@')
+        && address.bytes().all(|b| b.is_ascii_graphic() && !b"<>,;\"".contains(&b))
+}
+
+/// What the Node tells the module: its channels and the values of the secrets they name. No `Debug`: it holds
+/// secrets.
+#[derive(Serialize, Deserialize)]
+pub struct Config {
+    /// The server's host name, to say in a message.
+    pub server: String,
+    pub channels: Vec<Named>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Named {
+    pub name: String,
+    pub channel: Channel,
+    /// By reference; one that is not stored is left out.
+    #[serde(default)]
+    pub secrets: BTreeMap<String, String>,
+}
+
+impl Named {
+    /// `field` itself, or the value of the secret it names.
+    pub(crate) fn value<'a>(&'a self, field: &'a str) -> Option<&'a str> {
+        if field.starts_with("secret://") { self.secrets.get(field).map(String::as_str) } else { Some(field) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn checked(body: &str) -> Result<(), &'static str> {
+        serde_json::from_str::<Channel>(body).map_err(|_| "shape")?.check()
+    }
+
+    #[test]
+    fn a_channel_names_only_its_own_secrets_and_sends_nothing_in_the_clear() {
+        for good in [
+            r#"{"type":"ntfy","url":"https://ntfy.sh/topic","token":"secret://node/notify/t","test":2}"#,
+            r#"{"type":"webhook","url":"secret://node/notify/hook"}"#,
+            r#"{"type":"webhook","url":"http://127.0.0.1:8080/x"}"#,
+            r#"{"type":"email","server":"mail.example:587","from":"a@x.example","to":"b@x.example","user":"a","password":"secret://node/notify/p"}"#,
+        ] {
+            assert_eq!(checked(good), Ok(()), "{good}");
+        }
+        for bad in [
+            r#"{"type":"webhook","url":"secret://shop/production/db"}"#,
+            r#"{"type":"webhook","url":"secret://node/notify/a/b"}"#,
+            r#"{"type":"webhook","url":"http://example.com/"}"#,
+            r#"{"type":"webhook","url":"https://example.com/","token":"abc"}"#,
+            r#"{"type":"webhook","url":"https://example.com/","extra":1}"#,
+            r#"{"type":"email","server":"mail.example","from":"a@x.example","to":"b@x.example"}"#,
+            r#"{"type":"email","server":"mail.example:587","from":"a@x.example\r\nRCPT","to":"b@x.example"}"#,
+            r#"{"type":"email","server":"mail.example:587","from":"a@x.example","to":"b@x.example","password":"secret://node/notify/p"}"#,
+        ] {
+            assert!(checked(bad).is_err(), "{bad}");
+        }
+    }
+}

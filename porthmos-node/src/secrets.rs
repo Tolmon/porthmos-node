@@ -173,7 +173,7 @@ impl Secrets {
     /// covers the newest value only: a rotated-away one is not readable.
     ///
     /// shortcut: this limits an engine that is handed only the reader; other code in this process can open the
-    /// store. A module's own process is kept from the key by `sandbox` and is sent no secret yet.
+    /// store. A module's own process is kept from the key by `sandbox`; `notify` alone is sent what it may read.
     pub fn reader(self: &Arc<Self>, who: Subject, granted: &[&str]) -> Result<SecretReader, Error> {
         granted.iter().try_for_each(|reference| check(reference))?;
         let granted = granted.iter().map(|&reference| reference.to_owned()).collect();

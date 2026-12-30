@@ -7,9 +7,10 @@ use std::{
     net::TcpListener,
     os::{
         fd::OwnedFd,
+        linux::net::SocketAddrExt,
         unix::{
             fs::DirBuilderExt,
-            net::{UnixDatagram, UnixListener, UnixStream},
+            net::{SocketAddr, UnixDatagram, UnixListener, UnixStream},
         },
     },
     path::PathBuf,
@@ -119,4 +120,37 @@ fn a_loopback_module_reaches_its_ports_and_opens_no_other_socket() {
 fn a_module_not_started_by_systemd_does_not_run() {
     let status = Command::new(probe()).env_clear().stdin(Stdio::null()).status().unwrap();
     assert!(!status.success());
+}
+
+#[test]
+fn a_module_with_outbound_access_connects_out_and_takes_no_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for name in ["own", "other"] {
+        fs::DirBuilder::new().mode(0o700).create(root.join(name)).unwrap();
+    }
+    fs::write(root.join("other/file"), "kept").unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _node = UnixListener::bind(root.join("node.sock")).unwrap();
+    let abstracted = format!("porthmos-probe-{}", std::process::id());
+    let _abstract = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&abstracted).unwrap()).unwrap();
+    let _systemd = UnixDatagram::bind(root.join("notify.sock")).unwrap();
+    let module = UnixListener::bind(root.join("module.sock")).unwrap();
+
+    let mut command = Command::new(probe());
+    command.arg("outbound").env_clear().env("PATH", "/usr/bin:/bin");
+    command.env("STATE_DIRECTORY", root.join("own")).env("NOTIFY_SOCKET", root.join("notify.sock"));
+    command.env("PROBE_OTHER", root.join("other")).env("PROBE_SOCKET", root.join("node.sock"));
+    command.env("PROBE_PORT", tcp.local_addr().unwrap().port().to_string()).env("PROBE_ABSTRACT", abstracted);
+    command.stdin(Stdio::from(OwnedFd::from(module)));
+    let _module = Kill(command.spawn().expect("the probe example is built"));
+
+    let node = UnixStream::connect(root.join("module.sock")).unwrap();
+    node.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut lines = BufReader::new(node).lines().map(Result::unwrap);
+    assert!(lines.any(|line| line.contains("probe.done")), "the module reported nothing");
+
+    let report = fs::read_to_string(root.join("own/report")).unwrap();
+    let worked: Vec<&str> = report.lines().filter_map(|line| line.strip_prefix("true ")).collect();
+    assert_eq!(worked, ["connect over TCP", "resolve a name"], "{report}");
 }

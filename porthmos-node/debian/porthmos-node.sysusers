@@ -5,3 +5,4 @@ g porthmos-owner -
 u porthmos-module-discovery - "Porthmos module discovery"
 u porthmos-module-metrics - "Porthmos module metrics"
 u porthmos-module-scrape - "Porthmos module scrape"
+u porthmos-module-notify - "Porthmos module notify"
