@@ -13,7 +13,7 @@ use porthmos_audit::AuditLog;
 use porthmos_error::Error;
 use tokio::time::Instant;
 
-use crate::refusals::Refusals;
+use crate::{refusals::Refusals, secrets::Secrets};
 
 /// Each may do what the ones before it may.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -93,11 +93,21 @@ pub struct Gate {
     pub(crate) log: AuditLog,
     pub(crate) refusals: Refusals,
     writes: Arc<Mutex<HashMap<u32, VecDeque<Instant>>>>,
+    secrets: Option<Arc<Secrets>>,
 }
 
 impl Gate {
     pub fn new(log: AuditLog, groups: Groups) -> Self {
-        Self { groups, refusals: Refusals::new(log.clone()), log, writes: Arc::default() }
+        Self { groups, refusals: Refusals::new(log.clone()), log, writes: Arc::default(), secrets: None }
+    }
+
+    /// Lets owners change `secrets`, which must hold the database the socket is served from.
+    pub fn with_secrets(self, secrets: Arc<Secrets>) -> Self {
+        Self { secrets: Some(secrets), ..self }
+    }
+
+    pub(crate) fn secrets(&self) -> Option<&Secrets> {
+        self.secrets.as_deref()
     }
 
     pub(crate) fn role(&self, user: &User) -> Result<Option<Role>, Error> {

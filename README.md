@@ -14,7 +14,7 @@ The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks 
 - A message is at most 64 KiB, a connection lasts at most 10 seconds, and 256 run at once, 64 of one user.
 - The socket is mode 0660 in a directory that must be closed to other users.
 - Data is one SQLite file, mode 0600 in a directory closed to everyone but the Node (the service uses `/var/lib/porthmos-node/node.db`). Starting a newer Node upgrades it, whole or not at all; a database from a newer Node is refused.
-- Secrets (`secret://project/environment/name`) are encrypted in that file with `node.key`, made at the first start in a folder of its own, named as the database's with `-key` added (the service uses `/var/lib/porthmos-node-key`); a key found beside the database is moved there. Never back the two folders up to the same place. Keep a copy of the key somewhere else: without it the secrets cannot be read, and the Node does not start rather than make a new one, or take one that is not the database's. Inside the Node, a value is read only through a reader limited to an exact list of references, and only the newest value. Every read, set and delete goes into the audit log with who, the reference and the outcome, never the value, and fails if it cannot be written; a change is written as `requested` before it is made and as done after. A refused read of a name that is neither granted nor stored is logged with a keyed fingerprint instead of the text. Past 10 reads of one secret by one reader in an hour, further reads are only counted (`node.reads_suppressed`); refusals are counted as above, separately for each name and outcome. Nothing can set a secret over the socket yet, and no module is sent one.
+- Secrets (`secret://project/environment/name`) are encrypted in that file with `node.key`, made at the first start in a folder of its own, named as the database's with `-key` added (the service uses `/var/lib/porthmos-node-key`); a key found beside the database is moved there. Never back the two folders up to the same place. Keep a copy of the key somewhere else: without it the secrets cannot be read, and the Node does not start rather than make a new one, or take one that is not the database's. Inside the Node, a value is read only through a reader limited to an exact list of references, and only the newest value. Every read, set and delete goes into the audit log with who, the reference and the outcome, never the value, and fails if it cannot be written; a change is written as `requested` before it is made and as done after. A refused read of a name that is neither granted nor stored is logged with a keyed fingerprint instead of the text. Past 10 reads of one secret by one reader in an hour, further reads are only counted (`node.reads_suppressed`); refusals are counted as above, separately for each name and outcome. Owners set and delete them over the socket (see [Users and roles](#users-and-roles)); no module is sent one yet.
 
 ## Control plane
 
@@ -121,7 +121,7 @@ One Linux account per person. Its role is the groups root puts it in; SSH keys a
 | --- | --- | --- |
 | viewer | `porthmos` | read what the socket offers |
 | operator | `porthmos`, `porthmos-operator` | also set and remove desired state and server entries, and queue tasks |
-| owner | `porthmos`, `porthmos-owner` | all of that; also send `request` |
+| owner | `porthmos`, `porthmos-owner` | all of that; also set and delete secrets, and send `request` |
 
 ```sh
 sudo usermod -aG porthmos,porthmos-operator anna
@@ -132,7 +132,8 @@ sudo gpasswd -d anna porthmos-operator   # takes it away
 - What a role does not allow is refused, as is an account in none of these groups (`node.no_role`, `node.needs_operator`, `node.needs_owner`).
 - Every change and every refusal is in `audit.jsonl` with the user, the role and the object (successful reads are not). A user gets 60 changes an hour (`node.write_limit`; a restart starts the count again) and 64 open connections.
 - A change over the socket has `epoch` 0, as there is no control plane yet, and an `operation_id` that is never run twice.
-- Nothing writes a secret over the socket. A user with sudo on the server is above all roles.
+- Owners set and delete secrets over the socket (capability `secret_write` in `hello`; `set_secret`, `delete_secret`). Nothing reads one back. A value is UTF-8 and travels only in the message, never as an argument or environment variable. The Node wipes every buffer it frees, and never puts a value in an answer, a log or the audit log. The newest 10 versions of a secret are kept.
+- A user with sudo on the server is above all roles.
 - `sudo scripts/roles-check.sh` checks this on an installed test machine.
 
 ## Reaching it from another machine
