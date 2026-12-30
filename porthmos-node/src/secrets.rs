@@ -25,7 +25,7 @@ use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
 use porthmos_manifest::SecretRef;
 use porthmos_ops::Subject;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use zeroize::Zeroizing;
@@ -33,8 +33,11 @@ use zeroize::Zeroizing;
 use crate::{handler, refusals::Refusals, store};
 
 const READ: &str = "node.secret_read";
-const SET: &str = "node.secret_set";
-const DELETE: &str = "node.secret_delete";
+pub(crate) const SET: &str = "node.secret_set";
+pub(crate) const DELETE: &str = "node.secret_delete";
+
+/// The versions kept of one secret; only the newest can be read, so older ones only take room.
+pub const MAX_VERSIONS: u32 = 10;
 
 /// A decrypted value, wiped when dropped. It has no `Display`, and `Debug` shows nothing of it.
 pub struct SecretValue(Zeroizing<Vec<u8>>);
@@ -113,20 +116,30 @@ impl Secrets {
     }
 
     /// Stores `value` as a new version of the secret and returns that version. Versions are never reused,
-    /// so a changed number always means a changed secret. Earlier versions stay until the secret is deleted.
+    /// so a changed number always means a changed secret. The newest `MAX_VERSIONS` stay until the secret is deleted.
     pub fn set(&self, reference: &str, value: &[u8], by: &Subject) -> Result<u64, Error> {
         self.insert(reference, value, by).inspect_err(|error| self.audit_failure(by, SET, reference, error))
     }
 
     fn insert(&self, reference: &str, value: &[u8], by: &Subject) -> Result<u64, Error> {
+        let mut db = self.lock();
+        let change = db.transaction().map_err(failed)?;
+        let version = self.set_in(&change, reference, value, by)?;
+        change.commit().map_err(failed)?;
+        self.audit_done(by, SET, reference);
+        Ok(version)
+    }
+
+    /// `set` as part of the caller's transaction on `database`. After its commit, call `audit_done`.
+    pub(crate) fn set_in(
+        &self, change: &Transaction, reference: &str, value: &[u8], by: &Subject,
+    ) -> Result<u64, Error> {
         check(reference)?;
         let mut nonce = [0; 24];
         getrandom::fill(&mut nonce).map_err(failed)?;
         let fingerprint = hmac(&*self.fingerprints, &[reference.as_bytes(), b"\0", value]);
         let created_by = serde_json::to_string(by).map_err(failed)?;
 
-        let mut db = self.lock();
-        let change = db.transaction().map_err(failed)?;
         change
             .execute(
                 "INSERT INTO secret (path, ciphertext, nonce, created_by, created_at, fingerprint)
@@ -143,9 +156,14 @@ impl Secrets {
         change
             .execute("UPDATE secret SET ciphertext = ?1 WHERE version = ?2", params![sealed, version])
             .map_err(failed)?;
+        change
+            .execute(
+                "DELETE FROM secret WHERE path = ?1 AND version NOT IN
+                 (SELECT version FROM secret WHERE path = ?1 ORDER BY version DESC LIMIT ?2)",
+                params![reference, MAX_VERSIONS],
+            )
+            .map_err(failed)?;
         self.audit(by, SET, reference, Outcome::Requested)?;
-        change.commit().map_err(failed)?;
-        self.audit_done(by, SET, reference);
         Ok(version as u64)
     }
 
@@ -189,29 +207,32 @@ impl Secrets {
     }
 
     fn remove(&self, reference: &str, by: &Subject) -> Result<(), Error> {
-        check(reference)?;
         let mut db = self.lock();
         let change = db.transaction().map_err(failed)?;
-        if change.execute("DELETE FROM secret WHERE path = ?1", [reference]).map_err(failed)? == 0 {
-            return Err(not_found());
-        }
-        self.audit(by, DELETE, reference, Outcome::Requested)?;
+        self.delete_in(&change, reference, by)?;
         change.commit().map_err(failed)?;
         self.audit_done(by, DELETE, reference);
         Ok(())
     }
 
+    /// `delete` as part of the caller's transaction; see `set_in`.
+    pub(crate) fn delete_in(&self, change: &Transaction, reference: &str, by: &Subject) -> Result<(), Error> {
+        check(reference)?;
+        if change.execute("DELETE FROM secret WHERE path = ?1", [reference]).map_err(failed)? == 0 {
+            return Err(not_found());
+        }
+        self.audit(by, DELETE, reference, Outcome::Requested)
+    }
+
     /// A change is written in full twice: as asked for before it is committed, so that nothing changes that
     /// cannot be recorded, and as done only once it is.
-    ///
-    /// shortcut: a loop of successful changes can rotate older entries away; only this process can change a
-    /// secret so far. Bound it when something outside can.
+    /// The socket bounds how many changes one account makes; see `roles::MAX_WRITES`.
     fn audit(&self, by: &Subject, action: &str, reference: &str, outcome: Outcome) -> Result<(), Error> {
         handler::append(&self.log, by, action, outcome, entry(by, reference, None))
     }
 
     /// The change stands, and its `requested` entry is there, whether or not this can be written.
-    fn audit_done(&self, by: &Subject, action: &str, reference: &str) {
+    pub(crate) fn audit_done(&self, by: &Subject, action: &str, reference: &str) {
         if let Err(unwritten) = self.audit(by, action, reference, Outcome::Ok) {
             tracing::error!("audit of a finished secret change failed: {}", unwritten.code);
         }
@@ -249,6 +270,7 @@ impl Secrets {
 fn entry(who: &Subject, reference: &str, code: Option<&str>) -> Value {
     json!({
         "subject": who.label(),
+        "role": who.roles.first(),
         "on_behalf_of": who.on_behalf_of,
         "device": who.device,
         "resource": SecretRef::parse(reference).map(|_| reference),

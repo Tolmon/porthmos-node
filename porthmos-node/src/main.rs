@@ -1,4 +1,10 @@
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    mem::MaybeUninit,
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
+};
 
 use porthmos_audit::AuditLog;
 use porthmos_node::{
@@ -8,6 +14,28 @@ use porthmos_node::{
     supervisor::{Limits, supervise},
     tasks,
 };
+use zeroize::Zeroize;
+
+/// Wipes memory as it is freed: a secret sent over the socket passes through buffers of the JSON parser and
+/// the reader that we cannot reach. `realloc` is left to the default, which frees the old block through here.
+struct Wiping;
+
+// SAFETY: both calls go to the system allocator with the layout given; the block is ours until it is freed.
+unsafe impl GlobalAlloc for Wiping {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        unsafe {
+            std::slice::from_raw_parts_mut(block.cast::<MaybeUninit<u8>>(), layout.size()).zeroize();
+            System.dealloc(block, layout);
+        }
+    }
+}
+
+#[global_allocator]
+static MEMORY: Wiping = Wiping;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -82,9 +110,9 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Held for as long as we run; no module reads a secret yet. Makes the Node key at the first start.
+    // Owners change secrets over the socket; no module reads one yet. Makes the Node key at the first start.
     let secrets = match Secrets::open(&database, log.clone()) {
-        Ok(secrets) => secrets,
+        Ok(secrets) => Arc::new(secrets),
         Err(error) => {
             tracing::error!("cannot open {}: {error}", database.display());
             return ExitCode::FAILURE;
@@ -96,5 +124,12 @@ async fn main() -> ExitCode {
         let socket = PathBuf::from(format!("/run/porthmos-modules/{name}.sock"));
         tokio::spawn(supervise(name, socket, Limits::default(), bus.clone()));
     }
-    porthmos_node::serve(listener, CONNECTION_LIMIT, secrets.database(), Gate::new(log, Groups::default()), bus).await
+    porthmos_node::serve(
+        listener,
+        CONNECTION_LIMIT,
+        secrets.database(),
+        Gate::new(log, Groups::default()).with_secrets(secrets.clone()),
+        bus,
+    )
+    .await
 }

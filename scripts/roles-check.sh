@@ -1,12 +1,12 @@
 #!/bin/bash
 # Roles on the installed Node, with throwaway accounts and the package's groups:
 #   sudo scripts/roles-check.sh
-# Changes the Node's desired state and writes to its audit log: for a test machine only.
+# Changes the Node's desired state, sets and deletes a secret and writes to its audit log: for a test machine only.
 set -euo pipefail
 
 node=/run/porthmos-node/node.sock
 log=/var/lib/porthmos-node/audit.jsonl
-users="pr-viewer pr-operator pr-owner pr-removed pr-none pr-orphan"
+users="pr-viewer pr-operator pr-owner pr-keeper pr-removed pr-none pr-orphan"
 
 cleanup() { for user in $users; do userdel "$user" 2>/dev/null || true; done; }
 trap cleanup EXIT
@@ -16,6 +16,7 @@ getent group porthmos-operator porthmos-owner >/dev/null || fail "the package di
 useradd --no-create-home --groups porthmos pr-viewer
 useradd --no-create-home --groups porthmos,porthmos-operator pr-operator
 useradd --no-create-home --groups porthmos,porthmos-owner pr-owner
+useradd --no-create-home --groups porthmos,porthmos-owner pr-keeper
 useradd --no-create-home --groups porthmos pr-removed
 useradd --no-create-home pr-none
 useradd --no-create-home --groups porthmos-operator,porthmos-owner pr-orphan
@@ -67,6 +68,58 @@ ask pr-operator "{\"type\":\"queue_task\",\"subject\":SUBJECT,\"operation_id\":\
 sleep 3
 ask pr-viewer '{"type":"tasks","subject":SUBJECT}' | grep -q '"queued_by":"user:pr-operator","queued_at":[0-9]*,"state":"done"' ||
     fail "the queued task did not run"
+
+echo "== only an owner sets and deletes a secret, and the value shows nowhere"
+since=$(date '+%Y-%m-%d %H:%M:%S')
+value=roles-check-value-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+ref=secret://roles-check/test/password
+# In pieces, so that no copy of this script's text holds what is searched for.
+secret() { echo "{\"type\":\"$1_secret\",\"subject\":SUBJECT,\"operation_id\":\"$2\",\"epoch\":0,\"reference\":\"${3:-$ref}\"${4:+,\"value\":\"$4\"}}"; }
+answers=
+expect() {
+    local out
+    out=$(ask "$1" "$3")
+    answers+=$out$'\n'
+    grep -q "$2" <<<"$out" || fail "$1: expected $2, got $out"
+}
+expect pr-viewer node.needs_owner "$(secret set "$run-s1" "" "$value")"
+expect pr-operator node.needs_owner "$(secret set "$run-s2" "" "$value")"
+expect pr-operator node.needs_owner "$(secret delete "$run-s3")"
+expect pr-keeper '"type":"secret_set"' "$(secret set "$run-s4" "" "$value")"
+expect pr-keeper node.operation_repeated "$(secret set "$run-s4" "" "$value")"
+expect pr-keeper node.secret_ref "$(secret set "$run-s5" "$value" "$value")"
+expect pr-keeper api.invalid_message "$(secret set "$run-s6" "" "$value" | sed 's/"epoch":0/"epoch":"x"/')"
+# The Node's memory: every buffer the value passed through was wiped.
+python3 - "$(systemctl show -p MainPID --value porthmos-node)" 3<<<"$value" <<'END' || fail "the value is still in the Node's memory"
+import os, sys
+pid, value = sys.argv[1], os.fdopen(3, "rb").read().strip()
+seen = 0
+with open(f"/proc/{pid}/mem", "rb", 0) as memory:
+    for line in open(f"/proc/{pid}/maps"):
+        span, mode = line.split()[:2]
+        start, end = (int(part, 16) for part in span.split("-"))
+        if "r" not in mode or "w" not in mode:
+            continue
+        memory.seek(start)
+        data = memory.read(end - start)
+        seen += len(data)
+        assert value not in data, line
+assert seen > 1 << 16, seen
+END
+expect pr-keeper '"type":"secret_deleted"' "$(secret delete "$run-s7")"
+expect pr-keeper node.secret_not_found "$(secret delete "$run-s8")"
+! grep -q "$value" <<<"$answers" || fail "an answer holds the value"
+! grep -rqa "$value" /var/lib/porthmos-node || fail "the value is on disk or in the audit log"
+! journalctl --since "$since" --no-pager | grep -q "$value" || fail "the value is in the journal"
+python3 - $log <<'END' || fail "the log does not name the secret writes"
+import json, sys
+seen = {(r["action"], r["outcome"], r["payload"].get("subject"), r["payload"].get("role"))
+        for r in map(json.loads, open(sys.argv[1]))}
+for action in ["node.secret_set", "node.secret_delete"]:
+    for outcome, user, role in [("denied", "pr-operator", "operator"), ("requested", "pr-keeper", "owner"),
+                                ("ok", "pr-keeper", "owner")]:
+        assert (action, outcome, "user:" + user, role) in seen, (action, outcome, user)
+END
 
 echo "== a removal takes effect at the next connection, from a session that still has the group"
 gpasswd -a pr-removed porthmos-operator >/dev/null

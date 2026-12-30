@@ -6,13 +6,13 @@ use nix::unistd::{Gid, Group, Uid, User};
 use porthmos_api::{
     Hello, Message,
     control::{self, ItemKind},
-    decode, encode, write,
+    decode, encode, secret, write,
 };
 use porthmos_audit::{AuditLog, Outcome, Record};
 use porthmos_node::{
     bus,
     roles::{Gate, Groups, MAX_WRITES, Role},
-    store,
+    secrets::{MAX_VERSIONS, Secrets},
 };
 use porthmos_ops::Subject;
 use rusqlite::Connection;
@@ -29,14 +29,20 @@ fn me() -> String {
 struct Node {
     dir: tempfile::TempDir,
     db: Arc<Mutex<Connection>>,
+    secrets: Arc<Secrets>,
 }
 
 impl Node {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let db = Arc::new(Mutex::new(store::open(&dir.path().join("node.db"), store::MIGRATIONS).unwrap()));
-        Self { dir, db }
+        // The key goes into a folder beside the database's, so that one is not the temporary folder itself.
+        let state = dir.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let log = AuditLog::open(&state.join("audit.jsonl"), chrono::Utc::now).unwrap();
+        let secrets = Arc::new(Secrets::open(&state.join("node.db"), log).unwrap());
+        Self { dir, db: secrets.database(), secrets }
     }
 
     /// A gate that gives this test's own account `role`, and no higher one.
@@ -44,7 +50,8 @@ impl Node {
         let mine = Group::from_gid(Gid::effective()).unwrap().unwrap().name;
         let at = |needed| if role >= Some(needed) { mine.clone() } else { "porthmos-test-nobody".into() };
         let groups = Groups { viewer: at(Role::Viewer), operator: at(Role::Operator), owner: at(Role::Owner) };
-        Gate::new(AuditLog::open(&self.dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap(), groups)
+        let log = AuditLog::open(&self.dir.path().join("state/audit.jsonl"), chrono::Utc::now).unwrap();
+        Gate::new(log, groups).with_secrets(self.secrets.clone())
     }
 
     /// The last line the Node answers to Hello and `question`.
@@ -78,7 +85,7 @@ impl Node {
 
     fn records(&self) -> Vec<Record> {
         // Newest first.
-        porthmos_audit::read(&self.dir.path().join("audit.jsonl"), 1000).unwrap().0
+        porthmos_audit::read(&self.dir.path().join("state/audit.jsonl"), 1000).unwrap().0
     }
 }
 
@@ -241,4 +248,93 @@ async fn one_user_cannot_hold_every_connection() {
     let mut reply = Vec::new();
     again.read_to_end(&mut reply).await.unwrap();
     assert!(!reply.is_empty());
+}
+
+const REF: &str = "secret://shop/prod/db-password";
+const VALUE: &str = "hunter2-correct-horse-battery";
+
+fn set_secret(id: &str, reference: &str, value: &str) -> secret::Message {
+    let (subject, operation_id, reference) = (Subject::user(me()), id.into(), reference.into());
+    let value = secret::SecretText::new(value.into());
+    secret::Message::SetSecret { subject, operation_id, epoch: 0, reference, value }
+}
+
+fn delete_secret(id: &str, reference: &str) -> secret::Message {
+    let (subject, operation_id, reference) = (Subject::user(me()), id.into(), reference.into());
+    secret::Message::DeleteSecret { subject, operation_id, epoch: 0, reference }
+}
+
+fn granted_read(node: &Node) -> Result<Vec<u8>, String> {
+    let module = Subject::new(porthmos_ops::SubjectKind::System, "deploy");
+    let reader = node.secrets.reader(module, &[REF]).unwrap();
+    reader.get(REF).map(|value| value.expose().to_vec()).map_err(|error| error.code.to_string())
+}
+
+fn secret_bytes(message: &secret::Message) -> Vec<u8> {
+    secret::encode(message).unwrap()
+}
+
+impl Node {
+    async fn change(&self, gate: &Gate, question: &secret::Message) -> secret::Message {
+        secret::decode(&self.ask(gate, secret_bytes(question)).await).unwrap()
+    }
+
+    fn audit_text(&self) -> String {
+        fs::read_to_string(self.dir.path().join("state/audit.jsonl")).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn only_an_owner_sets_and_deletes_a_secret_and_the_value_is_nowhere() {
+    let node = Node::new();
+    for role in [Role::Viewer, Role::Operator] {
+        let gate = node.gate(Some(role));
+        for question in [set_secret("a", REF, VALUE), delete_secret("b", REF)] {
+            assert_eq!(node.refused(&gate, secret_bytes(&question)).await, "node.needs_owner");
+        }
+    }
+    assert_eq!(granted_read(&node), Err("node.secret_not_found".into()));
+
+    let gate = node.gate(Some(Role::Owner));
+    let set = set_secret("c", REF, VALUE);
+    assert_eq!(node.change(&gate, &set).await, secret::Message::SecretSet { operation_id: "c".into(), version: 1 });
+    assert_eq!(granted_read(&node), Ok(VALUE.as_bytes().to_vec()));
+    assert_eq!(node.refused(&gate, secret_bytes(&set)).await, "node.operation_repeated");
+    // The value where the name goes.
+    assert_eq!(node.refused(&gate, secret_bytes(&set_secret("d", VALUE, VALUE))).await, "node.secret_ref");
+    let deleted = secret::Message::SecretDeleted { operation_id: "e".into() };
+    assert_eq!(node.change(&gate, &delete_secret("e", REF)).await, deleted);
+    assert_eq!(node.refused(&gate, secret_bytes(&delete_secret("f", REF))).await, "node.secret_not_found");
+    assert_eq!(granted_read(&node), Err("node.secret_not_found".into()));
+
+    assert!(!node.audit_text().contains(VALUE));
+    let records = node.records();
+    let found = |action: &str, outcome, role: &str| {
+        records.iter().any(|record| {
+            record.action == action
+                && record.outcome == outcome
+                && record.payload["role"] == role
+                && record.payload["subject"] == format!("user:{}", me())
+        })
+    };
+    for action in ["node.secret_set", "node.secret_delete"] {
+        for role in ["viewer", "operator"] {
+            assert!(found(action, Outcome::Denied, role), "{action} {role}");
+        }
+        assert!(found(action, Outcome::Requested, "owner") && found(action, Outcome::Ok, "owner"), "{action}");
+    }
+}
+
+#[tokio::test]
+async fn secret_writes_are_counted_and_old_versions_are_dropped() {
+    let node = Node::new();
+    let gate = node.gate(Some(Role::Owner));
+    for number in 0..MAX_WRITES {
+        let answer = node.change(&gate, &set_secret(&number.to_string(), REF, &format!("value-{number}"))).await;
+        assert!(matches!(answer, secret::Message::SecretSet { .. }));
+    }
+    assert_eq!(node.refused(&gate, secret_bytes(&set_secret("over", REF, VALUE))).await, "node.write_limit");
+    let kept: u32 = node.db.lock().unwrap().query_row("SELECT count(*) FROM secret", [], |r| r.get(0)).unwrap();
+    assert_eq!(kept, MAX_VERSIONS);
+    assert_eq!(granted_read(&node), Ok(format!("value-{}", MAX_WRITES - 1).into_bytes()));
 }
