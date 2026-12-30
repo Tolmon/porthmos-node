@@ -175,7 +175,7 @@ It needs `porthmos-node` on the server's `PATH` (the package installs it in `/us
 
 ## Releases
 
-Pushing a tag `v<version>` on `main`, matching the version in `Cargo.toml`, publishes for Linux x86_64 and arm64 (glibc 2.35 or newer):
+Pushing a tag `v<version>` on `main`, matching the version in `Cargo.toml`, publishes for Linux x86_64 and arm64 (the supported systems are listed above; arm64 is not tested):
 
 - `porthmos-node_amd64.deb`, `porthmos-node_arm64.deb`: the whole Node, with its modules and units. Install the Node with these.
 - `porthmos-node-*.tar.gz`: the `porthmos-node` binary and the license only, in the form the updater takes.
