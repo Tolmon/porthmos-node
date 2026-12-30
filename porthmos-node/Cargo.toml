@@ -14,6 +14,7 @@ porthmos-audit.workspace = true
 chrono.workspace = true
 porthmos-manifest.workspace = true
 porthmos-module-discovery = { path = "../porthmos-module-discovery" }
+porthmos-module-metrics = { path = "../porthmos-module-metrics" }
 porthmos-monitor.workspace = true
 porthmos-error.workspace = true
 porthmos-log.workspace = true
@@ -46,10 +47,12 @@ maintainer-scripts = "debian/"
 systemd-units = [
     { enable = true },
     { unit-name = "porthmos-module-discovery", enable = true },
+    { unit-name = "porthmos-module-metrics", enable = true },
     # Socket-activated: it serves on the socket systemd holds.
     { unit-name = "porthmos-helper", enable = true },
 ]
 assets = [
     ["target/release/porthmos-node", "usr/bin/", "755"],
     ["target/release/porthmos-module-discovery", "usr/bin/", "755"],
+    ["target/release/porthmos-module-metrics", "usr/bin/", "755"],
 ]

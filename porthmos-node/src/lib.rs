@@ -17,8 +17,9 @@ pub mod supervisor;
 pub mod tasks;
 
 /// The modules the package ships, each with its units in `debian/`.
-pub const MODULES: [&str; 1] = [DISCOVERY];
+pub const MODULES: [&str; 2] = [DISCOVERY, METRICS];
 const DISCOVERY: &str = "discovery";
+const METRICS: &str = "metrics";
 
 pub use module::check_kernel;
 
@@ -36,7 +37,7 @@ use nix::unistd::{Uid, User};
 use porthmos_api::{
     API_VERSIONS, EVENTS_CAPABILITY, Hello, MAX_MESSAGE_BYTES, Message,
     control::{self as wire, ItemKind},
-    decode, discovery, encode, negotiate, write,
+    decode, discovery, encode, metrics, negotiate, write,
 };
 use porthmos_audit::Outcome;
 use porthmos_error::Error;
@@ -235,6 +236,9 @@ fn permit(incoming: &Incoming) -> Option<(Role, Pending)> {
         Incoming::Discovery(discovery::Message::Discovery { subject }) => {
             asked(Viewer, "node.discovery_read", subject, None, None)
         }
+        Incoming::Metrics(metrics::Message::Metrics { subject, .. }) => {
+            asked(Viewer, "node.metrics_read", subject, None, None)
+        }
         Incoming::Control(wire::Message::Control { subject, .. }) => {
             asked(Viewer, "node.control_read", subject, None, None)
         }
@@ -252,6 +256,7 @@ fn permit(incoming: &Incoming) -> Option<(Role, Pending)> {
         }
         Incoming::Node(Message::Hello(_) | Message::Refused { .. } | Message::EventBatch { .. })
         | Incoming::Discovery(discovery::Message::DiscoveryReport { .. })
+        | Incoming::Metrics(metrics::Message::MetricsPage { .. })
         | Incoming::Control(wire::Message::ControlPage { .. } | wire::Message::TaskPage { .. })
         | Incoming::Write(write::Message::Changed { .. } | write::Message::TaskQueued { .. }) => None,
     }
@@ -276,7 +281,8 @@ async fn converse(
     let Some(role) = peer.role else { return Err(Role::Viewer.missing()) };
     // Ours goes out before the versions are compared, so the peer can tell which side to update.
     let mut hello = Hello::new(concat!("porthmos-node ", env!("CARGO_PKG_VERSION")));
-    let capabilities = [EVENTS_CAPABILITY, wire::CAPABILITY, discovery::CAPABILITY, write::CAPABILITY];
+    let capabilities =
+        [EVENTS_CAPABILITY, wire::CAPABILITY, discovery::CAPABILITY, write::CAPABILITY, metrics::CAPABILITY];
     hello.capabilities.extend(capabilities.map(String::from));
     send(stream, &Message::Hello(hello)).await?;
     negotiate(&API_VERSIONS, &theirs)?;
@@ -327,6 +333,11 @@ async fn converse(
                 *pending = None;
                 let (tasks, next) = tasks::page(&database(), after.unwrap_or(0), PAGE_BYTES)?;
                 return send_control(stream, &wire::Message::TaskPage { tasks, next }).await;
+            }
+            Incoming::Metrics(question) => {
+                *pending = None;
+                let page = metrics_page(bus, &question, answer_by).await?;
+                return send_line(stream, metrics::encode(&page)?).await;
             }
             Incoming::Write(message) => {
                 // Still pending while it runs: a change that fails is audited as refused.
@@ -388,6 +399,16 @@ fn latest_discovery(bus: &Bus) -> Option<Box<discovery::Report>> {
         .map(Box::new)
 }
 
+/// The metrics module's answer. It runs apart from us, so what it says is checked like a peer's.
+async fn metrics_page(bus: &Bus, question: &metrics::Message, until: Instant) -> Result<metrics::Message, Error> {
+    let unavailable = || Error::new("node.metrics_unavailable");
+    let answer = bus.ask(METRICS, &metrics::encode(question)?, until).await.ok_or_else(unavailable)?;
+    match metrics::decode(&answer) {
+        Ok(page @ metrics::Message::MetricsPage { .. }) => Ok(page),
+        _ => Err(unavailable()),
+    }
+}
+
 async fn send(stream: &mut BufReader<UnixStream>, message: &Message) -> Result<(), Error> {
     send_line(stream, encode(message)?).await
 }
@@ -430,6 +451,7 @@ async fn read(stream: &mut BufReader<UnixStream>) -> Result<Option<Incoming>, Er
             .map(Incoming::Control)
             .or_else(|_| discovery::decode(&line).map(Incoming::Discovery))
             .or_else(|_| write::decode(&line).map(Incoming::Write))
+            .or_else(|_| metrics::decode(&line).map(Incoming::Metrics))
             .map(Some)
             .map_err(|_| error),
     }
@@ -441,6 +463,7 @@ enum Incoming {
     Control(wire::Message),
     Discovery(discovery::Message),
     Write(write::Message),
+    Metrics(metrics::Message),
 }
 
 fn io_error(error: io::Error) -> Error {

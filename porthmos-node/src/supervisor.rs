@@ -13,11 +13,17 @@ use tokio::{
         UnixStream,
         unix::{OwnedReadHalf, OwnedWriteHalf},
     },
-    sync::broadcast::{Receiver, error::RecvError},
+    sync::{
+        broadcast::{Receiver, error::RecvError},
+        mpsc,
+    },
     time::{Instant, sleep, timeout},
 };
 
-use crate::bus::{self, Bus, Event, MAX_EVENT_BYTES};
+use crate::{
+    DISCOVERY, METRICS,
+    bus::{self, Bus, Event, MAX_ANSWER_BYTES, MAX_EVENT_BYTES},
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -54,11 +60,13 @@ pub fn supervise(name: &str, socket: PathBuf, limits: Limits, bus: Bus) -> impl 
                 Ok(stream) => {
                     let (from, to) = stream.into_split();
                     let mut alive = false;
+                    let lines = bus.link(name);
                     let why = tokio::select! {
                         why = listen(from, name, limits.silence, &bus, &mut alive) => why,
-                        never = feed(to, name, &mut events) => match never {},
+                        never = feed(to, name, &mut events, lines) => match never {},
                     };
                     tracing::warn!("module {name} {why}");
+                    bus.unlink(name);
                     // Whatever it last read is not current any more.
                     bus.set_report(name, None);
                     if alive {
@@ -78,14 +86,14 @@ pub fn supervise(name: &str, socket: PathBuf, limits: Limits, bus: Bus) -> impl 
     }
 }
 
-/// Reads the module's beats (empty lines), reports and events until it goes wrong, and says how. `alive` is set once
+/// Reads the module's beats (empty lines), reports, answers and events until it goes wrong, and says how. `alive` is set once
 /// it has said something.
 async fn listen(from: OwnedReadHalf, name: &str, silence: Duration, bus: &Bus, alive: &mut bool) -> &'static str {
     let mut from = BufReader::new(from);
     let mut line = Vec::new();
     loop {
         line.clear();
-        // As long as an event first; only a report may go on.
+        // As long as an event first; only a report or an answer may go on.
         let mut most = MAX_EVENT_BYTES;
         loop {
             let mut capped = (&mut from).take((most + 1 - line.len()) as u64);
@@ -100,6 +108,8 @@ async fn listen(from: OwnedReadHalf, name: &str, silence: Duration, bus: &Bus, a
                 }
             } else if most == MAX_EVENT_BYTES && line.starts_with(bus::REPORT) {
                 most = bus::REPORT.len() + MAX_REPORT_BYTES + 1;
+            } else if most == MAX_EVENT_BYTES && line.starts_with(bus::ANSWER) {
+                most = MAX_ANSWER_BYTES;
             } else {
                 return "sent too long a line";
             }
@@ -108,7 +118,16 @@ async fn listen(from: OwnedReadHalf, name: &str, silence: Duration, bus: &Bus, a
             continue;
         }
         if let Some(report) = line.strip_prefix(bus::REPORT) {
-            bus.set_report(name, Some(report.trim_ascii_end().to_vec()));
+            let report = report.trim_ascii_end();
+            // Metrics records what discovery reads, rather than read the host itself.
+            if name == DISCOVERY {
+                bus.tell(METRICS, report);
+            }
+            bus.set_report(name, Some(report.to_vec()));
+            continue;
+        }
+        if let Some(answer) = line.strip_prefix(bus::ANSWER) {
+            bus.answered(name, answer.strip_suffix(b"\n").unwrap_or(answer));
             continue;
         }
         match bus::parse(&line, name) {
@@ -120,20 +139,32 @@ async fn listen(from: OwnedReadHalf, name: &str, silence: Duration, bus: &Bus, a
     }
 }
 
-/// Passes the others' events to the module, for as long as it is connected. A module that does not read them
+/// Passes the others' events and the Node's own `lines` to the module, for as long as it is connected. A module that does not read them
 /// holds up only itself: the bus drops the oldest.
-async fn feed(mut to: OwnedWriteHalf, name: &str, events: &mut Receiver<Event>) -> Infallible {
+async fn feed(
+    mut to: OwnedWriteHalf, name: &str, events: &mut Receiver<Event>, mut lines: mpsc::Receiver<Vec<u8>>,
+) -> Infallible {
     loop {
-        match events.recv().await {
-            Ok(event) if event.source == name => {}
-            Ok(event) => {
-                let Ok(line) = bus::line(&event) else { continue };
-                if to.write_all(&line).await.is_err() {
-                    break;
+        let line = tokio::select! {
+            line = lines.recv() => match line {
+                Some(line) => line,
+                None => break,
+            },
+            event = events.recv() => match event {
+                Ok(event) if event.source == name => continue,
+                Ok(event) => match bus::line(&event) {
+                    Ok(line) => line,
+                    Err(_) => continue,
+                },
+                Err(RecvError::Lagged(lost)) => {
+                    tracing::warn!("module {name} missed {lost} events");
+                    continue;
                 }
-            }
-            Err(RecvError::Lagged(lost)) => tracing::warn!("module {name} missed {lost} events"),
-            Err(RecvError::Closed) => break,
+                Err(RecvError::Closed) => break,
+            },
+        };
+        if to.write_all(&line).await.is_err() {
+            break;
         }
     }
     // The module is gone or going; `listen` reports that.

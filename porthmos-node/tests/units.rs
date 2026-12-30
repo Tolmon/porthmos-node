@@ -58,15 +58,19 @@ fn reading_the_host_changes_only_what_it_says() {
 /// The package ships these files; they must say what `units` says.
 #[test]
 fn the_packaged_units_are_the_ones_units_writes() {
-    let units = units("discovery", "/usr/bin/porthmos-module-discovery", Access::ReadHost).unwrap();
-    // One sysusers file for the package: its postinst applies only the one named after it.
-    assert!(include_str!("../debian/porthmos-node.sysusers").contains(&units.sysusers));
-    for (file, expected) in [("service", units.service), ("socket", units.socket)] {
-        let path = format!("{}/debian/porthmos-module-discovery.{file}", env!("CARGO_MANIFEST_DIR"));
-        if std::env::var_os("WRITE_UNITS").is_some() {
-            std::fs::write(&path, &expected).unwrap();
+    let access = [("discovery", Access::ReadHost), ("metrics", Access::Nothing)];
+    assert_eq!(access.map(|(name, _)| name), porthmos_node::MODULES);
+    for (name, access) in access {
+        let units = units(name, &format!("/usr/bin/porthmos-module-{name}"), access).unwrap();
+        // One sysusers file for the package: its postinst applies only the one named after it.
+        assert!(include_str!("../debian/porthmos-node.sysusers").contains(&units.sysusers));
+        for (file, expected) in [("service", units.service), ("socket", units.socket)] {
+            let path = format!("{}/debian/porthmos-module-{name}.{file}", env!("CARGO_MANIFEST_DIR"));
+            if std::env::var_os("WRITE_UNITS").is_some() {
+                std::fs::write(&path, &expected).unwrap();
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected, "{path}; rewrite with WRITE_UNITS=1");
         }
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected, "{path}; rewrite with WRITE_UNITS=1");
     }
 }
 

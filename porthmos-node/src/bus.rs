@@ -5,6 +5,9 @@
 //! own parts subscribe to the `Bus`.
 //! A subscriber that falls more than `CAPACITY` events behind loses the oldest. For clients, the `Bus` also
 //! keeps the newest events in memory, numbered; a restart forgets them.
+//!
+//! On the same connection the Node can also tell one module something: a report for it to record, or a question
+//! it answers (`Bus::ask`, `told` and `answer`).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -13,10 +16,10 @@ use std::{
     time::Duration,
 };
 
-use porthmos_api::{MAX_EVENTS_PER_BATCH, MAX_TEXT_BYTES, Message, encode};
+use porthmos_api::{MAX_EVENTS_PER_BATCH, MAX_MESSAGE_BYTES, MAX_TEXT_BYTES, Message, encode};
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::{Semaphore, broadcast, mpsc, watch},
+    sync::{Semaphore, broadcast, mpsc, oneshot, watch},
     time::{Instant, timeout_at},
 };
 
@@ -31,6 +34,8 @@ const KEPT_PER_SOURCE: usize = 128;
 pub(crate) const MAX_WAIT: Duration = Duration::from_secs(7);
 /// The most reads waiting at once, so that they cannot take every connection.
 const MAX_WAITING: usize = 32;
+/// The most lines waiting to be told to one module, so also its most unanswered questions.
+const MAX_UNTOLD: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
@@ -57,6 +62,15 @@ struct Shared {
     waiting: Semaphore,
     /// Each module's latest report, for as long as it is connected.
     reports: Mutex<HashMap<String, Vec<u8>>>,
+    /// The modules connected, to tell and ask them things.
+    links: Mutex<HashMap<String, Link>>,
+}
+
+struct Link {
+    to: mpsc::Sender<Vec<u8>>,
+    /// The number of the last question.
+    asked: u64,
+    waiting: HashMap<u64, oneshot::Sender<Vec<u8>>>,
 }
 
 #[derive(Default)]
@@ -76,6 +90,7 @@ pub fn new() -> Bus {
         newest: watch::Sender::new(0),
         waiting: Semaphore::new(MAX_WAITING),
         reports: Mutex::default(),
+        links: Mutex::default(),
     }))
 }
 
@@ -92,6 +107,57 @@ impl Bus {
     /// The latest report of `source`, as it sent it: whoever reads it checks it.
     pub fn report(&self, source: &str) -> Option<Vec<u8>> {
         self.0.reports.lock().expect("no holder of the lock panics").get(source).cloned()
+    }
+
+    fn links(&self) -> MutexGuard<'_, HashMap<String, Link>> {
+        self.0.links.lock().expect("no holder of the lock panics")
+    }
+
+    /// The lines to write to module `name`, now that it is connected.
+    pub(crate) fn link(&self, name: &str) -> mpsc::Receiver<Vec<u8>> {
+        let (to, lines) = mpsc::channel(MAX_UNTOLD);
+        self.links().insert(name.into(), Link { to, asked: 0, waiting: HashMap::new() });
+        lines
+    }
+
+    /// The module is gone: whoever waits for its answer gets none.
+    pub(crate) fn unlink(&self, name: &str) {
+        self.links().remove(name);
+    }
+
+    /// Passes a report to module `name`, unless it is not connected or is not keeping up.
+    pub(crate) fn tell(&self, name: &str, report: &[u8]) {
+        if let Some(link) = self.links().get(name) {
+            let _ = link.to.try_send([REPORT, report, b"\n"].concat());
+        }
+    }
+
+    /// Asks module `name` and waits until `until` for its answer. `question` has no line breaks.
+    pub(crate) async fn ask(&self, name: &str, question: &[u8], until: Instant) -> Option<Vec<u8>> {
+        let answer = {
+            let mut links = self.links();
+            let link = links.get_mut(name)?;
+            // Those nobody waits for any more.
+            link.waiting.retain(|_, waiting| !waiting.is_closed());
+            link.asked += 1;
+            let line = [ASK, format!("{} ", link.asked).as_bytes(), question, b"\n"].concat();
+            link.to.try_send(line).ok()?;
+            let (answered, answer) = oneshot::channel();
+            link.waiting.insert(link.asked, answered);
+            answer
+        };
+        timeout_at(until, answer).await.ok()?.ok()
+    }
+
+    /// Takes what module `name` wrote after `ANSWER`.
+    pub(crate) fn answered(&self, name: &str, line: &[u8]) {
+        let Some(space) = line.iter().position(|byte| *byte == b' ') else { return };
+        let Some(id) = std::str::from_utf8(&line[..space]).ok().and_then(|id| id.parse().ok()) else { return };
+        let waiting = self.links().get_mut(name).and_then(|link| link.waiting.remove(&id));
+        if let Some(waiting) = waiting {
+            // Whoever asked may have given up.
+            let _ = waiting.send(line[space + 1..].to_vec());
+        }
     }
 
     /// Keeps the event and passes it on. The error means nobody is subscribed; it is kept all the same.
@@ -194,6 +260,56 @@ pub fn report(report: &[u8]) -> io::Result<()> {
     out.flush()
 }
 
+/// What the Node writes before a question and a module before its answer: one line, the word, the question's
+/// number and the rest.
+const ASK: &[u8] = b"ask ";
+pub(crate) const ANSWER: &[u8] = b"answer ";
+/// The longest line of an answer: the word, the number and a message.
+pub(crate) const MAX_ANSWER_BYTES: usize = ANSWER.len() + 21 + MAX_MESSAGE_BYTES;
+
+/// What the Node tells one module, apart from events.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Told {
+    /// A report to record, unchecked.
+    Report(Vec<u8>),
+    /// A question to give `answer` with the same number.
+    Asked(u64, Vec<u8>),
+}
+
+fn parse_told(line: &[u8]) -> Option<Told> {
+    if let Some(report) = line.strip_prefix(REPORT) {
+        return Some(Told::Report(report.to_vec()));
+    }
+    let line = line.strip_prefix(ASK)?;
+    let space = line.iter().position(|byte| *byte == b' ')?;
+    let id = std::str::from_utf8(&line[..space]).ok()?.parse().ok()?;
+    Some(Told::Asked(id, line[space + 1..].to_vec()))
+}
+
+/// The module's side: what the Node tells it, until the Node is gone. Call it once, and not beside `events`.
+pub fn told() -> mpsc::Receiver<Told> {
+    let (sender, receiver) = mpsc::channel(MAX_UNTOLD);
+    // A thread of its own, as in `events`.
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().split(b'\n') {
+            let Ok(line) = line else { return };
+            if let Some(told) = parse_told(&line)
+                && sender.blocking_send(told).is_err()
+            {
+                return;
+            }
+        }
+    });
+    receiver
+}
+
+/// The module's side: answers a question. `answer` has no line breaks.
+pub fn answer(id: u64, answer: &[u8]) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(&[ANSWER, format!("{id} ").as_bytes(), answer, b"\n"].concat())?;
+    out.flush()
+}
+
 /// The module's side: announces a fact. The supervisor ignores one that breaks the bounds of `Event`.
 pub fn publish(kind: &str, about: &str) -> io::Result<()> {
     let line = line(&Event { source: String::new(), kind: kind.into(), about: about.into() })?;
@@ -217,4 +333,42 @@ pub fn events() -> mpsc::Receiver<Event> {
         }
     });
     receiver
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_module_reads_only_what_it_is_told() {
+        assert_eq!(parse_told(b"report {}"), Some(Told::Report(b"{}".to_vec())));
+        assert_eq!(parse_told(b"ask 7 {\"a\": 1}"), Some(Told::Asked(7, b"{\"a\": 1}".to_vec())));
+        for other in [&b"ask x {}"[..], b"ask 7", b"{\"kind\":\"a\",\"about\":\"\"}", b""] {
+            assert_eq!(parse_told(other), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_gets_its_own_answer_or_none() {
+        let bus = new();
+        let soon = || Instant::now() + Duration::from_secs(5);
+        assert_eq!(bus.ask("metrics", b"q", soon()).await, None, "not connected");
+        let mut lines = bus.link("metrics");
+        let asked = tokio::spawn({
+            let bus = bus.clone();
+            async move { bus.ask("metrics", b"q", soon()).await }
+        });
+        assert_eq!(lines.recv().await.unwrap(), b"ask 1 q\n");
+        bus.answered("metrics", b"2 not ours");
+        bus.answered("metrics", b"1 yes it is");
+        assert_eq!(asked.await.unwrap(), Some(b"yes it is".to_vec()));
+
+        let asked = tokio::spawn({
+            let bus = bus.clone();
+            async move { bus.ask("metrics", b"q", soon()).await }
+        });
+        lines.recv().await.unwrap();
+        bus.unlink("metrics");
+        assert_eq!(asked.await.unwrap(), None);
+    }
 }

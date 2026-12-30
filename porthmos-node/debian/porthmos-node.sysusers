@@ -3,3 +3,4 @@ u porthmos - "Porthmos Node"
 g porthmos-operator -
 g porthmos-owner -
 u porthmos-module-discovery - "Porthmos module discovery"
+u porthmos-module-metrics - "Porthmos module metrics"
