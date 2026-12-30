@@ -72,7 +72,7 @@ echo '{"routes":{"shop.example.com":{"app":"web","port":8080}}}' |
 
 `port` is the port the app is published on at `127.0.0.1`. `"tls":"off"` serves plain HTTP; without it Caddy gets a certificate. A change is served within a few seconds. The set is taken whole or not at all: with a bad host name or port (80, 443, 2019), a host in two bodies, or a configuration Caddy refuses (such as a host that a file in `/etc/caddy/sites` also serves), the last good routes stay and a `proxy.refused` event says why. They are in `/var/lib/porthmos-caddy/routes.caddy`, which Caddy reads itself, so they are served with the Node stopped and after a reboot.
 
-- Anyone who may write desired state (an operator) can publish any port of the server's loopback under a host name.
+- A route publishes a port of the server's loopback under a host name, so only an owner may add, change or remove a `routes` table over the socket, also by removing the entry that holds it (`node.needs_owner`). Operators may change the rest of such an entry. The `control` command, run on the server, is not limited.
 - The module posts the server's Caddyfile, with the routes in it, to Caddy's admin socket. **Whoever can open that socket controls Caddy**: any configuration, which includes serving any file Caddy can read, its certificates' keys among them. Only Caddy, root and the `porthmos-caddy` group can.
 - Landlock cannot say which Unix socket a process connects to. So the module's unit shows it, of `/run`, only that socket's folder and systemd's notification socket; it has a network of its own and, by Landlock, no abstract sockets outside it. A socket elsewhere on disk that all may write to would still be open to it.
 
@@ -169,7 +169,7 @@ One Linux account per person. Its role is the groups root puts it in; SSH keys a
 | Role | Groups | May |
 | --- | --- | --- |
 | viewer | `porthmos` | read what the socket offers |
-| operator | `porthmos`, `porthmos-operator` | also set and remove desired state and server entries, and queue tasks |
+| operator | `porthmos`, `porthmos-operator` | also set and remove desired state (but not [routes](#routes)) and server entries, and queue tasks |
 | owner | `porthmos`, `porthmos-owner` | all of that; also set and delete secrets, and send `request` |
 
 ```sh

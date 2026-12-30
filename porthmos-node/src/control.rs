@@ -18,7 +18,7 @@ use porthmos_ops::Subject;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 
-use crate::{handler, store, tasks};
+use crate::{handler, roles::Role, store, tasks};
 
 /// The longest name, as for text in an API message.
 const MAX_NAME_BYTES: usize = 128;
@@ -94,6 +94,14 @@ pub(crate) fn change_in(
             None => Err(Error::new("node.control_not_found")),
         };
     }
+    // Publishing a port is the owner's to decide. A rename is a remove and a set, so both are judged. Only the
+    // `control` command comes without a role: whoever can run it can write the database anyway.
+    if kind == "desired"
+        && by.roles.first().is_some_and(|role| role != Role::Owner.word())
+        && route_table(current.as_deref())? != route_table(body.as_deref())?
+    {
+        return Err(Role::Owner.missing());
+    }
     let changed_by = serde_json::to_string(by).map_err(failed)?;
     entry
         .execute(
@@ -115,6 +123,13 @@ pub(crate) fn change_in(
     let payload = json!({ "subject": by.label(), "role": by.roles.first(), "resource": resource, "revision": made });
     handler::append(log, by, action, Outcome::Ok, payload)?;
     Ok(made as u64)
+}
+
+/// The `routes` of a stored body, as `routes` below hands them to the proxy module.
+fn route_table(body: Option<&str>) -> Result<Option<Value>, Error> {
+    let Some(body) = body else { return Ok(None) };
+    let mut body: Value = serde_json::from_str(body).map_err(failed)?;
+    Ok(body.get_mut("routes").map(Value::take))
 }
 
 /// Refuses a channel that could not be used, or one more than the module takes.
