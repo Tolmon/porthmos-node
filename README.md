@@ -61,6 +61,21 @@ The samples are in the module's folder, one file a day, only for itself to read.
 
 After a change: `sudo systemctl restart porthmos-module-scrape`. A line it does not take (any other address, no metric named) is said in its log. Endpoints are read every 30 seconds over plain HTTP, without authentication or redirects, at most 1 MiB and 5 seconds each. A sample keeps at most 32 series, in the list's order, each with its labels and its last value of the minute (never an average), and is marked `truncated` when some were left out. Keep the list short: each series is written every minute, within the history's 64 MiB.
 
+## Routes
+
+`porthmos-module-proxy` serves the routes of the [desired state](#control-plane) with the Caddy of porthmos-common's `caddy` blueprint (version 2 or later; without it the module does nothing). Every desired body with a `routes` object counts, written as in the manifest:
+
+```sh
+echo '{"routes":{"shop.example.com":{"app":"web","port":8080}}}' |
+  sudo -u porthmos porthmos-node control $db set desired shop/prod
+```
+
+`port` is the port the app is published on at `127.0.0.1`. `"tls":"off"` serves plain HTTP; without it Caddy gets a certificate. A change is served within a few seconds. The set is taken whole or not at all: with a bad host name or port (80, 443, 2019), a host in two bodies, or a configuration Caddy refuses (such as a host that a file in `/etc/caddy/sites` also serves), the last good routes stay and a `proxy.refused` event says why. They are in `/var/lib/porthmos-caddy/routes.caddy`, which Caddy reads itself, so they are served with the Node stopped and after a reboot.
+
+- Anyone who may write desired state (an operator) can publish any port of the server's loopback under a host name.
+- The module posts the server's Caddyfile, with the routes in it, to Caddy's admin socket. **Whoever can open that socket controls Caddy**: any configuration, which includes serving any file Caddy can read, its certificates' keys among them. Only Caddy, root and the `porthmos-caddy` group can.
+- Landlock cannot say which Unix socket a process connects to. So the module's unit shows it, of `/run`, only that socket's folder and systemd's notification socket; it has a network of its own and, by Landlock, no abstract sockets outside it. A socket elsewhere on disk that all may write to would still be open to it.
+
 ## Notifications
 
 `porthmos-module-notify` tells ntfy, a webhook or email when a module stops (and, once there are checks, of every `check.*` event). A channel is an entry written on the server:
@@ -89,14 +104,15 @@ The Node needs Linux 6.12 or later with Landlock enabled, and refuses to start w
 
 ## Modules
 
-Each module (discovery, metrics, scrape and notify) is a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
+Each module (discovery, metrics, proxy, scrape and notify) is a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
 
 - **User and files:** its own system user, and one folder, `/var/lib/porthmos-modules/<name>`, closed to everyone else. It cannot read the Node's key, database or audit log, or another module's folder.
-- **Network:** none, but for scrape's loopback and notify's connections out (`Access::Outbound`: the host's network, anything but link-local and multicast addresses, TCP and UDP, nothing listens). Nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. The four questions the discovery module may put to the [privileged helper](#privileged-helper) grant none of them.
+- **Network:** none, but for scrape's loopback and notify's connections out (`Access::Outbound`: the host's network, anything but link-local and multicast addresses, TCP and UDP, nothing listens). Proxy reaches [Caddy](#routes) through a Unix socket. Nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. The four questions the discovery module may put to the [privileged helper](#privileged-helper) grant none of them.
 - **Reading the host** (`Access::ReadHost`, only discovery): it may read `/proc`, `/sys/class/net`, `/sys/devices`, `/sys/module/kvm_intel` and `/sys/module/kvm_amd` (for whether KVM nests), and shares the host's network namespace to see its interfaces and sockets. It still can open no socket, and does not see other users' processes.
-- **Loopback** (`Access::Loopback`, only scrape): it shares the host's network namespace, and systemd has the kernel drop every packet between its processes and any address but loopback (`IPAddressDeny=any`, `IPAddressAllow=localhost`). By its own Landlock and seccomp it makes only TCP sockets (no UDP, raw or MPTCP), connects only to the ports in its list and never listens. It may turn a Unix socket it already has towards another local one, which the others may not. No other access can be declared yet.
+- **Loopback** (`Access::Loopback`, only scrape): it shares the host's network namespace, and systemd has the kernel drop every packet between its processes and any address but loopback (`IPAddressDeny=any`, `IPAddressAllow=localhost`). By its own Landlock and seccomp it makes only TCP sockets (no UDP, raw or MPTCP), connects only to the ports in its list and never listens. It may turn a Unix socket it already has towards another local one, which the others may not. No other access to the network can be declared yet.
+- **Caddy** (`Access::Caddy`, only proxy): see [Routes](#routes).
 - **Limits:** 64 MiB of memory and no swap, 32 tasks, a quarter of one CPU.
-- **Itself:** at its start (`module::run`) it also applies Landlock and seccomp: it writes only its folder, reads and runs what is under `/usr`, reads what it declared, and can open no socket (scrape and notify: only those above).
+- **Itself:** at its start (`module::run`) it also applies Landlock and seccomp: it writes only its folder, reads and runs what is under `/usr`, reads what it declared, and can open no socket (scrape and notify: only those above; proxy: only Unix stream sockets).
 - **Restarts:** systemd restarts a module that fails, or whose watchdog stops for 10 seconds, after a pause that grows from 100 ms to 30 seconds.
 
 The Node connects to `/run/porthmos-modules/<name>.sock`, which only the `porthmos` user can, and that starts the module (`supervisor` in the library). It publishes `module.stopped` when it loses one.

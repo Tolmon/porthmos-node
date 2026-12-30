@@ -159,6 +159,18 @@ pub fn status(db: &mut Connection) -> Result<Value, Error> {
     Ok(status)
 }
 
+/// The `routes` of every desired body that has them, in the order of their names, as a JSON array for the proxy
+/// module, which checks them.
+pub(crate) fn routes(db: &Connection) -> Result<Vec<u8>, Error> {
+    let mut query = db.prepare("SELECT body FROM item WHERE kind = 'desired' ORDER BY name").map_err(failed)?;
+    let mut tables = Vec::new();
+    for body in query.query_map([], |row| row.get::<_, String>(0)).map_err(failed)? {
+        let mut body: Value = serde_json::from_str(&body.map_err(failed)?).map_err(failed)?;
+        tables.extend(body.get_mut("routes").map(Value::take));
+    }
+    serde_json::to_vec(&tables).map_err(failed)
+}
+
 /// The newest revision, and the items after `after` in kind and name order: at most a page, and as many as
 /// fit in `budget` bytes, but at least one. The last value is set when there are more.
 pub fn page(

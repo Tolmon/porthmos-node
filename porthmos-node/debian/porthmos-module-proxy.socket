@@ -1,0 +1,14 @@
+[Unit]
+Description=Porthmos module proxy socket
+
+[Socket]
+ListenStream=/run/porthmos-modules/proxy.sock
+# The Node, and nobody else: not even the other members of its group.
+SocketUser=porthmos
+SocketGroup=porthmos
+SocketMode=0600
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

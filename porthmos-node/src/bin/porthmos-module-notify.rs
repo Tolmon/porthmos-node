@@ -27,7 +27,7 @@ fn main() -> ExitCode {
                     Err(_) => tracing::warn!("the channels cannot be read"),
                 },
                 Told::Event(event) => notifier.event(&event.kind, &event.source, &event.about),
-                Told::Report(_) | Told::Scraped(_) | Told::Asked(..) => {}
+                Told::Report(_) | Told::Scraped(_) | Told::Routes(_) | Told::Asked(..) => {}
             }
         }
         // The Node is gone; the next beat ends the process.

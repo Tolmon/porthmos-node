@@ -74,6 +74,26 @@ fn loopback_opens_the_network_to_nothing_else() {
 }
 
 #[test]
+fn caddy_is_shown_its_socket_and_nothing_else_of_run() {
+    let program = "/usr/lib/porthmos-node/probe";
+    let own = units("probe", program, Access::Nothing).unwrap().service;
+    let caddy = units("probe", program, Access::Caddy).unwrap().service;
+    let others: Vec<&str> = own.lines().collect();
+    let added: Vec<&str> = caddy.lines().filter(|line| !line.starts_with('#') && !others.contains(line)).collect();
+    assert_eq!(
+        added,
+        [
+            "UMask=0027",
+            "SupplementaryGroups=porthmos-caddy",
+            "TemporaryFileSystem=/run:ro",
+            "BindReadOnlyPaths=/run/systemd/notify -/run/porthmos-caddy",
+            "ReadWritePaths=-/var/lib/porthmos-caddy",
+        ]
+    );
+    assert!(include_str!("../debian/porthmos-node.sysusers").contains("\ng porthmos-caddy -\n"));
+}
+
+#[test]
 fn outbound_access_opens_the_network_but_link_local_and_multicast() {
     let program = "/usr/lib/porthmos-node/probe";
     let own = units("probe", program, Access::Nothing).unwrap().service;
@@ -93,6 +113,7 @@ fn the_packaged_units_are_the_ones_units_writes() {
     let access = [
         ("discovery", Access::ReadHost),
         ("metrics", Access::Nothing),
+        ("proxy", Access::Caddy),
         ("scrape", Access::Loopback),
         ("notify", Access::Outbound),
     ];
