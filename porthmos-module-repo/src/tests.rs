@@ -241,7 +241,14 @@ fn an_entry_can_say_nothing_but_a_repository() {
     for host_key in ["", "ssh-ed25519", "ssh-dss AAAA", "ssh-ed25519 AAAA comment", "ssh-ed25519 AAAA\nssh-rsa B"] {
         assert!(Repo { host_key: host_key.into(), ..good.clone() }.validate().is_err(), "{host_key:?}");
     }
-    for key in ["secret://node/notify/x", "secret://shop/prod/x", "secret://node/repo/a/b", "abc"] {
+    for key in [
+        "secret://node/notify/x",
+        "secret://shop/prod/x",
+        "secret://node/repo/a/b",
+        "secret://node/repo/My_App",
+        "secret://node/repo/..",
+        "abc",
+    ] {
         assert!(Repo { key: key.into(), ..good.clone() }.validate().is_err(), "{key}");
     }
     assert!(project_name("shop") && !project_name("node") && !project_name("..") && !project_name("a/b"));

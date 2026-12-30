@@ -51,7 +51,8 @@ impl Repo {
         {
             return Err("host_key is the server's public key: its type and its base64, nothing else");
         }
-        if !self.key.strip_prefix(SECRETS).is_some_and(|name| only(name, b"._-")) {
+        // The store's own rule for a name: one it refuses would keep every repository's key from the module.
+        if !self.key.strip_prefix(SECRETS).is_some_and(secret_name) {
             return Err("key is named secret://node/repo/<name>");
         }
         Ok(())
@@ -60,8 +61,13 @@ impl Repo {
 
 /// A project's name as the manifest writes it. `node` is the Node's own.
 pub fn project_name(name: &str) -> bool {
+    secret_name(name) && name != "node"
+}
+
+/// A name in a `secret://` reference: a-z, 0-9 and -, at most 63.
+fn secret_name(name: &str) -> bool {
     let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
-    !name.is_empty() && name.len() <= 63 && name.bytes().all(plain) && name != "node"
+    !name.is_empty() && name.len() <= 63 && name.bytes().all(plain)
 }
 
 /// What the Node tells the module. No `Debug`: it holds keys.
