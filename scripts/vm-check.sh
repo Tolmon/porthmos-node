@@ -1,11 +1,11 @@
 #!/bin/bash
 # The package on a distribution's own kernel, in a throwaway VM booted from its official cloud image:
-#   scripts/vm-check.sh <debian-13|ubuntu-26.04|ubuntu-24.04> <node.deb> <sandbox test binary> <probe binary>
+#   scripts/vm-check.sh <debian-13|ubuntu-26.04|ubuntu-24.04> <node.deb> <sandbox test binary> <probe binary> <discovery_probe binary>
 # A container would only test the kernel of the machine running it. Needs KVM, qemu and genisoimage.
 # ubuntu-24.04 is not supported: its kernel is too old, and the Node has to say so.
 set -euo pipefail
 
-distro=$1 deb=$2 sandbox_test=$3 probe=$4
+distro=$1 deb=$2 sandbox_test=$3 probe=$4 discovery_probe=$5
 case $distro in
     debian-13)
         base=https://cloud.debian.org/images/cloud/trixie/latest
@@ -69,8 +69,9 @@ guest '. /etc/os-release; echo "$PRETTY_NAME, Linux $(uname -r)"'
 cp "$deb" "$tmp/node.deb"
 cp "$sandbox_test" "$tmp/sandbox-test"
 cp "$probe" "$tmp/probe"
-scp "${options[@]}" -P "$port" "$tmp/node.deb" "$tmp/sandbox-test" "$tmp/probe" \
-    "$here/module-check.sh" "$here/sshd-check.sh" "$here/hello.py" check@127.0.0.1:
+cp "$discovery_probe" "$tmp/discovery_probe"
+scp "${options[@]}" -P "$port" "$tmp/node.deb" "$tmp/sandbox-test" "$tmp/probe" "$tmp/discovery_probe" \
+    "$here/helper-check.sh" "$here/module-check.sh" "$here/sshd-check.sh" "$here/hello.py" check@127.0.0.1:
 guest 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./node.deb'
 guest 'sleep 2'
 
@@ -80,6 +81,11 @@ if [ "$expect" = supported ]; then
     guest 'PROBE=$PWD/probe ./sandbox-test'
     echo "== and systemd holds it to its unit"
     guest 'sudo ./module-check.sh ./probe'
+    echo "== the privileged helper, with a real Docker"
+    guest 'sudo apt-get update -q && sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq docker.io'
+    # Debian ships the client apart.
+    guest 'command -v docker >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq docker-cli'
+    guest 'sudo ./helper-check.sh ./discovery_probe'
 else
     echo "== an older kernel is refused, and told why"
     guest '! systemctl is-active porthmos-node'

@@ -39,7 +39,11 @@ license-file = ["../LICENSE", "0"]
 section = "admin"
 depends = "$auto, systemd"
 maintainer-scripts = "debian/"
-systemd-units = { enable = true }
+systemd-units = [
+    { enable = true },
+    # Socket-activated: it serves on the socket systemd holds.
+    { unit-name = "porthmos-helper", enable = true },
+]
 assets = [
     ["target/release/porthmos-node", "usr/bin/", "755"],
 ]
