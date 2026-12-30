@@ -175,9 +175,44 @@ It needs `porthmos-node` on the server's `PATH` (the package installs it in `/us
 
 ## Releases
 
-Pushing a tag `v<version>` on `main`, matching the version in `Cargo.toml`, publishes Linux x86_64 and arm64 archives with a `latest.json` signed by [`porthmos-release`](https://github.com/Tolmon/porthmos-update). The annotated tag's message becomes the release notes. A run started by hand signs with a throwaway key and publishes nothing.
+Pushing a tag `v<version>` on `main`, matching the version in `Cargo.toml`, publishes for Linux x86_64 and arm64 (glibc 2.35 or newer):
 
-The signing key is the secret `PORTHMOS_SIGNING_KEY` of the repository's `release` environment, which should allow only `v*` tags. A manifest expires 365 days after its release.
+- `porthmos-node_amd64.deb`, `porthmos-node_arm64.deb`: the whole Node, with its modules and units. Install the Node with these.
+- `porthmos-node-*.tar.gz`: the `porthmos-node` binary and the license only, in the form the updater takes.
+- `latest.json` (lists the archives) and `SHA256SUMS` (archives and packages), each with a `.sig` from [`porthmos-release`](https://github.com/Tolmon/porthmos-update).
+
+To check a download, in the folder holding it:
+
+```sh
+porthmos-release verify --in SHA256SUMS --sig SHA256SUMS.sig
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+The annotated tag's message becomes the release notes. A run started by hand signs with a throwaway key and publishes nothing. A manifest expires 365 days after its release.
+
+### Once, before the first release
+
+The signing key is the one the desktop app's releases are signed with (the `PORTHMOS_SIGNING_KEY` of `Tolmon/porthmos`). GitHub does not show a stored secret again, so take it from your own copy. Without it the release job fails and publishes nothing.
+
+1. Create the `release` environment, limited to `v*` tags:
+
+   ```sh
+   echo '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}' |
+     gh api -X PUT repos/Tolmon/porthmos-node/environments/release --input -
+   gh api -X POST repos/Tolmon/porthmos-node/environments/release/deployment-branch-policies -f name='v*' -f type=tag
+   ```
+
+2. Add the key, pasting it at the prompt:
+
+   ```sh
+   gh secret set PORTHMOS_SIGNING_KEY --repo Tolmon/porthmos-node --env release
+   ```
+
+3. Once CI has passed on `main`, tag it:
+
+   ```sh
+   git fetch origin && git tag -a v0.1.0 origin/main && git push origin v0.1.0
+   ```
 
 ## License
 
