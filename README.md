@@ -1,6 +1,6 @@
 # porthmos-node
 
-The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it answers Hello, checks who is asking, records requests, serves the control plane for reading and runs queued tasks; no request over the socket changes anything yet.
+The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it answers Hello, checks who is asking, records requests, reports its server, serves the control plane for reading and runs queued tasks; no request over the socket changes anything yet.
 
 ## What it does
 
@@ -35,6 +35,12 @@ A client reads them over the socket (capability `control` in `hello`): `control`
 
 The running Node runs queued tasks one at a time, whether or not a client is connected, and keeps the result. So far the only operation is `control.summary` (the revision and how many items there are). No role is granted to a task, so only operations that read are allowed. A task runs at most once: one cut off by a restart is marked failed (`node.task_interrupted`). At most 100 wait; the newest 1000 are kept.
 
+## Discovery
+
+`porthmos-module-discovery` reads the server every 5 seconds with the same scripts and parser the desktop uses over SSH ([`porthmos-monitor`](https://github.com/Tolmon/porthmos-monitor)). A client reads the newest report with `discovery` (the capability `discovery` in `hello`): OS, kernel, uptime, CPU, load, memory, disks, network interfaces, listening sockets, and Docker's containers as the [privileged helper](#privileged-helper) lists them. Everyone who can open the socket can read it.
+
+It does not report what an unprivileged user with no sockets cannot read: **services, interface addresses, or which process owns a socket**. Established connections and processes are left out too. A report holds at most 64 disks, 64 interfaces, 256 listening sockets and 256 containers, and says so when some were left out. Without a Docker to ask, the report has no container list, names `containers` in `problems`, and Docker is asked again a minute later. If the module loses the helper it ends, and systemd starts it again.
+
 ## Supported systems
 
 - Debian 13
@@ -46,12 +52,13 @@ The Node needs Linux 6.12 or later with Landlock enabled, and refuses to start w
 
 ## Modules
 
-There are no modules yet, so the Node starts and connects to none. Each will be a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
+Each module (so far only discovery) is a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
 
 - **User and files:** its own system user, and one folder, `/var/lib/porthmos-modules/<name>`, closed to everyone else. It cannot read the Node's key, database or audit log, or another module's folder.
-- **Network:** none. No access beyond this can be declared yet, and nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. The one question the discovery module may put to the [privileged helper](#privileged-helper) grants none of them.
+- **Network:** none. Nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. The one question the discovery module may put to the [privileged helper](#privileged-helper) grants none of them.
+- **Reading the host** (`Access::ReadHost`, only discovery): it may read `/proc`, `/sys/class/net` and `/sys/devices`, and shares the host's network namespace to see its interfaces and sockets. It still can open no socket, and does not see other users' processes. No other access can be declared yet.
 - **Limits:** 64 MiB of memory and no swap, 32 tasks, a quarter of one CPU.
-- **Itself:** at its start (`module::run`) it also applies Landlock and seccomp: it writes only its folder, reads and runs what is under `/usr`, and can open no socket.
+- **Itself:** at its start (`module::run`) it also applies Landlock and seccomp: it writes only its folder, reads and runs what is under `/usr`, reads what it declared, and can open no socket.
 - **Restarts:** systemd restarts a module that fails, or whose watchdog stops for 10 seconds, after a pause that grows from 100 ms to 30 seconds.
 
 The Node connects to `/run/porthmos-modules/<name>.sock`, which only the `porthmos` user can, and that starts the module (`supervisor` in the library). It publishes `module.stopped` when it loses one.
@@ -61,6 +68,8 @@ Modules tell each other what happened over the event bus (`bus` in the library):
 A client reads events with `events` (the capability `events` in `hello`), and gets at most 64 at once with a cursor for the next request. With nothing new the Node waits up to 7 seconds, unless 32 requests are waiting already, then answers and closes. It keeps the newest 512 events, at most 128 from one source, in memory: a restart forgets them, and `lost` in the answer tells the client to re-read the current state. Everyone who can open the socket sees every event, so `about` is a name, never a path with credentials, a command or a value.
 
 A module is a crate named `porthmos-module-*`. CI fails if one depends on another.
+
+To add one: its crate, a `src/bin/porthmos-module-<name>.rs` in `porthmos-node` that passes its work to `module::run` (with its `Access`), its name in `MODULES`, its `.service` and `.socket` in `porthmos-node/debian/` (a test keeps them equal to what `units` writes; `WRITE_UNITS=1 cargo test --test units` rewrites them), its user in `porthmos-node.sysusers`, and both its binary and `unit-name` in the package's metadata. A module hands the Node its current state with `bus::report`; the Node keeps the latest until the module goes.
 
 ## Privileged helper
 

@@ -1,0 +1,19 @@
+[package]
+name = "porthmos-module-discovery"
+description = "Reads what a server is and runs, with the monitor code, on the server itself"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+porthmos-api.workspace = true
+porthmos-monitor.workspace = true
+chrono.workspace = true
+tokio = { workspace = true, features = ["process"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt"] }

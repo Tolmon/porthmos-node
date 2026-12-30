@@ -71,12 +71,20 @@ cp "$sandbox_test" "$tmp/sandbox-test"
 cp "$probe" "$tmp/probe"
 cp "$discovery_probe" "$tmp/discovery_probe"
 scp "${options[@]}" -P "$port" "$tmp/node.deb" "$tmp/sandbox-test" "$tmp/probe" "$tmp/discovery_probe" \
-    "$here/helper-check.sh" "$here/module-check.sh" "$here/sshd-check.sh" "$here/hello.py" check@127.0.0.1:
+    "$here/helper-check.sh" "$here/module-check.sh" "$here/sshd-check.sh" "$here/hello.py" "$here/discovery-check.py" check@127.0.0.1:
 guest 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./node.deb'
 guest 'sleep 2'
 
 if [ "$expect" = supported ]; then
     guest 'systemctl is-active porthmos-node && sudo ./sshd-check.sh'
+    # Each call is a new session, so it has the new group.
+    guest 'sudo usermod -aG porthmos check'
+    discovered() {
+        guest "python3 discovery-check.py /run/porthmos-node/node.sock $*" ||
+            { guest 'sudo journalctl -u porthmos-node -u porthmos-module-discovery -u porthmos-helper --no-pager | tail -n 40'; return 1; }
+    }
+    echo "== the discovery module reports the server, and that there is no Docker to ask"
+    discovered
     echo "== a module shuts itself in"
     guest 'PROBE=$PWD/probe ./sandbox-test'
     echo "== and systemd holds it to its unit"
@@ -86,6 +94,22 @@ if [ "$expect" = supported ]; then
     # Debian ships the client apart.
     guest 'command -v docker >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq docker-cli'
     guest 'sudo ./helper-check.sh ./discovery_probe'
+    echo "== the installed module reports the containers"
+    discovered web idle
+    guest 'systemctl show -p User -p MemoryPeak porthmos-module-discovery'
+    echo "== without Docker it says so, and recovers, on the same connection"
+    pid=$(guest 'systemctl show -p MainPID --value porthmos-module-discovery')
+    guest 'sudo systemctl stop docker.socket docker.service'
+    discovered
+    guest 'sudo systemctl start docker.socket docker.service'
+    # `web` is not restarted with Docker, but is still listed.
+    discovered web idle
+    [ "$(guest 'systemctl show -p MainPID --value porthmos-module-discovery')" = "$pid" ]
+    echo "== a lost helper ends the module, and the next one has a new connection"
+    guest 'sudo systemctl restart porthmos-helper'
+    discovered web idle
+    [ "$(guest 'systemctl show -p MainPID --value porthmos-module-discovery')" != "$pid" ]
+    guest 'sudo journalctl -u porthmos-module-discovery --no-pager | grep -m1 helper.disconnected'
 else
     echo "== an older kernel is refused, and told why"
     guest '! systemctl is-active porthmos-node'

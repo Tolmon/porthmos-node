@@ -107,7 +107,7 @@ jobs:
         run: |
           cgroup=$(systemctl show -p ControlGroup --value porthmos-node)
           test -n "$cgroup"
-          # every process of the service. Modules are units of their own with limits of their own, and there are none yet.
+          # every process of the service. Modules are units of their own with limits of their own.
           pids=$(find "/sys/fs/cgroup$cgroup" -name cgroup.procs -exec cat {} +)
           total=0
           for pid in $pids; do

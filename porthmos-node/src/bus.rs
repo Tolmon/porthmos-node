@@ -7,7 +7,7 @@
 //! keeps the newest events in memory, numbered; a restart forgets them.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::{self, BufRead, Write},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -55,6 +55,8 @@ struct Shared {
     /// The newest `seq`, to wake the reads that wait.
     newest: watch::Sender<u64>,
     waiting: Semaphore,
+    /// Each module's latest report, for as long as it is connected.
+    reports: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 #[derive(Default)]
@@ -73,10 +75,25 @@ pub fn new() -> Bus {
         ring: Mutex::default(),
         newest: watch::Sender::new(0),
         waiting: Semaphore::new(MAX_WAITING),
+        reports: Mutex::default(),
     }))
 }
 
 impl Bus {
+    /// Keeps `report` as the latest from `source`, or forgets it. Unlike an event it is state, and is asked for.
+    pub(crate) fn set_report(&self, source: &str, report: Option<Vec<u8>>) {
+        let mut reports = self.0.reports.lock().expect("no holder of the lock panics");
+        match report {
+            Some(report) => reports.insert(source.into(), report),
+            None => reports.remove(source),
+        };
+    }
+
+    /// The latest report of `source`, as it sent it: whoever reads it checks it.
+    pub fn report(&self, source: &str) -> Option<Vec<u8>> {
+        self.0.reports.lock().expect("no holder of the lock panics").get(source).cloned()
+    }
+
     /// Keeps the event and passes it on. The error means nobody is subscribed; it is kept all the same.
     pub fn send(&self, event: Event) -> Result<usize, broadcast::error::SendError<Event>> {
         self.keep(&event);
@@ -165,6 +182,16 @@ pub(crate) fn line(event: &Event) -> io::Result<Vec<u8>> {
     let mut line = serde_json::to_vec(event)?;
     line.push(b'\n');
     Ok(line)
+}
+
+/// What a module writes before a report: one line, the rest of which is the report.
+pub(crate) const REPORT: &[u8] = b"report ";
+
+/// Hands the Node the latest state the module has read, from inside the module. `report` has no line breaks.
+pub fn report(report: &[u8]) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(&[REPORT, report, b"\n"].concat())?;
+    out.flush()
 }
 
 /// The module's side: announces a fact. The supervisor ignores one that breaks the bounds of `Event`.

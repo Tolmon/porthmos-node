@@ -13,6 +13,7 @@ porthmos-api.workspace = true
 porthmos-audit.workspace = true
 chrono.workspace = true
 porthmos-manifest.workspace = true
+porthmos-module-discovery = { path = "../porthmos-module-discovery" }
 porthmos-error.workspace = true
 porthmos-log.workspace = true
 porthmos-ops.workspace = true
@@ -43,9 +44,11 @@ depends = "$auto, systemd"
 maintainer-scripts = "debian/"
 systemd-units = [
     { enable = true },
+    { unit-name = "porthmos-module-discovery", enable = true },
     # Socket-activated: it serves on the socket systemd holds.
     { unit-name = "porthmos-helper", enable = true },
 ]
 assets = [
     ["target/release/porthmos-node", "usr/bin/", "755"],
+    ["target/release/porthmos-module-discovery", "usr/bin/", "755"],
 ]
