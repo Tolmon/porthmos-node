@@ -60,7 +60,6 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::Semaphore,
-    task::spawn_blocking,
     time::{Instant, sleep, timeout},
 };
 use zeroize::Zeroizing;
@@ -305,12 +304,11 @@ async fn converse(
     peer: &mut Option<Peer>, pending: &mut Option<Pending>,
 ) -> Result<(), Error> {
     let uid = stream.get_ref().peer_cred().map_err(io_error)?.uid();
-    // NSS can wait on the network, so both lookups are off the runtime's thread.
-    let user = blocking(move || User::from_uid(Uid::from_raw(uid))).await?.ok().flatten();
-    let user = user.ok_or_else(|| Error::new("node.unknown_peer"))?;
+    // shortcut: NSS blocks the runtime. A thread for it would put a guard page inside the Node's memory, which
+    // `scripts/roles-check.sh` then cannot read to the end.
+    let user = User::from_uid(Uid::from_raw(uid)).ok().flatten().ok_or_else(|| Error::new("node.unknown_peer"))?;
     let peer = peer.insert(Peer { user: user.name.clone(), role: None });
-    let judge = gate.clone();
-    peer.role = blocking(move || judge.role(&user)).await??;
+    peer.role = gate.role(&user)?;
 
     let theirs = match read(stream).await? {
         Some(Incoming::Node(Message::Hello(theirs))) => theirs,
@@ -410,10 +408,6 @@ async fn converse(
         }
     }
     Ok(())
-}
-
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, Error> {
-    spawn_blocking(work).await.map_err(|error| Error::new("node.role_unknown").cause(error))
 }
 
 /// Does `work` once per user and `operation_id`, in one transaction with taking it. There is no control plane to have
