@@ -22,19 +22,24 @@ jobs:
       matrix:
         include:
           # the oldest runners, so the binaries need no newer glibc than 2.35
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, arch: amd64 }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, arch: arm64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup default stable
-      - run: cargo build --release --locked -p porthmos-node --target ${{ matrix.target }}
+      - run: cargo install --locked cargo-deb --version 3.8.0
+      # builds every binary of the package; the file name carries no version, so latest/download links stay put
+      - run: cargo deb --locked -p porthmos-node --target ${{ matrix.target }} --output out/porthmos-node_${{ matrix.arch }}.deb
+      # each target on its own hardware. Installing is ci.yml's part: the runners are older than any supported system.
+      - run: target/${{ matrix.target }}/release/porthmos-node --version
+      - run: cp target/${{ matrix.target }}/release/porthmos-node out/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/porthmos-node
+          path: out
           if-no-files-found: error
 
   package:
@@ -97,14 +102,26 @@ jobs:
             --released "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --notes-file notes.txt \
             --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag" \
             --artifacts dist --out latest.json
+          # the manifest lists the archives; SHA256SUMS covers them and the packages
+          cp binaries/*/*.deb dist/
+          (cd dist && sha256sum -- *.deb *.tar.gz > SHA256SUMS)
       - name: Sign and verify with a throwaway key (dry run)
         if: github.ref_type != 'tag'
         run: |
+          # without a key nothing is signed
+          if PORTHMOS_THROWAWAY_KEY='' porthmos-release sign --key-env PORTHMOS_THROWAWAY_KEY --in latest.json --out latest.json.sig; then
+            echo "signed without a key"
+            exit 1
+          fi
           pair=$(porthmos-release keygen)
           PORTHMOS_THROWAWAY_KEY=$(sed -n 's/^private: //p' <<<"$pair")
           export PORTHMOS_THROWAWAY_KEY
-          porthmos-release sign --key-env PORTHMOS_THROWAWAY_KEY --in latest.json --out latest.json.sig
-          porthmos-release verify --in latest.json --sig latest.json.sig --public-key "$(sed -n 's/^public: //p' <<<"$pair")"
+          public=$(sed -n 's/^public: //p' <<<"$pair")
+          for file in latest.json dist/SHA256SUMS; do
+            porthmos-release sign --key-env PORTHMOS_THROWAWAY_KEY --in "$file" --out "$file.sig"
+            porthmos-release verify --in "$file" --sig "$file.sig" --public-key "$public"
+          done
+          (cd dist && sha256sum -c SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-files
@@ -133,9 +150,16 @@ jobs:
       - name: Sign
         env:
           PORTHMOS_SIGNING_KEY: ${{ secrets.PORTHMOS_SIGNING_KEY }}
-        run: porthmos-release sign --key-env PORTHMOS_SIGNING_KEY --in latest.json --out latest.json.sig
+        run: |
+          for file in latest.json dist/SHA256SUMS; do
+            porthmos-release sign --key-env PORTHMOS_SIGNING_KEY --in "$file" --out "$file.sig"
+          done
       - name: Verify against the key the updater trusts
-        run: porthmos-release verify --in latest.json --sig latest.json.sig
+        run: |
+          for file in latest.json dist/SHA256SUMS; do
+            porthmos-release verify --in "$file" --sig "$file.sig"
+          done
+          (cd dist && sha256sum -c SHA256SUMS)
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
