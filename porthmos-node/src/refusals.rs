@@ -104,7 +104,7 @@ impl Refusals {
                 _ => "node.refusals_suppressed",
             };
             if let Err(error) = handler::append(&this.log, &subject, action, held, payload) {
-                eprintln!("audit of suppressed refusals failed: {}", error.code);
+                tracing::error!("audit of suppressed refusals failed: {}", error.code);
             }
         });
     }

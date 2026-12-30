@@ -10,6 +10,7 @@ async fn main() -> ExitCode {
         println!("porthmos-node {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    porthmos_log::init("info");
     let mut args = std::env::args_os().skip(1).peekable();
     if args.next_if(|arg| arg == "bridge").is_some() {
         let path = args.next().map_or_else(|| PathBuf::from(bridge::SOCKET), PathBuf::from);
@@ -43,7 +44,7 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         };
         let Err(error) = helper::run(&audit).await;
-        eprintln!("the helper cannot serve: {error}");
+        tracing::error!("the helper cannot serve: {error}");
         return ExitCode::FAILURE;
     }
     let (Some(path), Some(database), None) =
@@ -55,14 +56,14 @@ async fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     if let Err(error) = porthmos_node::check_kernel() {
-        eprintln!("{error}");
+        tracing::error!("{error}");
         return ExitCode::FAILURE;
     }
     // Bound first: a second Node is refused before it can touch the database of the running one.
     let listener = match porthmos_node::bind(&path) {
         Ok(listener) => listener,
         Err(error) => {
-            eprintln!("cannot listen on {}: {error}", path.display());
+            tracing::error!("cannot listen on {}: {error}", path.display());
             return ExitCode::FAILURE;
         }
     };
@@ -71,7 +72,7 @@ async fn main() -> ExitCode {
     let log = match AuditLog::open(&audit, chrono::Utc::now) {
         Ok(log) => log,
         Err(error) => {
-            eprintln!("cannot open {}: {error}", audit.display());
+            tracing::error!("cannot open {}: {error}", audit.display());
             return ExitCode::FAILURE;
         }
     };
@@ -79,7 +80,7 @@ async fn main() -> ExitCode {
     let secrets = match Secrets::open(&database, log.clone()) {
         Ok(secrets) => secrets,
         Err(error) => {
-            eprintln!("cannot open {}: {error}", database.display());
+            tracing::error!("cannot open {}: {error}", database.display());
             return ExitCode::FAILURE;
         }
     };

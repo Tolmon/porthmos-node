@@ -110,7 +110,7 @@ fn task(row: &Row) -> Result<Task, Error> {
 /// Runs queued tasks for ever.
 pub async fn run(db: Arc<Mutex<Connection>>, log: AuditLog) {
     if let Err(error) = interrupted(&db.lock().expect("no holder of the lock panics")) {
-        eprintln!("scheduler: {error}");
+        tracing::error!("scheduler: {error}");
     }
     let handler = handler(db.clone(), log);
     loop {
@@ -118,7 +118,7 @@ pub async fn run(db: Arc<Mutex<Connection>>, log: AuditLog) {
             Ok(true) => {}
             Ok(false) => sleep(POLL).await,
             Err(error) => {
-                eprintln!("scheduler: {}", error.code);
+                tracing::error!("scheduler: {}", error.code);
                 sleep(POLL).await;
             }
         }
