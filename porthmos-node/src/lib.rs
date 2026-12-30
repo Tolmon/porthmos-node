@@ -17,9 +17,10 @@ pub mod supervisor;
 pub mod tasks;
 
 /// The modules the package ships, each with its units in `debian/`.
-pub const MODULES: [&str; 2] = [DISCOVERY, METRICS];
+pub const MODULES: [&str; 3] = [DISCOVERY, METRICS, SCRAPE];
 const DISCOVERY: &str = "discovery";
 const METRICS: &str = "metrics";
+const SCRAPE: &str = "scrape";
 
 pub use module::check_kernel;
 

@@ -125,10 +125,11 @@ impl Bus {
         self.links().remove(name);
     }
 
-    /// Passes a report to module `name`, unless it is not connected or is not keeping up.
-    pub(crate) fn tell(&self, name: &str, report: &[u8]) {
+    /// Passes a report to module `name`, unless it is not connected or is not keeping up. `word` says whose:
+    /// `REPORT` for discovery's, `SCRAPED` for scrape's.
+    pub(crate) fn tell(&self, name: &str, word: &[u8], report: &[u8]) {
         if let Some(link) = self.links().get(name) {
-            let _ = link.to.try_send([REPORT, report, b"\n"].concat());
+            let _ = link.to.try_send([word, report, b"\n"].concat());
         }
     }
 
@@ -263,6 +264,7 @@ pub fn report(report: &[u8]) -> io::Result<()> {
 /// What the Node writes before a question and a module before its answer: one line, the word, the question's
 /// number and the rest.
 const ASK: &[u8] = b"ask ";
+pub(crate) const SCRAPED: &[u8] = b"scraped ";
 pub(crate) const ANSWER: &[u8] = b"answer ";
 /// The longest line of an answer: the word, the number and a message.
 pub(crate) const MAX_ANSWER_BYTES: usize = ANSWER.len() + 21 + MAX_MESSAGE_BYTES;
@@ -272,6 +274,8 @@ pub(crate) const MAX_ANSWER_BYTES: usize = ANSWER.len() + 21 + MAX_MESSAGE_BYTES
 pub enum Told {
     /// A report to record, unchecked.
     Report(Vec<u8>),
+    /// A reading of the Prometheus endpoints to record, unchecked.
+    Scraped(Vec<u8>),
     /// A question to give `answer` with the same number.
     Asked(u64, Vec<u8>),
 }
@@ -279,6 +283,9 @@ pub enum Told {
 fn parse_told(line: &[u8]) -> Option<Told> {
     if let Some(report) = line.strip_prefix(REPORT) {
         return Some(Told::Report(report.to_vec()));
+    }
+    if let Some(scrape) = line.strip_prefix(SCRAPED) {
+        return Some(Told::Scraped(scrape.to_vec()));
     }
     let line = line.strip_prefix(ASK)?;
     let space = line.iter().position(|byte| *byte == b' ')?;
@@ -343,6 +350,7 @@ mod tests {
     fn a_module_reads_only_what_it_is_told() {
         assert_eq!(parse_told(b"report {}"), Some(Told::Report(b"{}".to_vec())));
         assert_eq!(parse_told(b"ask 7 {\"a\": 1}"), Some(Told::Asked(7, b"{\"a\": 1}".to_vec())));
+        assert_eq!(parse_told(b"scraped {}"), Some(Told::Scraped(b"{}".to_vec())));
         for other in [&b"ask x {}"[..], b"ask 7", b"{\"kind\":\"a\",\"about\":\"\"}", b""] {
             assert_eq!(parse_told(other), None);
         }

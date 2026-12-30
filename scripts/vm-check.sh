@@ -72,7 +72,7 @@ cp "$probe" "$tmp/probe"
 cp "$discovery_probe" "$tmp/discovery_probe"
 scp "${options[@]}" -P "$port" "$tmp/node.deb" "$tmp/sandbox-test" "$tmp/probe" "$tmp/discovery_probe" \
     "$here/helper-check.sh" "$here/module-check.sh" "$here/sshd-check.sh" "$here/roles-check.sh" "$here/hello.py" \
-    "$here/discovery-check.py" "$here/metrics-check.py" check@127.0.0.1:
+    "$here/discovery-check.py" "$here/metrics-check.py" "$here/scrape-check.sh" check@127.0.0.1:
 guest 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./node.deb'
 guest 'sleep 2'
 
@@ -110,6 +110,9 @@ if [ "$expect" = supported ]; then
     [ "$(recorded)" = "$first" ]
     [ "$(guest "sudo stat -c '%a %U' /var/lib/porthmos-modules/metrics")" = "700 porthmos-module-metrics" ]
     guest 'systemctl show -p User -p MemoryPeak porthmos-module-metrics'
+    echo "== Prometheus endpoints on loopback are read, and nothing else is reached"
+    guest 'sudo ./scrape-check.sh'
+    guest 'systemctl show -p User -p MemoryPeak porthmos-module-scrape'
     echo "== without Docker it says so, and recovers, on the same connection"
     pid=$(guest 'systemctl show -p MainPID --value porthmos-module-discovery')
     guest 'sudo systemctl stop docker.socket docker.service'

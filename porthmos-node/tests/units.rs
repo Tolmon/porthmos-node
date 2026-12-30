@@ -55,10 +55,28 @@ fn reading_the_host_changes_only_what_it_says() {
     assert_eq!(only(&host, &own), ["ProtectHome=read-only", "ProtectHostname=no", "ProcSubset=all"]);
 }
 
+#[test]
+fn loopback_opens_the_network_to_nothing_else() {
+    let program = "/usr/lib/porthmos-node/probe";
+    let loopback = units("probe", program, Access::Loopback).unwrap().service;
+    let lines: Vec<&str> = loopback.lines().collect();
+    for expected in
+        ["IPAddressDeny=any", "IPAddressAllow=localhost", "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6"]
+    {
+        assert!(lines.contains(&expected), "no {expected}");
+    }
+    assert_eq!(lines.iter().filter(|line| line.starts_with("IPAddressAllow")).count(), 1);
+    assert!(!loopback.contains("PrivateNetwork"));
+    for other in [Access::Nothing, Access::ReadHost] {
+        let other = units("probe", program, other).unwrap().service;
+        assert!(!other.contains("IPAddressAllow") && !other.contains("AF_INET"));
+    }
+}
+
 /// The package ships these files; they must say what `units` says.
 #[test]
 fn the_packaged_units_are_the_ones_units_writes() {
-    let access = [("discovery", Access::ReadHost), ("metrics", Access::Nothing)];
+    let access = [("discovery", Access::ReadHost), ("metrics", Access::Nothing), ("scrape", Access::Loopback)];
     assert_eq!(access.map(|(name, _)| name), porthmos_node::MODULES);
     for (name, access) in access {
         let units = units(name, &format!("/usr/bin/porthmos-module-{name}"), access).unwrap();

@@ -21,7 +21,7 @@ use tokio::{
 };
 
 use crate::{
-    DISCOVERY, METRICS,
+    DISCOVERY, METRICS, SCRAPE,
     bus::{self, Bus, Event, MAX_ANSWER_BYTES, MAX_EVENT_BYTES},
 };
 
@@ -119,9 +119,11 @@ async fn listen(from: OwnedReadHalf, name: &str, silence: Duration, bus: &Bus, a
         }
         if let Some(report) = line.strip_prefix(bus::REPORT) {
             let report = report.trim_ascii_end();
-            // Metrics records what discovery reads, rather than read the host itself.
-            if name == DISCOVERY {
-                bus.tell(METRICS, report);
+            // Metrics records what the others read, and reads nothing itself.
+            match name {
+                DISCOVERY => bus.tell(METRICS, bus::REPORT, report),
+                SCRAPE => bus.tell(METRICS, bus::SCRAPED, report),
+                _ => {}
             }
             bus.set_report(name, Some(report.to_vec()));
             continue;

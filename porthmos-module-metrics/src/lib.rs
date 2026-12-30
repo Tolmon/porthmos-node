@@ -16,7 +16,7 @@ use porthmos_api::{
     discovery::Report,
     metrics::{
         ContainerState, MAX_SAMPLE_CONTAINERS, MAX_SAMPLE_DISKS, MAX_SAMPLE_INTERFACES, MAX_SAMPLES, Message, Sample,
-        Traffic,
+        Scrape, Traffic,
     },
 };
 
@@ -35,6 +35,8 @@ pub struct Recorder {
     max_bytes: u64,
     /// The stretch being read, not yet written: a restart loses it.
     open: Option<Open>,
+    /// The newest scrape not yet in a sample.
+    scraped: Option<Scrape>,
 }
 
 /// Readings, or samples, being averaged into one.
@@ -74,6 +76,10 @@ impl Open {
 
     fn add(&mut self, mut next: Sample) {
         next.at = self.sample.at;
+        // A scrape comes less often than a report: the last one stands.
+        if next.series.is_empty() {
+            next.series = std::mem::take(&mut self.sample.series);
+        }
         next.truncated |= self.sample.truncated;
         self.cpu.add(next.cpu_percent.take().map(f64::from));
         for container in next.containers.iter().flatten() {
@@ -119,14 +125,24 @@ impl Open {
 
 impl Recorder {
     pub fn new(folder: PathBuf) -> Self {
-        Self { folder, max_bytes: MAX_BYTES, open: None }
+        Self { folder, max_bytes: MAX_BYTES, open: None, scraped: None }
+    }
+
+    /// Takes a reading of the Prometheus endpoints, for the stretch of the next report.
+    pub fn scraped(&mut self, scrape: Scrape) {
+        self.scraped = Some(scrape);
     }
 
     /// Takes a reading made at `now`, writing the stretch before it once `now` is past it.
     pub fn record(&mut self, now: u64, report: &Report) -> io::Result<()> {
         let at = now - now % RESOLUTION_MS;
         let done = self.open.take_if(|open| open.sample.at != at);
-        self.open.get_or_insert_with(|| Open::new(at)).add(reading(at, report));
+        let mut sample = reading(at, report);
+        if let Some(scrape) = self.scraped.take() {
+            sample.series = scrape.series;
+            sample.truncated |= scrape.truncated;
+        }
+        self.open.get_or_insert_with(|| Open::new(at)).add(sample);
         done.map_or(Ok(()), |done| self.write(done.finish()))
     }
 
@@ -238,14 +254,15 @@ impl Page {
     }
 }
 
-/// The sample as written, with containers left out until a page can hold it.
+/// The sample as written, with containers and then series left out until a page can hold it.
 fn fit(sample: &mut Sample) -> io::Result<Vec<u8>> {
     let mut line = serde_json::to_vec(sample)?;
     while line.len() >= PAGE_BYTES {
-        let Some(containers) = sample.containers.as_mut().filter(|all| !all.is_empty()) else {
-            return Err(io::Error::other("a sample is too long to keep"));
-        };
-        containers.truncate(containers.len() / 2);
+        match sample.containers.as_mut().filter(|all| !all.is_empty()) {
+            Some(containers) => containers.truncate(containers.len() / 2),
+            None if !sample.series.is_empty() => sample.series.truncate(sample.series.len() / 2),
+            None => return Err(io::Error::other("a sample is too long to keep")),
+        }
         sample.truncated = true;
         line = serde_json::to_vec(sample)?;
     }
@@ -284,14 +301,24 @@ fn reading(at: u64, report: &Report) -> Sample {
         .collect();
     let cpu_percent = report.cpu.as_ref().and_then(|cpu| cpu.percent);
     let load = report.load.map(|load| load.one);
-    Sample { at, cpu_percent, load, memory: report.memory, disks, interfaces, containers, truncated }
+    Sample {
+        at,
+        cpu_percent,
+        load,
+        memory: report.memory,
+        disks,
+        interfaces,
+        containers,
+        truncated,
+        ..Sample::default()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use porthmos_api::{
         discovery::{Container, Cpu, Interface},
-        metrics::{decode, encode},
+        metrics::{Series, decode, encode},
     };
 
     use super::*;
@@ -394,6 +421,28 @@ mod tests {
         let (samples, _) = read(&recorder, 0, u64::MAX);
         let web = &samples[0].containers.as_ref().unwrap()[0];
         assert_eq!((web.cpu_millicores, web.memory_bytes), (Some(1500), Some(30)));
+    }
+
+    #[test]
+    fn the_last_scrape_of_a_stretch_is_kept_as_it_was() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut recorder = Recorder::new(folder.path().into());
+        let scrape = |value| Scrape {
+            series: vec![Series { endpoint: "e".into(), name: "up".into(), value }],
+            truncated: false,
+        };
+        for (second, value) in [(1, Some(1.0)), (20, None), (40, Some(5.0)), (50, None), (70, None), (130, None)] {
+            if let Some(value) = value {
+                recorder.scraped(scrape(value));
+            }
+            recorder.record(NOW + second * 1000, &Report::default()).unwrap();
+        }
+        let (samples, _) = read(&recorder, 0, u64::MAX);
+        let values: Vec<Vec<f64>> = samples.iter().map(|s| s.series.iter().map(|s| s.value).collect()).collect();
+        // Not averaged, and not carried into a minute that had none.
+        assert_eq!(values, [vec![5.0], vec![]]);
+        let (hour, _) = read_by(&recorder, 0, u64::MAX, Some(3_600_000));
+        assert_eq!(hour[0].series[0].value, 5.0);
     }
 
     #[test]

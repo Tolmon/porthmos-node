@@ -84,6 +84,38 @@ fn a_module_reaches_its_own_folder_and_nothing_of_the_node_or_the_network() {
 }
 
 #[test]
+fn a_loopback_module_reaches_its_ports_and_opens_no_other_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for name in ["own", "other"] {
+        fs::DirBuilder::new().mode(0o700).create(root.join(name)).unwrap();
+    }
+    fs::write(root.join("other/file"), "kept").unwrap();
+    let listed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let unlisted = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _node = UnixListener::bind(root.join("node.sock")).unwrap();
+    let _systemd = UnixDatagram::bind(root.join("notify.sock")).unwrap();
+    let module = UnixListener::bind(root.join("module.sock")).unwrap();
+
+    let mut command = Command::new(probe());
+    command.arg("loopback").env_clear();
+    command.env("STATE_DIRECTORY", root.join("own")).env("NOTIFY_SOCKET", root.join("notify.sock"));
+    command.env("PROBE_OTHER", root.join("other")).env("PROBE_SOCKET", root.join("node.sock"));
+    command.env("PROBE_PORT", listed.local_addr().unwrap().port().to_string());
+    command.env("PROBE_OTHER_PORT", unlisted.local_addr().unwrap().port().to_string());
+    command.stdin(Stdio::from(OwnedFd::from(module)));
+    let _module = Kill(command.spawn().expect("the probe example is built"));
+
+    let node = UnixStream::connect(root.join("module.sock")).unwrap();
+    node.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut lines = BufReader::new(node).lines().map(Result::unwrap);
+    assert!(lines.any(|line| line.contains("probe.done")), "the module reported nothing");
+    let report = fs::read_to_string(root.join("own/report")).unwrap();
+    let worked: Vec<&str> = report.lines().filter_map(|line| line.strip_prefix("true ")).collect();
+    assert_eq!(worked, ["connect to its port"], "{report}");
+}
+
+#[test]
 fn a_module_not_started_by_systemd_does_not_run() {
     let status = Command::new(probe()).env_clear().stdin(Stdio::null()).status().unwrap();
     assert!(!status.success());
