@@ -213,7 +213,7 @@ impl Secrets {
     /// The change stands, and its `requested` entry is there, whether or not this can be written.
     fn audit_done(&self, by: &Subject, action: &str, reference: &str) {
         if let Err(unwritten) = self.audit(by, action, reference, Outcome::Ok) {
-            eprintln!("audit of a finished secret change failed: {}", unwritten.code);
+            tracing::error!("audit of a finished secret change failed: {}", unwritten.code);
         }
     }
 
@@ -240,7 +240,7 @@ impl Secrets {
         let name = payload["resource"].as_str().or(payload["fingerprint"].as_str()).unwrap_or_default();
         let share = format!("{} {name}", who.label());
         if let Err(unwritten) = self.refused.append(&share, who, action, outcome, payload) {
-            eprintln!("audit of a refused secret operation failed: {}", unwritten.code);
+            tracing::error!("audit of a refused secret operation failed: {}", unwritten.code);
         }
     }
 }

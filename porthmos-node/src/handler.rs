@@ -92,7 +92,7 @@ impl<E: Engine> Handler<E> {
                     _ => Outcome::Denied,
                 };
                 if let Err(unwritten) = self.refuse(&operation, outcome, &error.code) {
-                    eprintln!("audit of a refusal failed: {}", unwritten.code);
+                    tracing::error!("audit of a refusal failed: {}", unwritten.code);
                 }
                 return Err(error);
             }

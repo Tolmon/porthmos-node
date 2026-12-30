@@ -144,7 +144,7 @@ pub async fn serve<T>(listener: UnixListener, caller: u32, docker: PathBuf, log:
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
             Err(error) => {
-                eprintln!("accept failed: {error}");
+                tracing::warn!("accept failed: {error}");
                 sleep(Duration::from_millis(100)).await;
                 continue;
             }
@@ -189,7 +189,7 @@ async fn converse(stream: UnixStream, uid: Option<u32>, docker: &Path, turn: &Se
                 match containers(docker).await {
                     Ok(containers) => Reply::Containers(containers),
                     Err(why) => {
-                        eprintln!("cannot list containers: {why}");
+                        tracing::warn!("cannot list containers: {why}");
                         audit(log, uid, "helper.docker_unavailable", None, Outcome::Failed);
                         Reply::Error("helper.docker_unavailable".into())
                     }
@@ -225,7 +225,7 @@ fn audit(log: &Refusals, uid: Option<u32>, code: &str, operation: Option<String>
     let peer = if outcome == Outcome::Failed { "docker" } else { &caller };
     let payload = json!({ "uid": uid, "code": code, "operation": operation });
     if let Err(error) = log.append(peer, &subject, "helper.request", outcome, payload) {
-        eprintln!("audit of a refusal failed: {}", error.code);
+        tracing::error!("audit of a refusal failed: {}", error.code);
     }
 }
 

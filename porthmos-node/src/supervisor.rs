@@ -57,14 +57,14 @@ pub fn supervise(name: &str, socket: PathBuf, limits: Limits, bus: Bus) -> impl 
                         why = listen(from, name, limits.silence, &bus, &mut alive) => why,
                         never = feed(to, name, &mut events) => match never {},
                     };
-                    eprintln!("module {name} {why}");
+                    tracing::warn!("module {name} {why}");
                     if alive {
                         // Nobody listening is not a failure.
                         let _ =
                             bus.send(Event { source: name.into(), kind: "module.stopped".into(), about: why.into() });
                     }
                 }
-                Err(error) => eprintln!("module {name} cannot be reached: {error}"),
+                Err(error) => tracing::warn!("module {name} cannot be reached: {error}"),
             }
             if started.elapsed() >= limits.max_delay {
                 delay = limits.first_delay;
@@ -98,7 +98,7 @@ async fn listen(from: OwnedReadHalf, name: &str, silence: Duration, bus: &Bus, a
             // Nobody listening is not a failure.
             Some(event) => drop(bus.send(event)),
             // Not the line itself: it could forge lines in our log.
-            None => eprintln!("module {name}: ignored a line that is not an event"),
+            None => tracing::warn!("module {name}: ignored a line that is not an event"),
         }
     }
 }
@@ -115,7 +115,7 @@ async fn feed(mut to: OwnedWriteHalf, name: &str, events: &mut Receiver<Event>) 
                     break;
                 }
             }
-            Err(RecvError::Lagged(lost)) => eprintln!("module {name} missed {lost} events"),
+            Err(RecvError::Lagged(lost)) => tracing::warn!("module {name} missed {lost} events"),
             Err(RecvError::Closed) => break,
         }
     }

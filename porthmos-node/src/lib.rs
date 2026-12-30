@@ -92,13 +92,13 @@ pub async fn serve<T>(
                     let uid = stream.peer_cred().map(|peer| peer.uid()).ok();
                     // Only the code: the rest of an error can repeat what the peer sent.
                     if let Err(error) = handle(stream, limit, &db, &log, &bus).await {
-                        eprintln!("refused uid {uid:?}: {}", error.code);
+                        tracing::warn!("refused uid {uid:?}: {}", error.code);
                     }
                     drop(slot);
                 });
             }
             Err(error) => {
-                eprintln!("accept failed: {error}");
+                tracing::warn!("accept failed: {error}");
                 sleep(Duration::from_millis(100)).await;
             }
         }
@@ -154,7 +154,7 @@ fn audit_refusal(log: &Refusals, uid: Option<u32>, pending: Option<&Pending>, co
     // The refusal stands whether or not it could be written down.
     let peer = uid.map_or_else(|| "uid:unknown".into(), |uid| format!("uid:{uid}"));
     if let Err(error) = log.append(&peer, &subject, action, Outcome::Denied, payload) {
-        eprintln!("audit of a refusal failed: {}", error.code);
+        tracing::error!("audit of a refusal failed: {}", error.code);
     }
 }
 

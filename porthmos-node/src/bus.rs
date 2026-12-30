@@ -99,7 +99,7 @@ impl Bus {
         // One that no message can hold would make every read fail for as long as it is kept.
         let (boot, events) = (self.0.boot.clone(), vec![kept.clone()]);
         if encode(&Message::EventBatch { boot, next: kept.seq, lost: false, events }).is_err() {
-            eprintln!("an event breaks the bounds of a message and is not kept");
+            tracing::warn!("an event breaks the bounds of a message and is not kept");
             return;
         }
         let mut of_source = ring.events.iter().enumerate().filter(|(_, old)| old.source == kept.source);
