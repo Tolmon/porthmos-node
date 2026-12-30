@@ -78,7 +78,7 @@ echo '{"routes":{"shop.example.com":{"app":"web","port":8080}}}' |
 
 ## Notifications
 
-`porthmos-module-notify` tells ntfy, a webhook or email when a module stops (and, once there are checks, of every `check.*` event). A channel is an entry written on the server:
+`porthmos-module-notify` tells ntfy, a webhook or email when a module stops, and of every `check.*` event (see [Checks](#checks)). A channel is an entry written on the server:
 
 ```sh
 db=/var/lib/porthmos-node/node.db
@@ -93,6 +93,26 @@ echo '{"type":"email","server":"smtp.example.com:587","from":"porthmos@example.c
 - **Test:** a new or changed channel sends a test message; raise its `test` number to send another. The result is a `notify.sent` or `notify.failed` event.
 - **Delivery:** best effort, and what is queued is lost when the Node or the module stops. Each channel has its own queue, so one that fails holds up no other. Three tries, then `notify.failed` (which is not itself sent) and a line in the journal. At most 30 messages per channel an hour; the rest are counted and told in one. A new channel, value or entry takes effect within seconds, without a restart. At most 16 channels.
 
+## Checks
+
+`porthmos-module-checks` asks an address on a schedule and says when it stops answering. A check is an entry written on the server:
+
+```sh
+db=/var/lib/porthmos-node/node.db
+echo '{"type":"http","target":"https://shop.example.com/health","group":"shop"}' | sudo -u porthmos porthmos-node control $db set check web
+echo '{"type":"tcp","target":"127.0.0.1:5432","group":"shop","interval":30}' | sudo -u porthmos porthmos-node control $db set check database
+echo '{"type":"certificate","target":"example.com:443"}' | sudo -u porthmos porthmos-node control $db set check certificate
+sudo -u porthmos porthmos-node control $db remove check database
+```
+
+- **Kinds:** `http` gets the address and wants a 2xx status, or the one in `status`; redirects are not followed. `tcp` wants a connection to `host:port`. `certificate` wants a TLS connection to `host:port` with a certificate the server trusts, of that name, with 14 days or more left.
+- **Times:** every `interval` seconds (60, at least 10), each try at most `timeout` seconds (10, at most 60). Three misses in a row make it failing, one success passing again. At most 100 checks, 16 tried at once.
+- **Groups:** checks with the same `group` are told of as one: `check.failed` when the first of them fails, `check.recovered` when all pass again. A check without one is its own group, under its name. [Notifications](#notifications) sends both.
+- **Silence:** `"silence_until":"2026-12-31T06:00:00Z"` on a check. It runs and shows as before and causes no message; what still holds when the time passes is told then.
+- **State:** a client asks the Node `checks` for how each stands and why it last missed; the journal has each miss (`journalctl -u porthmos-module-checks`). It is kept, so a restart tells nothing again; a new target starts over. An event published while the Node is down is lost.
+- **Addresses:** any but link-local and multicast ones, so private and loopback ones can be checked. A target is stored as written, so put no password or token in one. Checks are written with `control` on the server only, not over the socket.
+- A server cannot report its own death: check it from a second one.
+
 ## Supported systems
 
 - Debian 13
@@ -104,15 +124,15 @@ The Node needs Linux 6.12 or later with Landlock enabled, and refuses to start w
 
 ## Modules
 
-Each module (discovery, metrics, proxy, scrape and notify) is a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
+Each module (discovery, metrics, proxy, scrape, notify and checks) is a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
 
 - **User and files:** its own system user, and one folder, `/var/lib/porthmos-modules/<name>`, closed to everyone else. It cannot read the Node's key, database or audit log, or another module's folder.
-- **Network:** none, but for scrape's loopback and notify's connections out (`Access::Outbound`: the host's network, anything but link-local and multicast addresses, TCP and UDP, nothing listens). Proxy reaches [Caddy](#routes) through a Unix socket. Nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. The four questions the discovery module may put to the [privileged helper](#privileged-helper) grant none of them.
+- **Network:** none, but for scrape's loopback and the connections out of notify and checks (`Access::Outbound`: the host's network, anything but link-local and multicast addresses, TCP and UDP, nothing listens). Proxy reaches [Caddy](#routes) through a Unix socket. Nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. The four questions the discovery module may put to the [privileged helper](#privileged-helper) grant none of them.
 - **Reading the host** (`Access::ReadHost`, only discovery): it may read `/proc`, `/sys/class/net`, `/sys/devices`, `/sys/module/kvm_intel` and `/sys/module/kvm_amd` (for whether KVM nests), and shares the host's network namespace to see its interfaces and sockets. It still can open no socket, and does not see other users' processes.
 - **Loopback** (`Access::Loopback`, only scrape): it shares the host's network namespace, and systemd has the kernel drop every packet between its processes and any address but loopback (`IPAddressDeny=any`, `IPAddressAllow=localhost`). By its own Landlock and seccomp it makes only TCP sockets (no UDP, raw or MPTCP), connects only to the ports in its list and never listens. It may turn a Unix socket it already has towards another local one, which the others may not. No other access to the network can be declared yet.
 - **Caddy** (`Access::Caddy`, only proxy): see [Routes](#routes).
 - **Limits:** 64 MiB of memory and no swap, 32 tasks, a quarter of one CPU.
-- **Itself:** at its start (`module::run`) it also applies Landlock and seccomp: it writes only its folder, reads and runs what is under `/usr`, reads what it declared, and can open no socket (scrape and notify: only those above; proxy: only Unix stream sockets).
+- **Itself:** at its start (`module::run`) it also applies Landlock and seccomp: it writes only its folder, reads and runs what is under `/usr`, reads what it declared, and can open no socket (scrape, notify and checks: only those above; proxy: only Unix stream sockets).
 - **Restarts:** systemd restarts a module that fails, or whose watchdog stops for 10 seconds, after a pause that grows from 100 ms to 30 seconds.
 
 The Node connects to `/run/porthmos-modules/<name>.sock`, which only the `porthmos` user can, and that starts the module (`supervisor` in the library). It publishes `module.stopped` when it loses one.

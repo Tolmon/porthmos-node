@@ -1,0 +1,53 @@
+//! What the Node does for the checks module: passes it the `check` entries.
+
+use std::{sync::Arc, time::Duration};
+
+use porthmos_error::Error;
+use porthmos_module_checks::{Check, Config, Named};
+use rusqlite::Connection;
+use tokio::time::sleep;
+
+use crate::{CHECKS, bus, bus::Bus, secrets::Secrets};
+
+/// How soon a change made by another process, such as the `control` command, is seen.
+const LOOK: Duration = Duration::from_secs(2);
+
+/// Tells the module its checks when it connects and whenever they change.
+pub async fn run(secrets: Arc<Secrets>, bus: Bus) {
+    let mut told: Option<(u64, Vec<u8>)> = None;
+    loop {
+        sleep(LOOK).await;
+        let Some(connection) = bus.connection(CHECKS) else { continue };
+        let db = secrets.database();
+        let config = config(&db.lock().expect("no holder of the lock panics"));
+        let line = match config {
+            Ok(line) => line,
+            Err(error) => {
+                tracing::warn!("cannot read the checks: {}", error.code);
+                continue;
+            }
+        };
+        let now = (connection, line);
+        if told.as_ref() != Some(&now) && bus.tell(CHECKS, bus::CONFIG, &now.1) {
+            told = Some(now);
+        }
+    }
+}
+
+fn config(db: &Connection) -> Result<Vec<u8>, Error> {
+    let mut query = db.prepare("SELECT name, body FROM item WHERE kind = 'check' ORDER BY name").map_err(failed)?;
+    let rows = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(failed)?;
+    let mut checks = Vec::new();
+    for row in rows {
+        let (name, body) = row.map_err(failed)?;
+        match serde_json::from_str::<Check>(&body).ok().filter(|check| check.check().is_ok()) {
+            Some(check) => checks.push(Named { name, check }),
+            None => tracing::warn!("check {name} cannot be used"),
+        }
+    }
+    serde_json::to_vec(&Config { checks }).map_err(failed)
+}
+
+fn failed(error: impl std::fmt::Display) -> Error {
+    Error::new("node.store_failed").cause(error)
+}

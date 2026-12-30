@@ -478,7 +478,7 @@ impl Served {
         peer.read_to_end(&mut reply).await.unwrap();
         match &messages(&reply)[..] {
             [Message::Hello(hello), Message::EventBatch { boot, next, lost, events }] => {
-                assert_eq!(hello.capabilities, ["events", "control", "discovery", "write", "metrics"]);
+                assert_eq!(hello.capabilities, ["events", "control", "discovery", "write", "metrics", "checks"]);
                 Batch { boot: boot.clone(), next: *next, lost: *lost, events: events.clone() }
             }
             other => panic!("{other:?}"),

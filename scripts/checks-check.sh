@@ -1,0 +1,157 @@
+#!/bin/bash
+# Checks under real systemd: HTTP, TCP and certificate checks run on schedule, a group is told of once when it
+# fails and once when it recovers, a silence holds the message back, and a restart tells nothing again. It adds
+# a certificate authority: only for a throwaway machine with the Node installed (see vm-check.sh).
+#   sudo scripts/checks-check.sh, from a member of the porthmos group
+set -euo pipefail
+
+here=$(dirname "$(readlink -f "$0")")
+unit=porthmos-module-checks
+db=/var/lib/porthmos-node/node.db
+tmp=$(mktemp -d)
+chmod 755 "$tmp"
+got=$tmp/got
+touch "$got"
+fail() {
+    echo "FAILED: $*" >&2
+    journalctl -u "$unit" -u porthmos-node --no-pager | tail -n 40 >&2
+    cat "$got" >&2 || true
+    report >&2 || true
+    exit 1
+}
+node() { runuser -u porthmos -- porthmos-node "$@"; }
+check() { node control "$db" set check "$1" >/dev/null; }
+# As the user who may read it (see vm-check.sh).
+report() { runuser -u "$SUDO_USER" -- python3 "$here/checks-check.py" report; }
+# `await <seconds> <command...>`: until it succeeds.
+await() {
+    local left=$(($1 * 5))
+    shift
+    until "$@" >/dev/null 2>&1; do
+        sleep 0.2
+        left=$((left - 1))
+        [ "$left" -gt 0 ] || fail "never: $*"
+    done
+}
+# `told <kind> <group>`: how many times the webhook got it.
+told() { jq -s "map(select(.kind == \"$1\" and .about == \"$2\")) | length" "$got"; }
+heard() { [ "$(told "$1" "$2")" -ge 1 ]; }
+stands() { report | jq -e ".checks[] | select(.name == \"$1\") | .state == \"$2\"" >/dev/null; }
+why() { report | jq -r ".checks[] | select(.name == \"$1\") | .why // empty"; }
+pids=()
+trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
+# What is left of the other scripts must not be in the way.
+for name in $(node control "$db" status | jq -r '.channels // {} | keys[]'); do
+    node control "$db" remove channel "$name" >/dev/null
+done
+
+echo "== an authority of our own, with a certificate that lasts and one that ends soon"
+openssl req -x509 -newkey rsa:2048 -nodes -days 100 -subj /CN=checks-ca -keyout "$tmp/ca.key" -out "$tmp/ca.crt" 2>/dev/null
+printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' >"$tmp/ext"
+for days in 60 5; do
+    openssl req -newkey rsa:2048 -nodes -subj /CN=localhost -keyout "$tmp/$days.key" -out "$tmp/$days.csr" 2>/dev/null
+    openssl x509 -req -days "$days" -in "$tmp/$days.csr" -CA "$tmp/ca.crt" -CAkey "$tmp/ca.key" -CAcreateserial \
+        -extfile "$tmp/ext" -out "$tmp/$days.crt" 2>/dev/null
+done
+install -m 644 "$tmp/ca.crt" /usr/local/share/ca-certificates/checks-check.crt
+update-ca-certificates >/dev/null
+
+python3 "$here/checks-check.py" serve "$got" &
+pids+=($!)
+python3 "$here/checks-check.py" tls "$tmp/60.crt" "$tmp/60.key" 9443 &
+pids+=($!)
+python3 "$here/checks-check.py" tls "$tmp/5.crt" "$tmp/5.key" 9444 &
+pids+=($!)
+listen() { python3 -m http.server "$1" --bind 127.0.0.1 -d "$tmp" >/dev/null 2>&1 & }
+listen 9301
+web=$!
+listen 9302
+second=$!
+pids+=("$web" "$second")
+sleep 1
+node control "$db" set channel receiver <<<'{"type":"webhook","url":"http://127.0.0.1:9300/"}' >/dev/null
+
+echo "== each kind passes"
+check web <<<'{"type":"http","target":"http://127.0.0.1:9301/","group":"shop","interval":10}'
+check port <<<'{"type":"tcp","target":"localhost:9302","group":"shop","interval":10}'
+check cert <<<'{"type":"certificate","target":"localhost:9443","interval":10}'
+check soon <<<'{"type":"certificate","target":"localhost:9444","interval":10}'
+check metadata <<<'{"type":"tcp","target":"169.254.169.254:80","interval":10,"silence_until":"2100-01-01T00:00:00Z"}'
+if echo '{"type":"tcp","target":"localhost"}' | node control "$db" set check bad 2>/dev/null; then
+    fail "a check without a port was taken"
+fi
+for name in web port cert; do await 20 stands "$name" passing; done
+
+echo "== a certificate that ends soon and a link-local address fail, the silenced one telling nothing"
+await 60 heard check.failed soon
+why soon | grep -q 'ends in [34] days' || fail "soon: $(why soon)"
+await 20 stands metadata failing
+[ "$(why metadata)" = "no address it may be sent to" ] || fail "metadata: $(why metadata)"
+
+echo "== both members of a group fail: told once"
+kill "$web" "$second"
+await 60 stands web failing
+await 30 stands port failing
+await 10 heard check.failed shop
+sleep 3
+[ "$(told check.failed shop)" = 1 ] || fail "told $(told check.failed shop) times"
+[ "$(told check.failed metadata)" = 0 ] || fail "a silenced check told"
+
+echo "== a restart of the module and of the Node tells nothing again"
+systemctl restart "$unit"
+await 20 stands web failing
+systemctl restart porthmos-node
+sleep 25
+[ "$(told check.failed shop)" = 1 ] && [ "$(told check.failed soon)" = 1 ] || fail "told again"
+
+echo "== one member back is not a recovery, both are"
+listen 9301
+pids+=($!)
+await 30 stands web passing
+sleep 3
+[ "$(told check.recovered shop)" = 0 ] || fail "recovered with a member down"
+listen 9302
+second=$!
+pids+=("$second")
+await 30 heard check.recovered shop
+[ "$(told check.recovered shop)" = 1 ] || fail "told twice"
+
+echo "== a silence holds the message back, and what still fails when it ends is told"
+until=$(date -u -d '+75 seconds' +%Y-%m-%dT%H:%M:%SZ)
+check port <<<"{\"type\":\"tcp\",\"target\":\"localhost:9302\",\"group\":\"quiet\",\"interval\":10,\"silence_until\":\"$until\"}"
+await 20 stands port passing
+kill "$second"
+await 45 stands port failing
+sleep 3
+[ "$(told check.failed quiet)" = 0 ] || fail "told while silenced"
+await 80 heard check.failed quiet
+
+echo "== the module listens on nothing, is confined and cannot dump its memory"
+pid=$(systemctl show -p MainPID --value "$unit")
+if ss -Hltunp | grep -q porthmos-module; then fail "a module listens"; fi
+grep -q '^CapEff:[[:space:]]*0*$' "/proc/$pid/status" || fail "has capabilities"
+grep -q '^Seccomp:[[:space:]]*2' "/proc/$pid/status" || fail "no seccomp"
+[ "$(systemctl show -p LimitCORE --value "$unit")" = 0 ] || fail "core dumps"
+[ "$(systemctl show -p IPAddressDeny --value "$unit" | wc -w)" -ge 2 ] || fail "no address filter"
+
+echo "== 100 checks at the shortest interval, by name, stay within the unit's limits"
+for name in web port cert soon metadata; do node control "$db" remove check "$name" >/dev/null; done
+for i in $(seq 100); do
+    case $((i % 3)) in
+        0) echo '{"type":"certificate","target":"localhost:9443","interval":10}' ;;
+        *) echo '{"type":"http","target":"http://localhost:9300/","interval":10}' ;;
+    esac | check "load$i"
+done
+if echo '{"type":"tcp","target":"localhost:1"}' | node control "$db" set check load101 2>/dev/null; then
+    fail "a 101st check was taken"
+fi
+all_pass() { report | jq -e '.checks | length == 100 and all(.state == "passing")' >/dev/null; }
+pid=$(systemctl show -p MainPID --value "$unit")
+await 90 all_pass
+sleep 30
+all_pass || fail "not all pass"
+[ "$(systemctl show -p MainPID --value "$unit")" = "$pid" ] || fail "the module was restarted"
+systemctl show -p User -p MemoryPeak -p CPUUsageNSec "$unit"
+for i in $(seq 100); do node control "$db" remove check "load$i" >/dev/null; done
+node control "$db" remove channel receiver >/dev/null
+echo "all checks checks passed"

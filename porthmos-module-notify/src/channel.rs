@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::url::Url;
+use porthmos_net::{Url, host_port};
 
 /// The only secrets a channel may name: what it names is sent wherever it says, so no other may be.
 pub const SECRETS: &str = "secret://node/notify/";
@@ -72,7 +72,7 @@ impl Channel {
         match self {
             Self::Ntfy { url, .. } | Self::Webhook { url, .. } => {
                 if !url.starts_with("secret://") {
-                    Url::parse(url)?;
+                    self::url(url)?;
                 }
             }
             Self::Email { server, from, to, user, password, .. } => {
@@ -89,9 +89,13 @@ impl Channel {
     }
 }
 
-pub(crate) fn host_port(server: &str) -> Option<(String, u16)> {
-    let url = Url::parse(&format!("https://{server}")).ok()?;
-    (url.path == "/" && server.contains(':') && !server.contains('/')).then_some((url.host, url.port))
+/// A channel's address: `https`, or `http` to loopback, as the message and its token go to it.
+pub(crate) fn url(url: &str) -> Result<Url, &'static str> {
+    let url = Url::parse(url)?;
+    if !url.tls && !url.loopback() {
+        return Err("plain http only to loopback");
+    }
+    Ok(url)
 }
 
 /// Nothing that could end a line of SMTP or add a second address.

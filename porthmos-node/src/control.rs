@@ -10,9 +10,13 @@
 use std::{env, ffi::OsString, io, io::Read, path::Path};
 
 use nix::unistd::{Uid, User};
-use porthmos_api::control::{Item, ItemKey, ItemKind, MAX_PER_PAGE};
+use porthmos_api::{
+    checks::MAX_CHECKS,
+    control::{Item, ItemKey, ItemKind, MAX_PER_PAGE},
+};
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
+use porthmos_module_checks::Check;
 use porthmos_module_notify::{Channel, MAX_CHANNELS};
 use porthmos_ops::Subject;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -34,6 +38,8 @@ pub enum Kind {
     /// Where notifications go (see `notify`). Only the `control` command writes it: whoever can, decides where
     /// the secrets it names are sent, so it is not the operator's to write over the socket.
     Channel,
+    /// What the checks module tries (see `checks`). Only the `control` command writes it.
+    Check,
 }
 
 impl Kind {
@@ -42,6 +48,7 @@ impl Kind {
             Self::Server => "server",
             Self::Desired => "desired",
             Self::Channel => "channel",
+            Self::Check => "check",
         }
     }
 }
@@ -81,6 +88,11 @@ pub(crate) fn change_in(
         && let Some(body) = &body
     {
         channel(entry, name, body)?;
+    }
+    if kind == Kind::Check
+        && let Some(body) = &body
+    {
+        check(entry, name, body)?;
     }
     let kind = kind.word();
 
@@ -145,13 +157,26 @@ fn channel(db: &Connection, name: &str, body: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// The status report: the current revision, the inventory, the desired state and the channels, read at one
-/// moment.
+/// As `channel`, for a check.
+fn check(db: &Connection, name: &str, body: &str) -> Result<(), Error> {
+    let check: Check = serde_json::from_str(body).map_err(|_| invalid("not a check: see the README"))?;
+    check.check().map_err(invalid)?;
+    let others = "SELECT count(*) FROM item WHERE kind = 'check' AND name <> ?1";
+    let others: i64 = db.query_row(others, [name], |row| row.get(0)).map_err(failed)?;
+    if others >= MAX_CHECKS as i64 {
+        return Err(invalid("a server has at most 100 checks"));
+    }
+    Ok(())
+}
+
+/// The status report: the current revision, the inventory, the desired state, the channels and the checks,
+/// read at one moment.
 pub fn status(db: &mut Connection) -> Result<Value, Error> {
     let read = db.transaction().map_err(failed)?;
     let mut servers = Map::new();
     let mut desired = Map::new();
     let mut channels = Map::new();
+    let mut checks = Map::new();
     let mut query = read.prepare("SELECT kind, name, body, revision FROM item").map_err(failed)?;
     let mut rows = query.query([]).map_err(failed)?;
     while let Some(row) = rows.next().map_err(failed)? {
@@ -162,6 +187,7 @@ pub fn status(db: &mut Connection) -> Result<Value, Error> {
         let list = match kind.as_str() {
             "server" => &mut servers,
             "channel" => &mut channels,
+            "check" => &mut checks,
             _ => &mut desired,
         };
         list.insert(row.get(1).map_err(failed)?, item);
@@ -170,6 +196,9 @@ pub fn status(db: &mut Connection) -> Result<Value, Error> {
     // Only where there are some, so that a server without notifications reads as before.
     if !channels.is_empty() {
         status["channels"] = Value::Object(channels);
+    }
+    if !checks.is_empty() {
+        status["checks"] = Value::Object(checks);
     }
     Ok(status)
 }
@@ -237,14 +266,14 @@ pub(crate) fn summary(db: &Connection) -> Result<Value, Error> {
     Ok(json!({ "revision": revision(db)?, "servers": count(Kind::Server)?, "desired": count(Kind::Desired)? }))
 }
 
-/// `porthmos-node control <database> status | set <server|desired|channel> <name> | remove <server|desired|channel> <name>
+/// `porthmos-node control <database> status | set <server|desired|channel|check> <name> | remove <server|desired|channel|check> <name>
 /// | queue <operation>`, run on the server as the Node's own user; `set` reads the body from stdin, which keeps it out of the
 /// process list and shell history. Returns what to print.
 pub fn command(args: Vec<OsString>) -> Result<String, Error> {
     let usage = || {
         invalid(
-            "usage: control <database> status | set <server|desired|channel> <name> \
-             | remove <server|desired|channel> <name> \
+            "usage: control <database> status | set <server|desired|channel|check> <name> \
+             | remove <server|desired|channel|check> <name> \
              | queue <operation>",
         )
     };
@@ -256,6 +285,7 @@ pub fn command(args: Vec<OsString>) -> Result<String, Error> {
         "server" => Ok(Kind::Server),
         "desired" => Ok(Kind::Desired),
         "channel" => Ok(Kind::Channel),
+        "check" => Ok(Kind::Check),
         _ => Err(usage()),
     };
     let (kind, name, set) = match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {

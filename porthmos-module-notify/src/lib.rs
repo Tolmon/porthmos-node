@@ -9,7 +9,6 @@
 
 mod channel;
 mod send;
-mod url;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -27,7 +26,7 @@ use tokio::{
 };
 
 pub use channel::{Channel, Config, MAX_CHANNELS, Named, SECRETS};
-pub use send::AUTHORITIES;
+pub use porthmos_net::AUTHORITIES;
 
 /// The most messages of one channel in any hour; what is over is counted and told in one later.
 const PER_HOUR: usize = 30;

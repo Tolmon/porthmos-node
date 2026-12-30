@@ -57,7 +57,7 @@ pub enum Access {
     /// reach (`IPAddressDeny=`), and listens on nothing. It shares the host's network namespace, resolves names
     /// and reads the certificate authorities. Destinations are typed by the owner after the unit is shipped, so
     /// it cannot be narrower: that it connects only to what is configured is a rule of its code. Only notify
-    /// has it.
+    /// and checks have it.
     Outbound,
 }
 
@@ -109,7 +109,7 @@ pub fn units(name: &str, program: &str, access: Access) -> io::Result<Units> {
         }
         Access::Outbound => {
             (families, denied) = ("AF_UNIX AF_INET AF_INET6", "link-local multicast");
-            // It holds secrets in memory: none of it goes to disk in a dump.
+            // Notify holds secrets in memory: none of it goes to disk in a dump.
             core = "LimitCORE=0\n";
             let declared = "# Declared: connections out, in the host's network namespace, to anything but link-local\n\
                             # and multicast addresses. It listens on nothing.\n";

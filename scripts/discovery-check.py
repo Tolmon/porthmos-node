@@ -101,8 +101,9 @@ def virtualization():
 for _ in range(150):
     before = normal(services())
     report = ask(sys.argv[1])
+    after = normal(services())
     if (report and report["at"] > since and "percent" in report["cpu"] and listed(report) == names
-            and "services" in report and reported(report) in (before, normal(services()))):
+            and "services" in report and reported(report) in (before, after)):
         break
     time.sleep(1)
 print(json.dumps(report, indent=1))
@@ -123,7 +124,9 @@ assert mine == {d["mount"] for d in report["disks"]}, (mine, report["disks"])
 assert {i["name"] for i in report["interfaces"]} == set(os.listdir("/sys/class/net"))
 assert all("mac" in i and "mtu" in i for i in report["interfaces"])
 assert report["virtualization"] == virtualization(), (report["virtualization"], virtualization())
-got, want = reported(report), normal(services())
+# Not read again: a service that stops after the loop, as an idle one does, is not the report's fault.
+got = reported(report)
+want = before if got == before else after
 differs = {name: (got.get(name), want.get(name)) for name in got.keys() | want.keys() if got.get(name) != want.get(name)}
 assert not differs, differs
 here = addresses()

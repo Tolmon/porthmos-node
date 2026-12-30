@@ -1,0 +1,199 @@
+//! How each check stands and which groups have been told of as failing. Written to the module's folder, so
+//! that a restart tells nothing again.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    hash::{DefaultHasher, Hash, Hasher},
+};
+
+use porthmos_api::checks::{Report, State as Stands};
+use serde::{Deserialize, Serialize};
+
+use crate::check::Named;
+
+/// The misses in a row that make a check failing.
+const MISSES: u32 = 3;
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct State {
+    checks: BTreeMap<String, One>,
+    /// The groups told of as failing and not yet as recovered.
+    told: BTreeSet<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct One {
+    /// Of what it tries. Another target is another check, and starts over.
+    tries: u64,
+    misses: u32,
+    /// `None` until a success, or enough misses.
+    failing: Option<bool>,
+    why: Option<String>,
+    since: Option<u64>,
+}
+
+fn tries(named: &Named) -> u64 {
+    let mut hash = DefaultHasher::new();
+    (named.check.kind, &named.check.target, named.check.status).hash(&mut hash);
+    hash.finish()
+}
+
+fn group(named: &Named) -> &str {
+    named.check.group.as_deref().unwrap_or(&named.name)
+}
+
+impl State {
+    /// Forgets what is no longer configured.
+    pub fn configure(&mut self, checks: &[Named]) {
+        let mut old = std::mem::take(&mut self.checks);
+        for named in checks {
+            let tries = tries(named);
+            let one = old.remove(&named.name).filter(|one| one.tries == tries);
+            self.checks.insert(named.name.clone(), one.unwrap_or(One { tries, ..One::default() }));
+        }
+        self.told.retain(|told| checks.iter().any(|named| group(named) == told));
+    }
+
+    /// Takes the outcome of one try of `name`.
+    pub fn tried(&mut self, name: &str, outcome: Result<(), String>, now: u64) {
+        let Some(one) = self.checks.get_mut(name) else { return };
+        let failing = match outcome {
+            Ok(()) => {
+                (one.misses, one.why) = (0, None);
+                Some(false)
+            }
+            Err(why) => {
+                one.misses = one.misses.saturating_add(1);
+                one.why = Some(why);
+                if one.misses >= MISSES { Some(true) } else { one.failing }
+            }
+        };
+        if failing != one.failing {
+            (one.failing, one.since) = (failing, Some(now));
+        }
+    }
+
+    /// What is to be told now, as `(kind, group)`; each only once. A group fails with its first member that is
+    /// not silenced, and recovers when all pass. A silenced member causes neither: what still holds when its
+    /// silence ends is told then.
+    pub fn tell(&mut self, checks: &[Named], now: u64) -> Vec<(&'static str, String)> {
+        #[derive(Default)]
+        struct Group {
+            alerting: bool,
+            heard: bool,
+            unsettled: bool,
+        }
+        let mut groups = BTreeMap::<&str, Group>::new();
+        for named in checks {
+            let failing = self.checks.get(&named.name).and_then(|one| one.failing);
+            let silenced = named.check.silenced_until().is_some_and(|until| now < until);
+            let of = groups.entry(group(named)).or_default();
+            of.alerting |= failing == Some(true) && !silenced;
+            of.heard |= !silenced;
+            of.unsettled |= failing != Some(false);
+        }
+        let mut news = Vec::new();
+        for (group, of) in groups {
+            if of.alerting && self.told.insert(group.into()) {
+                news.push(("check.failed", group.into()));
+            } else if of.heard && !of.unsettled && self.told.remove(group) {
+                news.push(("check.recovered", group.into()));
+            }
+        }
+        news
+    }
+
+    pub fn report(&self, checks: &[Named]) -> Report {
+        let checks = checks.iter().filter_map(|named| {
+            let one = self.checks.get(&named.name)?;
+            Some(porthmos_api::checks::Check {
+                name: named.name.clone(),
+                group: group(named).into(),
+                state: match one.failing {
+                    None => Stands::Unknown,
+                    Some(false) => Stands::Passing,
+                    Some(true) => Stands::Failing,
+                },
+                why: one.why.clone(),
+                since: one.since,
+                silenced_until: named.check.silenced_until(),
+            })
+        });
+        Report { checks: checks.collect(), truncated: false }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check::Check;
+
+    fn named(name: &str, group: Option<&str>, silence_until: Option<&str>) -> Named {
+        let check = serde_json::from_value::<Check>(serde_json::json!({
+            "type": "tcp", "target": format!("{name}.example:1"), "group": group, "silence_until": silence_until,
+        }));
+        Named { name: name.into(), check: check.unwrap() }
+    }
+
+    fn miss(state: &mut State, name: &str, times: u32) {
+        for _ in 0..times {
+            state.tried(name, Err("cannot connect".into()), 1);
+        }
+    }
+
+    fn kinds(news: Vec<(&str, String)>) -> Vec<String> {
+        news.into_iter().map(|(kind, group)| format!("{kind} {group}")).collect()
+    }
+
+    #[test]
+    fn a_group_is_told_of_once_when_it_fails_and_once_when_all_pass_again() {
+        let checks = [named("web", Some("shop"), None), named("db", Some("shop"), None), named("mail", None, None)];
+        let mut state = State::default();
+        state.configure(&checks);
+        miss(&mut state, "web", 2);
+        assert!(state.tell(&checks, 0).is_empty(), "two misses are not enough");
+        miss(&mut state, "web", 1);
+        assert_eq!(kinds(state.tell(&checks, 0)), ["check.failed shop"]);
+        miss(&mut state, "db", 3);
+        miss(&mut state, "mail", 3);
+        assert_eq!(kinds(state.tell(&checks, 0)), ["check.failed mail"]);
+        state.tried("web", Ok(()), 2);
+        assert!(state.tell(&checks, 0).is_empty(), "db still fails");
+
+        // After a restart nothing is told again.
+        let mut state: State = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        state.configure(&checks);
+        assert!(state.tell(&checks, 0).is_empty());
+        state.tried("db", Ok(()), 3);
+        assert_eq!(kinds(state.tell(&checks, 0)), ["check.recovered shop"]);
+    }
+
+    #[test]
+    fn a_silenced_check_tells_what_still_holds_when_the_silence_ends() {
+        let quiet = [named("web", None, Some("1970-01-01T00:00:10Z"))];
+        let mut state = State::default();
+        state.configure(&quiet);
+        miss(&mut state, "web", 3);
+        assert!(state.tell(&quiet, 9_999).is_empty());
+        assert_eq!(state.report(&quiet).checks[0].state, Stands::Failing, "it still shows");
+        assert_eq!(kinds(state.tell(&quiet, 10_000)), ["check.failed web"]);
+        state.tried("web", Ok(()), 2);
+        assert!(state.tell(&quiet, 0).is_empty(), "silenced again, the recovery waits");
+        assert_eq!(kinds(state.tell(&quiet, 10_000)), ["check.recovered web"]);
+    }
+
+    #[test]
+    fn a_new_target_starts_over_and_an_untried_member_holds_the_recovery() {
+        let mut checks = vec![named("web", Some("shop"), None), named("db", Some("shop"), None)];
+        let mut state = State::default();
+        state.configure(&checks);
+        miss(&mut state, "web", 3);
+        state.tried("db", Ok(()), 1);
+        assert_eq!(state.tell(&checks, 0).len(), 1);
+        checks[0].check.target = "new.example:1".into();
+        state.configure(&checks);
+        assert!(state.tell(&checks, 0).is_empty(), "nothing is known of the new target");
+        state.tried("web", Ok(()), 2);
+        assert_eq!(kinds(state.tell(&checks, 0)), ["check.recovered shop"]);
+    }
+}
