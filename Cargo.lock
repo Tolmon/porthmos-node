@@ -571,10 +571,10 @@ dependencies = [
 
 [[package]]
 name = "porthmos-api"
-version = "0.12.0"
-source = "git+https://github.com/Tolmon/porthmos-common?rev=21ee1ddfde0fc9adce6977248d55b0de82b72d8b#21ee1ddfde0fc9adce6977248d55b0de82b72d8b"
+version = "0.13.0"
+source = "git+https://github.com/Tolmon/porthmos-common?rev=e1c8a8d4ffa5cc53d62771856aa9106dd93c1b95#e1c8a8d4ffa5cc53d62771856aa9106dd93c1b95"
 dependencies = [
- "porthmos-error 0.12.0",
+ "porthmos-error 0.13.0",
  "porthmos-ops",
  "serde",
  "serde_json",
@@ -583,8 +583,8 @@ dependencies = [
 
 [[package]]
 name = "porthmos-audit"
-version = "0.12.0"
-source = "git+https://github.com/Tolmon/porthmos-common?rev=21ee1ddfde0fc9adce6977248d55b0de82b72d8b#21ee1ddfde0fc9adce6977248d55b0de82b72d8b"
+version = "0.13.0"
+source = "git+https://github.com/Tolmon/porthmos-common?rev=e1c8a8d4ffa5cc53d62771856aa9106dd93c1b95#e1c8a8d4ffa5cc53d62771856aa9106dd93c1b95"
 dependencies = [
  "chrono",
  "hmac 0.12.1",
@@ -604,8 +604,8 @@ dependencies = [
 
 [[package]]
 name = "porthmos-error"
-version = "0.12.0"
-source = "git+https://github.com/Tolmon/porthmos-common?rev=21ee1ddfde0fc9adce6977248d55b0de82b72d8b#21ee1ddfde0fc9adce6977248d55b0de82b72d8b"
+version = "0.13.0"
+source = "git+https://github.com/Tolmon/porthmos-common?rev=e1c8a8d4ffa5cc53d62771856aa9106dd93c1b95#e1c8a8d4ffa5cc53d62771856aa9106dd93c1b95"
 dependencies = [
  "porthmos-audit",
  "serde",
@@ -614,18 +614,18 @@ dependencies = [
 
 [[package]]
 name = "porthmos-log"
-version = "0.12.0"
-source = "git+https://github.com/Tolmon/porthmos-common?rev=21ee1ddfde0fc9adce6977248d55b0de82b72d8b#21ee1ddfde0fc9adce6977248d55b0de82b72d8b"
+version = "0.13.0"
+source = "git+https://github.com/Tolmon/porthmos-common?rev=e1c8a8d4ffa5cc53d62771856aa9106dd93c1b95#e1c8a8d4ffa5cc53d62771856aa9106dd93c1b95"
 dependencies = [
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "porthmos-manifest"
-version = "0.12.0"
-source = "git+https://github.com/Tolmon/porthmos-common?rev=21ee1ddfde0fc9adce6977248d55b0de82b72d8b#21ee1ddfde0fc9adce6977248d55b0de82b72d8b"
+version = "0.13.0"
+source = "git+https://github.com/Tolmon/porthmos-common?rev=e1c8a8d4ffa5cc53d62771856aa9106dd93c1b95#e1c8a8d4ffa5cc53d62771856aa9106dd93c1b95"
 dependencies = [
- "porthmos-error 0.12.0",
+ "porthmos-error 0.13.0",
  "porthmos-ops",
  "porthmos-redact",
  "serde",
@@ -657,7 +657,7 @@ dependencies = [
 name = "porthmos-module-proxy"
 version = "0.1.0"
 dependencies = [
- "porthmos-error 0.12.0",
+ "porthmos-error 0.13.0",
  "porthmos-manifest",
 ]
 
@@ -692,7 +692,7 @@ dependencies = [
  "nix",
  "porthmos-api",
  "porthmos-audit",
- "porthmos-error 0.12.0",
+ "porthmos-error 0.13.0",
  "porthmos-log",
  "porthmos-manifest",
  "porthmos-module-discovery",
@@ -713,10 +713,10 @@ dependencies = [
 
 [[package]]
 name = "porthmos-ops"
-version = "0.12.0"
-source = "git+https://github.com/Tolmon/porthmos-common?rev=21ee1ddfde0fc9adce6977248d55b0de82b72d8b#21ee1ddfde0fc9adce6977248d55b0de82b72d8b"
+version = "0.13.0"
+source = "git+https://github.com/Tolmon/porthmos-common?rev=e1c8a8d4ffa5cc53d62771856aa9106dd93c1b95#e1c8a8d4ffa5cc53d62771856aa9106dd93c1b95"
 dependencies = [
- "porthmos-error 0.12.0",
+ "porthmos-error 0.13.0",
  "porthmos-shell-risk",
  "serde",
  "serde_json",
@@ -724,16 +724,16 @@ dependencies = [
 
 [[package]]
 name = "porthmos-redact"
-version = "0.12.0"
-source = "git+https://github.com/Tolmon/porthmos-common?rev=21ee1ddfde0fc9adce6977248d55b0de82b72d8b#21ee1ddfde0fc9adce6977248d55b0de82b72d8b"
+version = "0.13.0"
+source = "git+https://github.com/Tolmon/porthmos-common?rev=e1c8a8d4ffa5cc53d62771856aa9106dd93c1b95#e1c8a8d4ffa5cc53d62771856aa9106dd93c1b95"
 dependencies = [
  "regex",
 ]
 
 [[package]]
 name = "porthmos-shell-risk"
-version = "0.12.0"
-source = "git+https://github.com/Tolmon/porthmos-common?rev=21ee1ddfde0fc9adce6977248d55b0de82b72d8b#21ee1ddfde0fc9adce6977248d55b0de82b72d8b"
+version = "0.13.0"
+source = "git+https://github.com/Tolmon/porthmos-common?rev=e1c8a8d4ffa5cc53d62771856aa9106dd93c1b95#e1c8a8d4ffa5cc53d62771856aa9106dd93c1b95"
 
 [[package]]
 name = "proc-macro2"
