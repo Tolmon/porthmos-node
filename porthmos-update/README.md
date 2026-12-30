@@ -37,6 +37,8 @@ The program must print `myapp <version>` for `--version`: a download that does n
 
 Features: `http` (default) brings `Checker` and `Stager` on reqwest and tokio; without it, fetch the files yourself and use `Expected::check` and `stage_archive`. `pinned` downloads another program at a version and checksum fixed in your source.
 
+The whole flow, compiled: [`examples/self_update.rs`](https://github.com/Tolmon/porthmos-update/blob/main/porthmos-update/examples/self_update.rs).
+
 ## The manifest
 
 ```json
