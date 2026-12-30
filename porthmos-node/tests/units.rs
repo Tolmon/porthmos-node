@@ -41,3 +41,11 @@ fn nothing_but_a_name_and_a_path_reaches_a_unit() {
         assert!(units("a", program).is_err(), "{program:?}");
     }
 }
+
+#[test]
+fn the_nodes_unit_keeps_its_memory_off_the_disk_and_its_key_apart() {
+    let lines: Vec<&str> = include_str!("../debian/porthmos-node.service").lines().collect();
+    for expected in ["LimitCORE=0", "MemorySwapMax=0", "StateDirectory=porthmos-node porthmos-node-key"] {
+        assert!(lines.contains(&expected), "no {expected}");
+    }
+}

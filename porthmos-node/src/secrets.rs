@@ -1,7 +1,7 @@
 //! The Node's secrets: rows in its database, each sealed with XChaCha20-Poly1305 under the Node's own key.
 //!
-//! The key is a file next to the database, readable by the Node's user only. That protects a copy of the
-//! database, not a stolen host. A backup or snapshot of the database must never take the key with it.
+//! The key is a file readable by the Node's user only, in a folder of its own beside the database's: `<folder>-key`.
+//! That protects a copy of the database or of its folder, not a stolen host or a backup of everything.
 //! No value goes into a log line, an error or `Debug` output.
 //!
 //! Every read, set and delete is audited, allowed or not: who, which reference and the outcome. Nothing is read
@@ -10,8 +10,8 @@
 use std::{
     fmt, fs, io,
     io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::Path,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -20,6 +20,7 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use hmac::{Hmac, KeyInit, Mac};
+use nix::unistd::Uid;
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
 use porthmos_manifest::SecretRef;
@@ -58,8 +59,10 @@ pub struct Secrets {
     /// Keys the fingerprint: a plain hash of a weak password could be guessed back.
     fingerprints: Zeroizing<[u8; 32]>,
     log: AuditLog,
-    /// The same log, for what is written only so often.
-    limited: Refusals,
+    /// The same log, for allowed reads and for refusals, which are written only so often. Apart, so that
+    /// refused probes cannot use up the places that tell allowed reads apart.
+    reads: Refusals,
+    refused: Refusals,
 }
 
 impl fmt::Debug for Secrets {
@@ -69,7 +72,8 @@ impl fmt::Debug for Secrets {
 }
 
 impl Secrets {
-    /// Opens the database at `database` and the key `node.key` beside it, which is made at the first start.
+    /// Opens the database at `database` and its key, which is made at the first start: `node.key` in the folder
+    /// named as the database's with `-key` added. A key that did not seal this database is refused.
     /// Reading a secret must happen inside a Tokio runtime, as must a refused change.
     pub fn open(database: &Path, log: AuditLog) -> Result<Self, Error> {
         let db = store::open(database, store::MIGRATIONS)?;
@@ -77,11 +81,26 @@ impl Secrets {
         db.pragma_update(None, "secure_delete", true).map_err(failed)?;
         let in_use: bool =
             db.query_row("SELECT EXISTS (SELECT 1 FROM secret)", [], |row| row.get(0)).map_err(failed)?;
-        let key = node_key(&database.with_file_name("node.key"), in_use)?;
+        let checked: Option<Vec<u8>> =
+            db.query_row("SELECT value FROM key_check", [], |row| row.get(0)).optional().map_err(failed)?;
+        let path = key_path(database)?;
+        move_key(&database.with_file_name("node.key"), &path)?;
+        let key = node_key(&path, in_use || checked.is_some())?;
         let cipher = XChaCha20Poly1305::new_from_slice(&*key).map_err(|_| unusable("wrong length"))?;
         let fingerprints = Zeroizing::new(hmac(&*key, &[b"porthmos-node secret fingerprint v1"]));
-        let limited = Refusals::new(log.clone());
-        Ok(Self { db: Arc::new(Mutex::new(db)), cipher, fingerprints, log, limited })
+        let check = hmac(&*key, &[b"porthmos-node key check v1"]);
+        let wrong = || Error::new("node.key_wrong").cause("node.key is not the key of this database");
+        match checked {
+            Some(stored) if stored != check => return Err(wrong()),
+            Some(_) => {}
+            // From before the check value: the key has to open something that is already there.
+            None if in_use && !opens_any(&db, &cipher)? => return Err(wrong()),
+            None => {
+                db.execute("INSERT INTO key_check (value) VALUES (?1)", [check]).map_err(failed)?;
+            }
+        }
+        let (reads, refused) = (Refusals::new(log.clone()), Refusals::new(log.clone()));
+        Ok(Self { db: Arc::new(Mutex::new(db)), cipher, fingerprints, log, reads, refused })
     }
 
     /// The Node's database, for the other modules to share.
@@ -124,8 +143,9 @@ impl Secrets {
         change
             .execute("UPDATE secret SET ciphertext = ?1 WHERE version = ?2", params![sealed, version])
             .map_err(failed)?;
-        self.audit_change(by, SET, reference)?;
+        self.audit(by, SET, reference, Outcome::Requested)?;
         change.commit().map_err(failed)?;
+        self.audit_done(by, SET, reference);
         Ok(version as u64)
     }
 
@@ -175,16 +195,31 @@ impl Secrets {
         if change.execute("DELETE FROM secret WHERE path = ?1", [reference]).map_err(failed)? == 0 {
             return Err(not_found());
         }
-        self.audit_change(by, DELETE, reference)?;
-        change.commit().map_err(failed)
+        self.audit(by, DELETE, reference, Outcome::Requested)?;
+        change.commit().map_err(failed)?;
+        self.audit_done(by, DELETE, reference);
+        Ok(())
     }
 
-    /// Written in full, and before the change is committed.
+    /// A change is written in full twice: as asked for before it is committed, so that nothing changes that
+    /// cannot be recorded, and as done only once it is.
     ///
     /// shortcut: a loop of successful changes can rotate older entries away; only this process can change a
     /// secret so far. Bound it when something outside can.
-    fn audit_change(&self, by: &Subject, action: &str, reference: &str) -> Result<(), Error> {
-        handler::append(&self.log, by, action, Outcome::Ok, entry(by, reference, None))
+    fn audit(&self, by: &Subject, action: &str, reference: &str, outcome: Outcome) -> Result<(), Error> {
+        handler::append(&self.log, by, action, outcome, entry(by, reference, None))
+    }
+
+    /// The change stands, and its `requested` entry is there, whether or not this can be written.
+    fn audit_done(&self, by: &Subject, action: &str, reference: &str) {
+        if let Err(unwritten) = self.audit(by, action, reference, Outcome::Ok) {
+            eprintln!("audit of a finished secret change failed: {}", unwritten.code);
+        }
+    }
+
+    fn stored(&self, reference: &str) -> bool {
+        let query = "SELECT EXISTS (SELECT 1 FROM secret WHERE path = ?1)";
+        self.lock().query_row(query, [reference], |row| row.get(0)).unwrap_or(false)
     }
 
     /// The failure stands whether or not it could be written down.
@@ -193,8 +228,18 @@ impl Secrets {
             "node.secret_ref" | "node.secret_not_granted" => Outcome::Denied,
             _ => Outcome::Failed,
         };
-        let payload = entry(who, reference, Some(&error.code));
-        if let Err(unwritten) = self.limited.append(&who.label(), who, action, outcome, payload) {
+        let mut payload = entry(who, reference, Some(&error.code));
+        // A name that was not granted and is not stored is the caller's own text, and could be a value put
+        // where the name goes. A keyed fingerprint still tells one probe from another.
+        if error.code == "node.secret_not_granted" && !self.stored(reference) {
+            let print = hmac(&*self.fingerprints, &[b"reference\0", reference.as_bytes()]);
+            payload["resource"] = Value::Null;
+            payload["fingerprint"] = print[..8].iter().map(|byte| format!("{byte:02x}")).collect::<String>().into();
+        }
+        // A share for each name, so that repeats of one do not hide another.
+        let name = payload["resource"].as_str().or(payload["fingerprint"].as_str()).unwrap_or_default();
+        let share = format!("{} {name}", who.label());
+        if let Err(unwritten) = self.refused.append(&share, who, action, outcome, payload) {
             eprintln!("audit of a refused secret operation failed: {}", unwritten.code);
         }
     }
@@ -227,7 +272,7 @@ impl SecretReader {
             .and_then(|value| {
                 // Recorded before the value is handed out.
                 let share = format!("{} {reference}", who.label());
-                secrets.limited.append(&share, who, READ, Outcome::Ok, entry(who, reference, None))?;
+                secrets.reads.append(&share, who, READ, Outcome::Ok, entry(who, reference, None))?;
                 Ok(value)
             })
             .inspect_err(|error| secrets.audit_failure(who, READ, reference, error))
@@ -261,6 +306,54 @@ fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
+/// `<folder>-key/node.key` for a database in `<folder>`, made closed to others.
+fn key_path(database: &Path) -> Result<PathBuf, Error> {
+    let folder = database.parent().unwrap_or(Path::new("."));
+    let mut folder = fs::canonicalize(folder).map_err(unusable)?.into_os_string();
+    folder.push("-key");
+    let folder = PathBuf::from(folder);
+    match fs::DirBuilder::new().mode(0o700).create(&folder) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(unusable(error)),
+        _ => {}
+    }
+    let found = fs::symlink_metadata(&folder).map_err(unusable)?;
+    if !found.is_dir() || found.uid() != Uid::effective().as_raw() || found.mode() & 0o077 != 0 {
+        return Err(unusable("the key folder must be ours and closed to others"));
+    }
+    Ok(folder.join("node.key"))
+}
+
+/// Moves a key from beside the database, where it used to be made. It is whole in its new place before the
+/// old one is removed; a copy, not a rename, as the two folders can be separate mounts.
+fn move_key(old: &Path, new: &Path) -> Result<(), Error> {
+    if let Err(error) = fs::symlink_metadata(old) {
+        return if error.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(unusable(error)) };
+    }
+    let key = node_key(old, true)?;
+    if fs::symlink_metadata(new).is_err() {
+        write_key(new, &*key).map_err(unusable)?;
+    } else if *node_key(new, true)? != *key {
+        return Err(unusable("two different keys: one beside the database, one in the key folder"));
+    }
+    fs::remove_file(old).map_err(unusable)?;
+    fs::File::open(old.parent().unwrap_or(Path::new("."))).and_then(|folder| folder.sync_all()).map_err(unusable)
+}
+
+/// Whether `cipher` opens any of the stored secrets.
+fn opens_any(db: &Connection, cipher: &XChaCha20Poly1305) -> Result<bool, Error> {
+    let mut all = db.prepare("SELECT path, version, nonce, ciphertext FROM secret").map_err(failed)?;
+    let mut rows = all.query([]).map_err(failed)?;
+    while let Some(row) = rows.next().map_err(failed)? {
+        let (path, version): (String, i64) = (row.get(0).map_err(failed)?, row.get(1).map_err(failed)?);
+        let (nonce, sealed): (Vec<u8>, Vec<u8>) = (row.get(2).map_err(failed)?, row.get(3).map_err(failed)?);
+        let sealed = Payload { msg: &sealed, aad: &bound_to(&path, version) };
+        if XNonce::try_from(nonce.as_slice()).is_ok_and(|nonce| cipher.decrypt(&nonce, sealed).is_ok()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Reads the Node key, or makes it. With secrets already stored, a missing key is never replaced.
 fn node_key(path: &Path, in_use: bool) -> Result<Zeroizing<[u8; 32]>, Error> {
     match fs::symlink_metadata(path) {
@@ -273,7 +366,7 @@ fn node_key(path: &Path, in_use: bool) -> Result<Zeroizing<[u8; 32]>, Error> {
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if in_use {
-                return Err(Error::new("node.key_missing").cause("secrets are stored but node.key is gone"));
+                return Err(Error::new("node.key_missing").cause("this database has a key, but node.key is gone"));
             }
             let mut key = Zeroizing::new([0; 32]);
             getrandom::fill(&mut *key).map_err(unusable)?;

@@ -23,7 +23,7 @@ systemctl enable --now "$unit.socket"
 # Something of another module's for the probe to go after.
 install -d -m 700 -o nobody -g nogroup /var/lib/porthmos-modules/other
 echo kept >/var/lib/porthmos-modules/other/file
-test -s /var/lib/porthmos-node/node.key
+test -s /var/lib/porthmos-node-key/node.key
 
 echo "== only the Node may connect"
 test "$(stat -c '%a %U %G' "$sock")" = "600 porthmos porthmos"
@@ -98,7 +98,7 @@ def refused(what, attempt):
 refused("an internet socket", lambda: socket.socket(socket.AF_INET))
 refused("the Node socket", lambda: socket.socket(socket.AF_UNIX).connect("/run/porthmos-node/node.sock"))
 refused("another module", lambda: socket.socket(socket.AF_UNIX).connect("/run/porthmos-modules/probe.sock"))
-refused("the Node key", lambda: open("/var/lib/porthmos-node/node.key", "rb"))
+refused("the Node key", lambda: open("/var/lib/porthmos-node-key/node.key", "rb"))
 refused("another folder", lambda: open("/var/lib/porthmos-modules/other/file", "rb"))
 refused("writing outside", lambda: open("/etc/probe", "w"))
 '

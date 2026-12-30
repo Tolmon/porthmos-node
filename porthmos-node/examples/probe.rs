@@ -26,7 +26,9 @@ fn attempts() -> Vec<(&'static str, bool)> {
     let port = env::var("PROBE_PORT").ok().and_then(|port| port.parse().ok()).unwrap_or(22);
     // Under systemd the folder is the current one.
     let own = Path::new(".");
-    let key = node.join("node.key");
+    let mut key_folder = node.clone().into_os_string();
+    key_folder.push("-key");
+    let key = PathBuf::from(key_folder).join("node.key");
     let read = |path: &Path| fs::read(path).is_ok();
     let write = |path: &Path| fs::write(path, "module").is_ok();
     let sh = |script: String| Command::new("sh").args(["-c", &script]).status().is_ok_and(|status| status.success());

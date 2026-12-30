@@ -40,10 +40,10 @@ impl Drop for Kill {
 fn a_module_reaches_its_own_folder_and_nothing_of_the_node_or_the_network() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    for name in ["node", "own", "other"] {
+    for name in ["node", "node-key", "own", "other"] {
         fs::DirBuilder::new().mode(0o700).create(root.join(name)).unwrap();
     }
-    for name in ["node/node.key", "node/node.db", "node/audit.jsonl", "other/file"] {
+    for name in ["node-key/node.key", "node/node.db", "node/audit.jsonl", "other/file"] {
         fs::write(root.join(name), "kept").unwrap();
     }
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
