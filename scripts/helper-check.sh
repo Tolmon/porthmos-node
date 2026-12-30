@@ -61,6 +61,16 @@ assert {"ip": "127.0.0.1", "private": 80, "public": 8080, "protocol": "tcp"} in 
 ' "$list" || fail "the list"
 grep -q hunter2 <<<"$list" && fail "an env, label or command got through"
 
+echo "== what the running one uses, and nothing else about it"
+use=$(ask "$unit" '{"operation":"containers.usage"}')
+echo "$use"
+python3 -c '
+import json, sys
+got = json.loads(sys.argv[1])["usage"]
+assert len(got) == 1 and set(got[0]) == {"id", "cpu_ns", "system_ns", "cpus", "memory_bytes"}, got
+assert got[0]["memory_bytes"] > 0 and got[0]["system_ns"] > got[0]["cpu_ns"] and got[0]["cpus"] > 0, got
+' "$use" || fail "the usage"
+
 echo "== the services and the addresses, as the server itself has them"
 ask "$unit" '{"operation":"services.list"}' >/tmp/services.json
 ask "$unit" '{"operation":"interfaces.list"}' >/tmp/addresses.json
@@ -85,12 +95,12 @@ print(len(units), "units,", len(files), "unit files,", len(got), "addresses")
 ' || fail "services or addresses"
 
 echo "== anything else is refused, and audited"
-for request in '{"operation":"shell"}' '{"operation":"containers.list","args":["-a"]}' 'sh -c id' \
+for request in '{"operation":"shell"}' '{"operation":"containers.list","args":["-a"]}' 'sh -c id' '{"operation":"containers.usage","id":"web"}' \
     '{"operation":"services.list","args":["ssh"]}' '{"operation":"interfaces.list","name":"eth0"}'; do
     answer=$(ask "$unit" "$request")
     grep -qE '^\{"error":"helper\.(bad_request|unknown_operation)"\}$' <<<"$answer" || fail "$request: $answer"
 done
-[ "$(grep -c -E 'helper\.(bad_request|unknown_operation)' "$audit")" = 5 ] || fail "refusals not audited"
+[ "$(grep -c -E 'helper\.(bad_request|unknown_operation)' "$audit")" = 6 ] || fail "refusals not audited"
 [ "$(stat -c '%a %U' "$audit")" = "600 root" ] || fail "audit log: $(stat -c '%a %U' "$audit")"
 
 echo "== the helper is root with no capability, no network, filtered calls and no program to run"

@@ -43,11 +43,11 @@ It does not report **which process owns a socket**, which would need more than t
 
 ## Metrics
 
-`porthmos-module-metrics` records one sample a minute of what [discovery](#discovery) reads: CPU and each interface's traffic averaged over the minute; load, memory, disks and each container's name and state as last read. It reads nothing from the server itself (the Node passes it discovery's reports) and has no access of its own. Loopback and `veth` interfaces are left out; a sample holds at most 16 disks, 16 interfaces and 64 containers, the running ones first, and says so when some were left out.
+`porthmos-module-metrics` records one sample a minute of what [discovery](#discovery) reads: CPU and each interface's traffic averaged over the minute; load, memory, disks and each container's name, state and memory as last read, and its CPU averaged. A running container's figures are those of discovery: CPU in thousandths of one CPU, memory without reclaimable file cache. It reads nothing from the server itself (the Node passes it discovery's reports) and has no access of its own. Loopback and `veth` interfaces are left out; a sample holds at most 16 disks, 16 interfaces and 64 containers, the running ones first, and says so when some were left out.
 
 A client reads a time range with `metrics` (the capability `metrics` in `hello`), and with a `step` in milliseconds one sample for each such stretch (rounded up to whole minutes, averaged as the minutes are), oldest first, one page per connection: a `next` in the answer is the `from` to ask with for the rest. Every account with a role can read it, and nothing can be changed over it. While the module is away the answer is `refused` with `node.metrics_unavailable`.
 
-The samples are in the module's folder, one file a day, only for itself to read. It keeps today and the 7 days before, and at most 64 MiB, dropping the oldest day first. The minute being read is lost when the module stops. It records only while the Node runs, does not scrape Prometheus, and has no figures of a container's CPU or memory.
+The samples are in the module's folder, one file a day, only for itself to read. It keeps today and the 7 days before, and at most 64 MiB, dropping the oldest day first. The minute being read is lost when the module stops. It records only while the Node runs, does not scrape Prometheus, and records nothing about a container that is not running but its name and state.
 
 ## Supported systems
 
@@ -63,7 +63,7 @@ The Node needs Linux 6.12 or later with Landlock enabled, and refuses to start w
 Each module (discovery and metrics) is a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
 
 - **User and files:** its own system user, and one folder, `/var/lib/porthmos-modules/<name>`, closed to everyone else. It cannot read the Node's key, database or audit log, or another module's folder.
-- **Network:** none. Nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. The three questions the discovery module may put to the [privileged helper](#privileged-helper) grant none of them.
+- **Network:** none. Nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. The four questions the discovery module may put to the [privileged helper](#privileged-helper) grant none of them.
 - **Reading the host** (`Access::ReadHost`, only discovery): it may read `/proc`, `/sys/class/net` and `/sys/devices`, and shares the host's network namespace to see its interfaces and sockets. It still can open no socket, and does not see other users' processes. No other access can be declared yet.
 - **Limits:** 64 MiB of memory and no swap, 32 tasks, a quarter of one CPU.
 - **Itself:** at its start (`module::run`) it also applies Landlock and seccomp: it writes only its folder, reads and runs what is under `/usr`, reads what it declared, and can open no socket.
@@ -81,12 +81,14 @@ To add one: its crate, a `src/bin/porthmos-module-<name>.rs` in `porthmos-node` 
 
 ## Privileged helper
 
-Docker's socket is as good as root, so only a small helper of its own (`porthmos-node helper`, units `porthmos-helper.socket` and `.service`) touches it. It answers three questions:
+Docker's socket is as good as root, so only a small helper of its own (`porthmos-node helper`, units `porthmos-helper.socket` and `.service`) touches it. It answers four questions:
 
 ```
 -> {"operation":"containers.list"}
 <- {"containers":[{"id":"…","name":"web-1","image":"nginx:1","state":"running","status":"Up 2 hours",
                    "ports":[{"ip":"0.0.0.0","private":80,"public":8080,"protocol":"tcp"}]}]}
+-> {"operation":"containers.usage"}
+<- {"usage":[{"id":"…","cpu_ns":81234,"system_ns":912345678,"cpus":2,"memory_bytes":10485760}]}
 -> {"operation":"services.list"}
 <- {"services":{"units":[{"name":"ssh.service","load":"loaded","active":"active","sub":"running","description":"…"}],
                 "files":[{"name":"ssh.service","state":"enabled"}]}}
@@ -95,7 +97,8 @@ Docker's socket is as good as root, so only a small helper of its own (`porthmos
 ```
 
 - **Who:** the socket `/run/porthmos-helper.sock` is mode 0600 and owned by `porthmos-module-discovery`, and the helper checks the peer's user id from the kernel too. The Node and the other modules cannot reach it. The discovery module connects before it shuts itself in (`module::run_discovery`).
-- **What:** only those three lines. There are no arguments: another operation or any extra field is refused, the connection closes, and the refusal is written to `/var/lib/porthmos-helper/audit.jsonl` (rate limited like the Node's). Answered requests are not logged.
+- **What:** only those four lines. There are no arguments: another operation or any extra field is refused, the connection closes, and the refusal is written to `/var/lib/porthmos-helper/audit.jsonl` (rate limited like the Node's). Answered requests are not logged.
+- **Usage:** that list again, then `GET /containers/{id}/stats?stream=false&one-shot=true` for each running one (at most 256; ids of hex digits only, as Docker gave them), all within 5 seconds or nothing. Only the CPU counters and the memory figures are kept.
 - **Containers:** one fixed `GET /containers/json?all=true` on `/run/docker.sock`. Labels, the environment and the command line are never read. Podman and other runtimes are not supported.
 - **Services:** `ListUnits` and `ListUnitFiles` on systemd over `/run/dbus/system_bus_socket`, spoken by the helper itself: `systemctl` is not run.
 - **Addresses:** one `RTM_GETADDR` dump on a netlink route socket that systemd makes in the host's network namespace and passes in (`ListenNetlink=route`). The helper stays in a network of its own and cannot make such a socket; with no capability it can change nothing over this one. It could still use it to read the host's links, addresses and routes, or to listen for their changes.

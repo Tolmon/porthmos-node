@@ -1,11 +1,12 @@
-//! The privileged helper: it runs as root and answers three questions, without arguments, for exactly one
-//! user. The discovery module may ask which containers Docker has, which services systemd has and which
-//! addresses the interfaces have; nothing else can be asked, and nothing is changed.
+//! The privileged helper: it runs as root and answers four questions, without arguments, for exactly one
+//! user. The discovery module may ask which containers Docker has, what the running ones use, which services
+//! systemd has and which addresses the interfaces have; nothing else can be asked, and nothing is changed.
 //!
 //! systemd holds its socket, open to that user only, and the kernel's peer credentials are checked again
 //! here. A request is one line, `{"operation":"containers.list"}`; anything else is refused and audited. Each
-//! answer is made from fixed requests: one HTTP request on Docker's socket, D-Bus calls (`systemd`) or one
-//! netlink dump (`netlink`). No program or shell is ever run.
+//! answer is made from fixed requests: HTTP requests on Docker's socket (the list, and for usage one more for
+//! each running container it names), D-Bus calls (`systemd`) or one netlink dump (`netlink`). No program or
+//! shell is ever run.
 
 use std::{
     io,
@@ -44,6 +45,7 @@ pub const SOCKET: &str = "/run/porthmos-helper.sock";
 pub const CALLER: &str = "porthmos-module-discovery";
 const DOCKER: &str = "/run/docker.sock";
 const CONTAINERS: &str = "containers.list";
+const USAGE: &str = "containers.usage";
 const SERVICES: &str = "services.list";
 const INTERFACES: &str = "interfaces.list";
 /// The first descriptor systemd passes.
@@ -53,6 +55,8 @@ const PASSED: RawFd = 3;
 const DOCKER_REQUEST: &[u8] = b"GET /containers/json?all=true HTTP/1.0\r\nHost: docker\r\n\r\n";
 /// shortcut: some thousands of containers; page the list if a server ever has more.
 const DOCKER_BYTES: usize = 4 << 20;
+/// shortcut: the running ones past this go without figures; a report holds no more containers either.
+const MAX_USAGE: usize = 256;
 /// Well under the module's watchdog and a handler's deadline. systemd is given the same.
 const DOCKER_TIME: Duration = Duration::from_secs(5);
 const REQUEST_BYTES: usize = 256;
@@ -82,6 +86,50 @@ pub struct Port {
     pub protocol: String,
 }
 
+/// What a running container has used, as Docker counts it. Only a difference between two says how busy it is.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    pub id: String,
+    /// CPU time it has had, in nanoseconds.
+    pub cpu_ns: u64,
+    /// CPU time all of the server has had, in nanoseconds, and across how many CPUs.
+    pub system_ns: u64,
+    pub cpus: u32,
+    /// Without the file cache the kernel can take back, as `docker stats` counts it.
+    pub memory_bytes: u64,
+}
+
+/// Docker's `stats`, of which only this is read. A container that has just stopped leaves parts out.
+#[derive(Deserialize)]
+struct Stats {
+    cpu_stats: CpuStats,
+    memory_stats: MemoryStats,
+}
+
+#[derive(Deserialize)]
+struct CpuStats {
+    cpu_usage: CpuUsage,
+    system_cpu_usage: Option<u64>,
+    online_cpus: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct CpuUsage {
+    total_usage: u64,
+}
+
+#[derive(Deserialize)]
+struct MemoryStats {
+    usage: Option<u64>,
+    stats: Option<MemoryParts>,
+}
+
+#[derive(Deserialize)]
+struct MemoryParts {
+    #[serde(default)]
+    inactive_file: u64,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -92,6 +140,7 @@ struct Request {
 #[serde(rename_all = "lowercase")]
 enum Reply {
     Containers(Vec<Container>),
+    Usage(Vec<Usage>),
     Services(Services),
     Addresses(Vec<Address>),
     /// A code.
@@ -224,6 +273,7 @@ async fn converse(stream: UnixStream, uid: Option<u32>, sources: &Sources, turn:
             _ if line.last() != Some(&b'\n') => Err(("helper.bad_request", None)),
             Ok(request) => match request.operation.as_str() {
                 CONTAINERS => Ok(CONTAINERS),
+                USAGE => Ok(USAGE),
                 SERVICES => Ok(SERVICES),
                 INTERFACES => Ok(INTERFACES),
                 _ => Err(("helper.unknown_operation", Some(request.operation))),
@@ -251,12 +301,13 @@ async fn converse(stream: UnixStream, uid: Option<u32>, sources: &Sources, turn:
     }
 }
 
-/// The answer to one of the three operations, or the code that says it could not be had.
+/// The answer to one of the four operations, or the code that says it could not be had.
 async fn answer(operation: &str, sources: &Sources) -> Result<Reply, (&'static str, io::Error)> {
     match operation {
         CONTAINERS => {
             containers(&sources.docker).await.map(Reply::Containers).map_err(|why| ("helper.docker_unavailable", why))
         }
+        USAGE => usage(&sources.docker).await.map(Reply::Usage).map_err(|why| ("helper.usage_unavailable", why)),
         SERVICES => timeout(DOCKER_TIME, systemd::services(&sources.bus))
             .await
             .map_err(io::Error::from)
@@ -295,27 +346,62 @@ fn audit(log: &Refusals, uid: Option<u32>, code: &str, operation: Option<String>
     }
 }
 
-/// Asks Docker, within a limit of size and of time.
-async fn containers(docker: &Path) -> io::Result<Vec<Container>> {
-    let answer = timeout(DOCKER_TIME, async {
-        let mut stream = UnixStream::connect(docker).await?;
-        stream.write_all(DOCKER_REQUEST).await?;
-        let mut answer = Vec::new();
-        stream.take(DOCKER_BYTES as u64 + 1).read_to_end(&mut answer).await?;
-        io::Result::Ok(answer)
-    })
-    .await??;
+/// The body of Docker's answer to one fixed request, within a limit of size. `None` when it does not say 200.
+async fn get(docker: &Path, request: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let mut stream = UnixStream::connect(docker).await?;
+    stream.write_all(request).await?;
+    let mut answer = Vec::new();
+    stream.take(DOCKER_BYTES as u64 + 1).read_to_end(&mut answer).await?;
     if answer.len() > DOCKER_BYTES {
         return Err(io::Error::other("the answer is too large"));
     }
     let end = answer.windows(4).position(|window| window == b"\r\n\r\n");
     let end = end.ok_or_else(|| io::Error::other("not an HTTP answer"))?;
     let status = answer.split(|byte| *byte == b'\r').next().unwrap_or_default();
-    if !(status.starts_with(b"HTTP/1.0 200 ") || status.starts_with(b"HTTP/1.1 200 ")) {
-        return Err(io::Error::other("Docker did not say 200"));
-    }
-    let listed: Vec<Listed> = serde_json::from_slice(&answer[end + 4..])?;
+    let ok = status.starts_with(b"HTTP/1.0 200 ") || status.starts_with(b"HTTP/1.1 200 ");
+    Ok(ok.then(|| answer.split_off(end + 4)))
+}
+
+async fn list(docker: &Path) -> io::Result<Vec<Container>> {
+    let body = get(docker, DOCKER_REQUEST).await?.ok_or_else(|| io::Error::other("Docker did not say 200"))?;
+    let listed: Vec<Listed> = serde_json::from_slice(&body)?;
     Ok(listed.into_iter().map(Container::from).collect())
+}
+
+/// Asks Docker, within a limit of size and of time.
+async fn containers(docker: &Path) -> io::Result<Vec<Container>> {
+    timeout(DOCKER_TIME, list(docker)).await?
+}
+
+/// What each running container has used. All within one limit of time, or nothing.
+async fn usage(docker: &Path) -> io::Result<Vec<Usage>> {
+    timeout(DOCKER_TIME, async {
+        let mut used = Vec::new();
+        // An id goes into a request line, so only what Docker's ids are made of may.
+        let running = list(docker).await?.into_iter().filter(|container| {
+            container.state == "running"
+                && !container.id.is_empty()
+                && container.id.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+        for Container { id, .. } in running.take(MAX_USAGE) {
+            // `one-shot`: the counters as they are, without Docker waiting a second to compare.
+            let request =
+                format!("GET /containers/{id}/stats?stream=false&one-shot=true HTTP/1.0\r\nHost: docker\r\n\r\n");
+            // One that has gone since it was listed has nothing to say.
+            let Some(body) = get(docker, request.as_bytes()).await? else { continue };
+            let Stats { cpu_stats, memory_stats } = serde_json::from_slice(&body)?;
+            let (Some(system_ns), Some(memory)) = (cpu_stats.system_cpu_usage, memory_stats.usage) else { continue };
+            used.push(Usage {
+                id,
+                cpu_ns: cpu_stats.cpu_usage.total_usage,
+                system_ns,
+                cpus: cpu_stats.online_cpus.unwrap_or(1),
+                memory_bytes: memory.saturating_sub(memory_stats.stats.map_or(0, |parts| parts.inactive_file)),
+            });
+        }
+        Ok(used)
+    })
+    .await?
 }
 
 /// The discovery module's connection, made before it shut itself in (`module::run_discovery`).
@@ -334,6 +420,14 @@ impl Client {
     pub async fn containers(&mut self) -> Result<Vec<Container>, Error> {
         match self.ask(CONTAINERS, "helper.docker_unavailable").await? {
             Reply::Containers(containers) => Ok(containers),
+            _ => Err(self.lost()),
+        }
+    }
+
+    /// What the running containers have used. `helper.usage_unavailable` leaves the connection usable.
+    pub async fn usage(&mut self) -> Result<Vec<Usage>, Error> {
+        match self.ask(USAGE, "helper.usage_unavailable").await? {
+            Reply::Usage(usage) => Ok(usage),
             _ => Err(self.lost()),
         }
     }

@@ -5,6 +5,7 @@
 //! One file a day, `<days since the Unix epoch>.jsonl`, one sample a line. Only this crate reads them.
 
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -42,6 +43,8 @@ struct Open {
     sample: Sample,
     cpu: Mean,
     interfaces: Vec<(String, Mean, Mean)>,
+    /// By name, for the containers of the last one.
+    container_cpu: HashMap<String, Mean>,
 }
 
 #[derive(Default)]
@@ -65,13 +68,20 @@ impl Mean {
 
 impl Open {
     fn new(at: u64) -> Self {
-        Self { sample: Sample { at, ..Sample::default() }, cpu: Mean::default(), interfaces: Vec::new() }
+        let sample = Sample { at, ..Sample::default() };
+        Self { sample, cpu: Mean::default(), interfaces: Vec::new(), container_cpu: HashMap::new() }
     }
 
     fn add(&mut self, mut next: Sample) {
         next.at = self.sample.at;
         next.truncated |= self.sample.truncated;
         self.cpu.add(next.cpu_percent.take().map(f64::from));
+        for container in next.containers.iter().flatten() {
+            // shortcut: names that have gone are kept until the stretch ends, so a long one under churn holds
+            // many; bound it if that shows.
+            let mean = self.container_cpu.entry(container.name.clone()).or_default();
+            mean.add(container.cpu_millicores.map(f64::from));
+        }
         for interface in std::mem::take(&mut next.interfaces) {
             let found = self.interfaces.iter().position(|(name, ..)| *name == interface.name);
             let index = match found {
@@ -98,7 +108,12 @@ impl Open {
             rx_per_second: rx.get().map(|rate| rate as u64),
             tx_per_second: tx.get().map(|rate| rate as u64),
         });
-        Sample { cpu_percent: self.cpu.get().map(|cpu| cpu as f32), interfaces: interfaces.collect(), ..self.sample }
+        let mut sample = self.sample;
+        for container in sample.containers.iter_mut().flatten() {
+            let mean = self.container_cpu.get(&container.name).and_then(Mean::get);
+            container.cpu_millicores = mean.map(|millicores| millicores.round() as u32);
+        }
+        Sample { cpu_percent: self.cpu.get().map(|cpu| cpu as f32), interfaces: interfaces.collect(), ..sample }
     }
 }
 
@@ -247,8 +262,13 @@ fn reading(at: u64, report: &Report) -> Sample {
     let mut truncated = disks.len() > MAX_SAMPLE_DISKS;
     disks.truncate(MAX_SAMPLE_DISKS);
     let containers = report.containers.as_ref().map(|all| {
-        let mut all: Vec<ContainerState> =
-            all.iter().map(|c| ContainerState { name: c.name.clone(), state: c.state.clone() }).collect();
+        let state = |c: &porthmos_api::discovery::Container| ContainerState {
+            name: c.name.clone(),
+            state: c.state.clone(),
+            cpu_millicores: c.cpu_millicores,
+            memory_bytes: c.memory_bytes,
+        };
+        let mut all: Vec<ContainerState> = all.iter().map(state).collect();
         // The running ones are the ones to keep.
         all.sort_by_key(|container| container.state != "running");
         truncated |= all.len() > MAX_SAMPLE_CONTAINERS;
@@ -354,6 +374,26 @@ mod tests {
         }
         // Minute 1400 was still open at the restart.
         assert_eq!(seen, (1..1_400).chain([1_401]).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_containers_cpu_is_averaged_and_its_memory_is_the_last() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut recorder = Recorder::new(folder.path().into());
+        for (second, cpu, memory) in [(1, None, 10), (5, Some(1000), 20), (10, Some(2000), 30), (70, Some(0), 40)] {
+            let web = Container {
+                name: "web".into(),
+                state: "running".into(),
+                cpu_millicores: cpu,
+                memory_bytes: Some(memory),
+                ..Container::default()
+            };
+            let report = Report { containers: Some(vec![web]), ..Report::default() };
+            recorder.record(NOW + second * 1000, &report).unwrap();
+        }
+        let (samples, _) = read(&recorder, 0, u64::MAX);
+        let web = &samples[0].containers.as_ref().unwrap()[0];
+        assert_eq!((web.cpu_millicores, web.memory_bytes), (Some(1500), Some(30)));
     }
 
     #[test]
