@@ -242,11 +242,17 @@ pub async fn read(previous: &mut Previous) -> io::Result<Report> {
     };
     *previous = Some((sample, now));
     let token = Token::new();
-    let ParsedPorts::Linux(ports) = parse_ports(&shell(&ports_command(&token)).await?, &token) else {
+    let ParsedPorts::Linux(ports) = parse_ports(&shell(&sockets_and_interfaces(&token)).await?, &token) else {
         return Err(io::Error::other("the port list is not readable"));
     };
     let at = chrono::Utc::now().timestamp_millis().try_into().unwrap_or(0);
     Ok(report(at, *snapshot, *ports))
+}
+
+/// The desktop's port script without its `ip`: addresses come from the helper, and `ip` drops capabilities
+/// (`capset`) as it starts, which the unit's seccomp filter kills and the kernel logs, every reading.
+fn sockets_and_interfaces(token: &Token) -> String {
+    format!("ip() {{ :; }}\n{}", ports_command(token))
 }
 
 async fn shell(script: &str) -> io::Result<Vec<u8>> {
@@ -409,6 +415,15 @@ mod tests {
         assert!(report.cpu.as_ref().is_some_and(|cpu| cpu.percent.is_some()), "{report:?}");
         assert!(report.listening.iter().any(|socket| socket.local == local), "{local}: {report:?}");
         assert_eq!(decode_report(&encoded(report.clone()).unwrap()), Ok(report));
+    }
+
+    #[tokio::test]
+    async fn the_port_script_does_not_run_ip() {
+        let token = Token::new();
+        let out = shell(&sockets_and_interfaces(&token)).await.unwrap();
+        let ParsedPorts::Linux(ports) = parse_ports(&out, &token) else { panic!("not readable") };
+        assert!(!ports.interfaces.is_empty());
+        assert!(ports.interfaces.iter().all(|interface| interface.addresses.is_empty()), "{ports:?}");
     }
 
     #[test]
