@@ -644,6 +644,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "porthmos-module-metrics"
+version = "0.1.0"
+dependencies = [
+ "porthmos-api",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "porthmos-monitor"
 version = "0.2.0"
 source = "git+https://github.com/Tolmon/porthmos-monitor?tag=v0.2.0#377813416a6c474d331d4ff314bc529115751377"
@@ -668,6 +677,7 @@ dependencies = [
  "porthmos-log",
  "porthmos-manifest",
  "porthmos-module-discovery",
+ "porthmos-module-metrics",
  "porthmos-monitor",
  "porthmos-ops",
  "rusqlite",

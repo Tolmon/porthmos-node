@@ -6,7 +6,7 @@ use std::{
 };
 
 use nix::unistd::{Gid, Group, Uid, User};
-use porthmos_api::{Hello, MAX_MESSAGE_BYTES, Message, decode, discovery, encode};
+use porthmos_api::{Hello, MAX_MESSAGE_BYTES, Message, decode, discovery, encode, metrics};
 use porthmos_audit::{Actor, AuditLog, Entry, Outcome, Record, Rotation};
 use porthmos_error::Error;
 use porthmos_node::{
@@ -14,12 +14,13 @@ use porthmos_node::{
     bus::{self, Bus, Event},
     roles::{Gate, Groups, Role},
     store,
+    supervisor::{Limits, supervise},
 };
 use porthmos_ops::{Subject, SubjectKind};
 use rusqlite::Connection;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
 };
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -477,7 +478,7 @@ impl Served {
         peer.read_to_end(&mut reply).await.unwrap();
         match &messages(&reply)[..] {
             [Message::Hello(hello), Message::EventBatch { boot, next, lost, events }] => {
-                assert_eq!(hello.capabilities, ["events", "control", "discovery", "write"]);
+                assert_eq!(hello.capabilities, ["events", "control", "discovery", "write", "metrics"]);
                 Batch { boot: boot.clone(), next: *next, lost: *lost, events: events.clone() }
             }
             other => panic!("{other:?}"),
@@ -640,4 +641,49 @@ async fn discovery_is_answered_to_its_own_user_with_what_the_node_has() {
     // No module has reported.
     assert_eq!(ask(&name).await, r#"{"type":"discovery_report"}"#);
     assert!(ask("someone-else").await.contains("node.identity_mismatch"));
+}
+
+#[tokio::test]
+async fn metrics_gets_what_discovery_reads_and_answers_through_the_node() {
+    let served = served();
+    let name = me();
+    let ask = async |user: &str| {
+        let question = metrics::Message::Metrics { subject: Subject::user(user), from: 1, to: 2 };
+        let mut lines = line(&Message::Hello(Hello::new("porthmos 0.1.0")));
+        lines.extend([metrics::encode(&question).unwrap(), b"\n".to_vec()].concat());
+        let mut peer = UnixStream::connect(served.dir.path().join("node.sock")).await.unwrap();
+        peer.write_all(&lines).await.unwrap();
+        let mut reply = Vec::new();
+        peer.read_to_end(&mut reply).await.unwrap();
+        String::from_utf8(reply).unwrap().lines().last().unwrap().to_owned()
+    };
+    assert!(ask(&name).await.contains("node.metrics_unavailable"));
+    assert!(ask("someone-else").await.contains("node.identity_mismatch"));
+
+    // Fake modules on the sockets systemd would hold.
+    let start = async |module: &'static str| {
+        let socket = served.dir.path().join(format!("{module}.sock"));
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(supervise(module, socket, Limits::default(), served.bus.clone()));
+        BufReader::new(listener.accept().await.unwrap().0)
+    };
+    let mut recorder = start("metrics").await;
+    let mut discovery = start("discovery").await;
+    discovery.write_all(b"report {\"at\":1}\n").await.unwrap();
+    let mut told = String::new();
+    recorder.read_line(&mut told).await.unwrap();
+    assert_eq!(told, "report {\"at\":1}\n");
+
+    let page = r#"{"type":"metrics_page","samples":[]}"#;
+    // What a module says is checked: a question is not an answer.
+    for (answer, expected) in [(page, page), (r#"{"type":"nonsense"}"#, "node.metrics_unavailable")] {
+        let module = async {
+            let mut told = String::new();
+            recorder.read_line(&mut told).await.unwrap();
+            let id = told.strip_prefix("ask ").and_then(|rest| rest.split(' ').next()).unwrap();
+            recorder.write_all(format!("answer {id} {answer}\n").as_bytes()).await.unwrap();
+        };
+        let (got, ()) = tokio::join!(ask(&name), module);
+        assert!(got.contains(expected), "{got}");
+    }
 }

@@ -1,6 +1,6 @@
 # porthmos-node
 
-The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it answers Hello, checks who is asking, records requests, reports its server, serves the control plane, lets operators change it and runs queued tasks.
+The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it answers Hello, checks who is asking, records requests, reports its server and keeps a week of its figures, serves the control plane, lets operators change it and runs queued tasks.
 
 ## What it does
 
@@ -41,6 +41,14 @@ The running Node runs queued tasks one at a time, whether or not a client is con
 
 It does not report **which process owns a socket**, which would need more than these requests. Established connections and processes are left out too. A report holds at most 64 disks, 64 interfaces (64 addresses each), 256 listening sockets, 256 containers and 2000 services, and must fit in one message of 64 KiB: if it does not, services that are not running (`inactive`) go first, then half of the sockets, containers or services at a time, and `truncated` is set. What the helper cannot list is named in `problems` (`containers`, `services` or `addresses`) and asked for again a minute later. If the module loses the helper it ends, and systemd starts it again.
 
+## Metrics
+
+`porthmos-module-metrics` records one sample a minute of what [discovery](#discovery) reads: CPU and each interface's traffic averaged over the minute; load, memory, disks and each container's name and state as last read. It reads nothing from the server itself (the Node passes it discovery's reports) and has no access of its own. Loopback and `veth` interfaces are left out; a sample holds at most 16 disks, 16 interfaces and 64 containers, the running ones first, and says so when some were left out.
+
+A client reads a time range with `metrics` (the capability `metrics` in `hello`), oldest first, one page per connection: a `next` in the answer is the `from` to ask with for the rest. Every account with a role can read it, and nothing can be changed over it. While the module is away the answer is `refused` with `node.metrics_unavailable`.
+
+The samples are in the module's folder, one file a day, only for itself to read. It keeps today and the 7 days before, and at most 64 MiB, dropping the oldest day first. The minute being read is lost when the module stops. It records only while the Node runs, does not scrape Prometheus, and has no figures of a container's CPU or memory.
+
 ## Supported systems
 
 - Debian 13
@@ -52,7 +60,7 @@ The Node needs Linux 6.12 or later with Landlock enabled, and refuses to start w
 
 ## Modules
 
-Each module (so far only discovery) is a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
+Each module (discovery and metrics) is a systemd service and socket of its own, shipped in the package as `porthmos_node::module::units` writes them; what a module may access is what its unit says (`systemctl cat porthmos-module-<name>`).
 
 - **User and files:** its own system user, and one folder, `/var/lib/porthmos-modules/<name>`, closed to everyone else. It cannot read the Node's key, database or audit log, or another module's folder.
 - **Network:** none. Nothing root-equivalent (the Docker socket, installing packages, restarting services) is ever granted to a module. The three questions the discovery module may put to the [privileged helper](#privileged-helper) grant none of them.

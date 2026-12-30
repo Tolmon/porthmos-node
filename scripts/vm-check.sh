@@ -71,7 +71,8 @@ cp "$sandbox_test" "$tmp/sandbox-test"
 cp "$probe" "$tmp/probe"
 cp "$discovery_probe" "$tmp/discovery_probe"
 scp "${options[@]}" -P "$port" "$tmp/node.deb" "$tmp/sandbox-test" "$tmp/probe" "$tmp/discovery_probe" \
-    "$here/helper-check.sh" "$here/module-check.sh" "$here/sshd-check.sh" "$here/roles-check.sh" "$here/hello.py" "$here/discovery-check.py" check@127.0.0.1:
+    "$here/helper-check.sh" "$here/module-check.sh" "$here/sshd-check.sh" "$here/roles-check.sh" "$here/hello.py" \
+    "$here/discovery-check.py" "$here/metrics-check.py" check@127.0.0.1:
 guest 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./node.deb'
 guest 'sleep 2'
 
@@ -99,6 +100,16 @@ if [ "$expect" = supported ]; then
     echo "== the installed module reports the containers"
     discovered web idle
     guest 'systemctl show -p User -p MemoryPeak porthmos-module-discovery'
+    echo "== the metrics module records what discovery reads, and keeps it past a restart"
+    recorded() {
+        guest 'python3 metrics-check.py /run/porthmos-node/node.sock web idle' ||
+            { guest 'sudo journalctl -u porthmos-node -u porthmos-module-metrics --no-pager | tail -n 40'; return 1; }
+    }
+    first=$(recorded)
+    guest 'sudo systemctl restart porthmos-module-metrics'
+    [ "$(recorded)" = "$first" ]
+    [ "$(guest "sudo stat -c '%a %U' /var/lib/porthmos-modules/metrics")" = "700 porthmos-module-metrics" ]
+    guest 'systemctl show -p User -p MemoryPeak porthmos-module-metrics'
     echo "== without Docker it says so, and recovers, on the same connection"
     pid=$(guest 'systemctl show -p MainPID --value porthmos-module-discovery')
     guest 'sudo systemctl stop docker.socket docker.service'
