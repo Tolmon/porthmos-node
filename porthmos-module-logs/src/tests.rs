@@ -239,3 +239,23 @@ async fn a_journal_that_never_ends_is_left_when_the_time_is_up() {
     assert_eq!(next, Ok(Some("s=ab;i=1".into())));
     assert!(page.lines.is_empty() && Instant::now() < until + Duration::from_secs(2));
 }
+
+#[tokio::test]
+async fn a_cursor_into_the_middle_of_a_line_shows_no_piece_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.log");
+    let first = "2026-12-31T10:00:00Z older\n";
+    let secret = "2026-12-31T10:00:01Z password=hunter2\n";
+    write(&path, &format!("{first}{secret}2026-12-31T10:00:02Z newer\n"));
+    let places = Places { root: dir.path().into(), ..Places::default() };
+    let config = listed("app", &path);
+    let inode = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&path).unwrap());
+    // Just after `password=`, and just before the newline.
+    for at in [first.len() + secret.find("hunter").unwrap(), first.len() + secret.len() - 1] {
+        let asked = question(file("app"), "", Some(format!("{inode}:{at}")));
+        let page = answer(&asked, &config, &places, &mut none()).await.unwrap();
+        let Message::LogsPage { lines, .. } = page else { panic!() };
+        let texts: Vec<_> = lines.into_iter().map(|line| line.text).collect();
+        assert_eq!(texts, ["2026-12-31T10:00:00Z older"], "{at}");
+    }
+}

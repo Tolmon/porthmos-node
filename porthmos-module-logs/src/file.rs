@@ -81,6 +81,14 @@ pub(crate) async fn search(
     if written < page.from {
         return Ok(None);
     }
+    // A cursor is the client's word. One that points into a line must not show a piece of it, which the
+    // patterns may not know for the secret it is a piece of: what is left of that line is passed over.
+    let mut torn = false;
+    if end > 0 && end < about.len() {
+        let mut before = [0];
+        file.read_exact_at(&mut before, end - 1).map_err(|_| "logs.unavailable")?;
+        torn = before != *b"\n";
+    }
     let cursor = |at: u64| Some(format!("{}:{at}", about.ino()));
 
     let mut chunk = vec![0; CHUNK];
@@ -102,6 +110,9 @@ pub(crate) async fn search(
             line.truncate(MAX_RAW_BYTES);
             if newline.is_none() && at > 0 {
                 break;
+            }
+            if std::mem::take(&mut torn) {
+                line.clear();
             }
             if !line.is_empty() {
                 let text = String::from_utf8_lossy(&line);
