@@ -161,7 +161,8 @@ node control "$db" remove desired other/dev >/dev/null
 
 echo "== a lost repository keeps what is applied"
 routes a.reconcile.test b.reconcile.test
-await 60 said '.error == null'
+# Until that commit is read, the plan for the one before it is still pending.
+await 60 said '.error == null and .pending == null'
 kill "$sshd_pid"
 sshd_pid=
 await 90 said '.error == "repo.unreachable"'
@@ -170,8 +171,7 @@ start_sshd
 
 echo "== routes are taken away by the same approval"
 routes
-await 120 pending
-said '.pending.removed | keys == ["a.reconcile.test", "b.reconcile.test"]'
+await 120 said '.pending.removed | keys? == ["a.reconcile.test", "b.reconcile.test"]'
 served a.reconcile.test || fail "removed without approval"
 node control "$db" approve "$(pending)" >/dev/null
 await 30 said '.approved.state == "applied"'
