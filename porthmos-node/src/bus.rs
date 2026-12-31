@@ -35,6 +35,8 @@ const KEPT: usize = 512;
 const KEPT_PER_SOURCE: usize = 128;
 /// The longest a client's read waits for an event.
 pub(crate) const MAX_WAIT: Duration = Duration::from_secs(7);
+/// The most polls of the repo module waiting to be taken in.
+const MAX_POLLED: usize = 32;
 /// The most reads waiting at once, so that they cannot take every connection.
 const MAX_WAITING: usize = 32;
 /// The most lines waiting to be told to one module, so also its most unanswered questions.
@@ -65,6 +67,8 @@ struct Shared {
     waiting: Semaphore,
     /// Each module's latest report, for as long as it is connected.
     reports: Mutex<HashMap<String, Vec<u8>>>,
+    /// The repo module's polls not yet taken in.
+    polled: Mutex<VecDeque<Vec<u8>>>,
     /// The modules connected, to tell and ask them things.
     links: Mutex<HashMap<String, Link>>,
     /// The connections made so far.
@@ -97,6 +101,7 @@ pub fn new() -> Bus {
         newest: watch::Sender::new(0),
         waiting: Semaphore::new(MAX_WAITING),
         reports: Mutex::default(),
+        polled: Mutex::default(),
         links: Mutex::default(),
         linked: AtomicU64::new(0),
     }))
@@ -115,6 +120,19 @@ impl Bus {
     /// The latest report of `source`, as it sent it: whoever reads it checks it.
     pub fn report(&self, source: &str) -> Option<Vec<u8>> {
         self.0.reports.lock().expect("no holder of the lock panics").get(source).cloned()
+    }
+
+    /// Unlike a report, one for each repository is kept until `take_polled`; the oldest go past `MAX_POLLED`.
+    pub(crate) fn polled(&self, report: Vec<u8>) {
+        let mut polled = self.0.polled.lock().expect("no holder of the lock panics");
+        if polled.len() == MAX_POLLED {
+            polled.pop_front();
+        }
+        polled.push_back(report);
+    }
+
+    pub(crate) fn take_polled(&self) -> Vec<Vec<u8>> {
+        self.0.polled.lock().expect("no holder of the lock panics").drain(..).collect()
     }
 
     fn links(&self) -> MutexGuard<'_, HashMap<String, Link>> {

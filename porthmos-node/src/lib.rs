@@ -12,6 +12,7 @@ pub mod helper;
 pub mod logs;
 pub mod module;
 pub mod notify;
+pub mod reconcile;
 pub mod refusals;
 pub mod repo;
 pub mod roles;

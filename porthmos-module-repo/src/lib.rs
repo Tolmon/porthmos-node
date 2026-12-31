@@ -11,41 +11,94 @@ mod entry;
 mod fetch;
 
 use std::{
+    collections::{BTreeMap, HashMap},
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
-use tokio::sync::watch;
+use tokio::{
+    sync::watch,
+    time::{Instant, sleep_until},
+};
 
-pub use entry::{Config, MAX_REPOS, Named, Repo, SECRETS, project_name};
+pub use entry::{Config, MAX_REPOS, Named, Polled, Repo, Route, SECRETS, Tls, project_name};
 pub use fetch::{Fetcher, LIMITS, Limits, Users};
 
 /// How the module announces `repo.read` and `repo.failed`, with the project's name.
 pub type Publish = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
-/// Fetches whatever is new in the newest `Config`, one repository at a time, until the sender is gone or the user
-/// names are replaced, when only a new process can read them.
-pub async fn run(fetcher: Fetcher, mut configs: watch::Receiver<Option<Arc<Config>>>, publish: Publish) {
-    while configs.changed().await.is_ok() {
-        let Some(config) = configs.borrow_and_update().clone() else { continue };
-        if !apply(&fetcher, &config, &publish).await {
-            return;
+/// How the module hands the Node what a poll found.
+pub type Report = Arc<dyn Fn(&Polled) + Send + Sync>;
+
+/// Fetches whatever is new in the newest `Config` and polls the entries that name a host, one repository at a
+/// time, until the sender is gone or the user names are replaced, when only a new process can read them.
+pub async fn run(
+    fetcher: Fetcher, mut configs: watch::Receiver<Option<Arc<Config>>>, publish: Publish, report: Report,
+) {
+    let mut config: Option<Arc<Config>> = None;
+    // Each polled entry's digest, state and when it is next due.
+    let mut polls: HashMap<String, (String, Poll, Instant)> = HashMap::new();
+    loop {
+        let due = polls.values().map(|(_, _, due)| *due).min();
+        tokio::select! {
+            changed = configs.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let Some(new) = configs.borrow_and_update().clone() else { continue };
+                if !apply(&fetcher, &new, &publish).await {
+                    return;
+                }
+                let mut next = HashMap::new();
+                for named in polled(&new) {
+                    let entry = digest(named);
+                    let kept = polls.remove(&named.name).filter(|(old, ..)| *old == entry);
+                    next.insert(named.name.clone(), kept.unwrap_or((entry, Poll::default(), Instant::now())));
+                }
+                polls = next;
+                config = Some(new);
+            }
+            () = sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {}
+        }
+        for named in config.iter().flat_map(|config| polled(config)) {
+            let Some((_, state, due)) = polls.get_mut(&named.name) else { continue };
+            if *due > Instant::now() {
+                continue;
+            }
+            if fetcher.users.replaced() {
+                tracing::info!("the user names were replaced: starting again to read them");
+                return;
+            }
+            report(&poll(&fetcher, named, state, &publish).await);
+            *due = Instant::now() + state.wait(&named.repo);
         }
     }
+}
+
+/// The entries that can be used, checked again: the name becomes a path.
+fn usable(config: &Config) -> impl Iterator<Item = &Named> {
+    config.repos.iter().take(MAX_REPOS).filter(|named| {
+        let usable = project_name(&named.name) && named.repo.validate().is_ok();
+        if !usable {
+            tracing::warn!("a repository entry cannot be used");
+        }
+        usable
+    })
+}
+
+fn polled(config: &Config) -> impl Iterator<Item = &Named> {
+    usable(config).filter(|named| named.repo.host.is_some())
 }
 
 /// One `Config`: an entry is fetched when it, its key or its `check` number changed since the last try.
 /// False if it has to be done by a new process.
 async fn apply(fetcher: &Fetcher, config: &Config, publish: &Publish) -> bool {
     forget_removed(fetcher, config);
-    for named in config.repos.iter().take(MAX_REPOS) {
-        // Checked again: the name becomes a path.
-        if !project_name(&named.name) || named.repo.validate().is_err() {
-            tracing::warn!("a repository entry cannot be used");
-            continue;
-        }
+    // The polled ones are fetched by their polls.
+    for named in usable(config).filter(|named| named.repo.host.is_none()) {
         let marker = fetcher.folder.join(format!("tried-{}", named.name));
         let entry = digest(named);
         let noted = fs::read_to_string(&marker).unwrap_or_default();
@@ -104,7 +157,8 @@ fn forget_removed(fetcher: &Fetcher, config: &Config) {
         let _ = fs::remove_dir_all(fetcher.checkout(Path::new(name)));
     }
     for file in names(fetcher.folder.clone()) {
-        if file.strip_prefix("tried-").is_some_and(|name| !kept(name)) {
+        let prefixes = ["tried-", "moved-", "commit-"];
+        if prefixes.iter().any(|prefix| file.strip_prefix(prefix).is_some_and(|name| !kept(name))) {
             let _ = fs::remove_file(fetcher.folder.join(file));
         }
     }
@@ -113,6 +167,161 @@ fn forget_removed(fetcher: &Fetcher, config: &Config) {
 const CHECKOUTS: &str = "checkout";
 /// How often one fetch is started before it is given up, as it never ended.
 const ATTEMPTS: u32 = 2;
+
+/// What is kept between the polls of one repository.
+#[derive(Default)]
+struct Poll {
+    /// Polls in a row that could not reach what they wanted.
+    failures: u32,
+    failing: Option<String>,
+}
+
+impl Poll {
+    /// `every`, doubled for each failure in a row, up to 15 minutes.
+    fn wait(&self, repo: &Repo) -> Duration {
+        let longest = MAX_WAIT.max(repo.every);
+        Duration::from_secs(repo.every.saturating_mul(1 << self.failures.min(16)).min(longest))
+    }
+}
+
+/// One poll: the branch is looked at, and fetched only when it has moved.
+async fn poll(fetcher: &Fetcher, named: &Named, state: &mut Poll, publish: &Publish) -> Polled {
+    let repo = &named.repo;
+    // The checkout's commit, and whether this very entry read it.
+    let record = fs::read_to_string(fetcher.record(&named.name)).unwrap_or_default();
+    let mut record = record.split(' ');
+    let mut have = None;
+    let mut current = false;
+    if let (Some(commit), Some(url), Some(branch), Some(entry)) =
+        (record.next(), record.next(), record.next(), record.next())
+        && url == repo.url
+        && branch == repo.branch
+    {
+        have = Some(commit.to_owned());
+        current = entry == digest(named);
+    }
+    // `bad` is the commit that was fetched and cannot be used; `said` is set when it was announced before.
+    let (mut bad, mut error, mut said, mut reached) = (None, None, false, true);
+    // As `tried-` in `apply`, for one commit: `entry commit starts [code]`.
+    let marker = fetcher.folder.join(format!("moved-{}", named.name));
+    match fetcher.tip(named).await {
+        Err(code) => {
+            (error, reached) = (Some(code.to_owned()), false);
+            // The branch was last seen at a commit that cannot be used: the one before is not offered again.
+            let noted = fs::read_to_string(&marker).unwrap_or_default();
+            let mut words = noted.split_ascii_whitespace();
+            if words.next() == Some(&digest(named)) {
+                bad = words.next().filter(|_| words.nth(1).is_some()).map(str::to_owned);
+            }
+        }
+        Ok(tip) if current && have.as_ref() == Some(&tip) => {
+            let _ = fs::remove_file(&marker);
+        }
+        Ok(tip) => {
+            let noted = fs::read_to_string(&marker).unwrap_or_default();
+            let about = format!("{} {tip}", digest(named));
+            let mut rest = noted.strip_prefix(&about).unwrap_or_default().split_ascii_whitespace();
+            let started: u32 = rest.next().and_then(|count| count.parse().ok()).unwrap_or(0);
+            if let Some(code) = rest.next() {
+                (bad, error, said) = (Some(tip), Some(code.to_owned()), true);
+            } else if started >= ATTEMPTS {
+                note(&marker, &format!("{about} {started} repo.interrupted"));
+                (bad, error) = (Some(tip), Some("repo.interrupted".into()));
+            } else {
+                note(&marker, &format!("{about} {}", started + 1));
+                match fetcher.fetch(named).await {
+                    Ok(commit) => {
+                        tracing::info!("repo {}: read commit {commit}", named.name);
+                        publish("repo.read", &named.name);
+                        let _ = fs::remove_file(&marker);
+                        have = Some(commit);
+                    }
+                    // What the commit holds, which fetching it again would not change.
+                    Err(code @ ("repo.invalid" | "repo.other_project" | "repo.unsafe_file" | "repo.too_large")) => {
+                        note(&marker, &format!("{about} {} {code}", started + 1));
+                        (bad, error) = (Some(tip), Some(code.to_owned()));
+                    }
+                    Err(code) => {
+                        let _ = fs::remove_file(&marker);
+                        (error, reached) = (Some(code.to_owned()), false);
+                    }
+                }
+            }
+        }
+    }
+    state.failures = if reached { 0 } else { state.failures.saturating_add(1) };
+    let environment = repo.environment.clone().unwrap_or_default();
+    let host = repo.host.clone().unwrap_or_default();
+    let (mut routes, mut not_applied) = (None, Vec::new());
+    if bad.is_none() && have.is_some() {
+        match read_host(&fetcher.checkout(Path::new(&named.name)), &environment, &host) {
+            Ok(read) => (routes, not_applied) = (Some(read.0), read.1),
+            Err(code) => error = error.or(Some(code.into())),
+        }
+    }
+    if let Some(code) = &error
+        && !said
+        && state.failing.as_ref() != Some(code)
+    {
+        tracing::warn!("repo {}: {code}", named.name);
+        publish("repo.failed", &named.name);
+    }
+    state.failing = error.clone();
+    Polled {
+        project: named.name.clone(),
+        url: repo.url.clone(),
+        branch: repo.branch.clone(),
+        environment,
+        host,
+        commit: bad.or(have),
+        routes,
+        not_applied,
+        error,
+    }
+}
+
+type ForHost = (BTreeMap<String, Route>, Vec<String>);
+
+/// From the checkout: the routes to the apps on `host`, and the names of what else is meant for it.
+fn read_host(checkout: &Path, environment: &str, host: &str) -> Result<ForHost, &'static str> {
+    let manifest = porthmos_manifest::load(checkout).map_err(|_| "repo.invalid")?;
+    // A mistyped name must not read as "no routes", which would take every route away.
+    if !manifest.hosts.iter().any(|known| known == host) {
+        return Err("repo.no_host");
+    }
+    let environment = manifest.environments.get(environment).ok_or("repo.no_environment")?;
+    let here = |hosts: &[String]| hosts.iter().any(|named| named == host);
+    let routes: BTreeMap<String, Route> = environment
+        .routes
+        .iter()
+        .filter(|(_, route)| environment.apps.get(&route.app).is_some_and(|app| here(&app.hosts)))
+        .map(|(name, route)| {
+            let tls = match route.tls {
+                porthmos_manifest::Tls::Auto => Tls::Auto,
+                porthmos_manifest::Tls::Off => Tls::Off,
+            };
+            (name.clone(), Route { app: route.app.clone(), port: route.port, tls })
+        })
+        .collect();
+    if serde_json::to_vec(&routes).map_or(true, |text| text.len() > MAX_ROUTES_BYTES) {
+        return Err("repo.too_large");
+    }
+    let apps = environment.apps.iter().filter(|(_, app)| here(&app.hosts)).map(|(name, _)| format!("app/{name}"));
+    let blueprints = environment.blueprints.iter().filter(|(_, blueprint)| here(&blueprint.hosts));
+    let mut not_applied: Vec<String> = apps.chain(blueprints.map(|(name, _)| format!("blueprint/{name}"))).collect();
+    if not_applied.len() > MAX_NOT_APPLIED {
+        let more = not_applied.len() - MAX_NOT_APPLIED;
+        not_applied.truncate(MAX_NOT_APPLIED);
+        not_applied.push(format!("and {more} more"));
+    }
+    Ok((routes, not_applied))
+}
+
+/// The longest a failed poll waits, in seconds, unless `every` is longer.
+const MAX_WAIT: u64 = 900;
+/// So that the routes still fit in a desired body, and the report in one line.
+const MAX_ROUTES_BYTES: usize = 30 * 1024;
+const MAX_NOT_APPLIED: usize = 64;
 
 #[cfg(test)]
 mod tests;

@@ -57,6 +57,8 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE INDEX task_state ON task (state, id);",
     // Secrets: what tells this database's key from any other.
     "CREATE TABLE key_check (value BLOB NOT NULL);",
+    // Reconcile (see `reconcile`): what each polled repository last said, and what became of it.
+    "CREATE TABLE reconcile (project TEXT PRIMARY KEY, state TEXT NOT NULL);",
 ];
 
 /// shortcut: only the newest ids are kept, so an older one could run again; expire them by age once requests

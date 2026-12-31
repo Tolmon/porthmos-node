@@ -3,7 +3,7 @@
 use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
 use nix::sys::signal::{SigHandler, Signal, signal};
-use porthmos_module_repo::{Config, Fetcher, LIMITS, Users};
+use porthmos_module_repo::{Config, Fetcher, LIMITS, Polled, Users};
 use porthmos_node::{
     bus::{self, Told},
     module::{self, Access},
@@ -27,6 +27,12 @@ fn main() -> ExitCode {
                 tracing::warn!("cannot announce {kind}: {}", error.kind());
             }
         });
+        let report = Arc::new(|polled: &Polled| {
+            let sent = serde_json::to_vec(polled).map_err(std::io::Error::other).and_then(|line| bus::report(&line));
+            if let Err(error) = sent {
+                tracing::warn!("cannot report a poll: {}", error.kind());
+            }
+        });
         // Its folder, where `run` has put us, by its whole path: `git` is run elsewhere. `run` has checked that
         // there is the other.
         let fetcher = Fetcher {
@@ -39,7 +45,7 @@ fn main() -> ExitCode {
         let (newest, configs) = watch::channel(None);
         // Apart, so that what the Node tells is read while a fetch takes its time.
         tokio::spawn(async {
-            porthmos_module_repo::run(fetcher, configs, publish).await;
+            porthmos_module_repo::run(fetcher, configs, publish, report).await;
             // The socket starts it again when the Node reconnects.
             std::process::exit(0);
         });

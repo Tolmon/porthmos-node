@@ -193,6 +193,7 @@ impl Notifier {
         let told = match kind {
             "module.stopped" => true,
             "certificate.failed" => source == "logs",
+            _ if kind.starts_with("reconcile.") => source == "node",
             _ => kind.starts_with("check.") && source == "checks",
         };
         if !told {
@@ -570,6 +571,16 @@ mod tests {
         assert_eq!((queue.waiting().len(), told.lock().unwrap().len()), (1, 0), "neither sent nor counted");
         sleep(Duration::from_secs(200)).await;
         assert_eq!(*told.lock().unwrap(), ["notify.failed unset"], "tried once the limit freed");
+    }
+
+    #[tokio::test]
+    async fn reconcile_news_is_only_believed_from_the_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut notifier, _) = notifier(dir.path());
+        notifier.event("reconcile.pending", "repo", "forged");
+        assert!(notifier.early.as_ref().unwrap().is_empty());
+        notifier.event("reconcile.pending", "node", "shop 3f9a0c1d2e4b5a69");
+        assert_eq!(notifier.early.as_ref().unwrap().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

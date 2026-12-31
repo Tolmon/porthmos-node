@@ -1,6 +1,6 @@
 # porthmos-node
 
-The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it answers Hello, checks who is asking, records requests, reports its server and keeps its figures' history, sends notifications, reads manifest repositories, serves the control plane, lets operators change it and runs queued tasks.
+The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it answers Hello, checks who is asking, records requests, reports its server and keeps its figures' history, sends notifications, reads manifest repositories and applies their routes once approved, serves the control plane, lets operators change it and runs queued tasks.
 
 ## What it does
 
@@ -18,7 +18,7 @@ The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks 
 
 ## Control plane
 
-A single copy of the inventory and the desired state, in the Node's database, on whichever server you record them on. Nothing reconciles them yet. They are written on the server:
+A single copy of the inventory and the desired state, in the Node's database, on whichever server you record them on. Only the routes of a [manifest repository](#reconcile) are reconciled. They are written on the server:
 
 ```sh
 db=/var/lib/porthmos-node/node.db
@@ -80,7 +80,7 @@ Caddy asks for and renews the certificates over ACME by itself, and tries again 
 
 ## Notifications
 
-`porthmos-module-notify` tells ntfy, a webhook, email, Discord, Slack or Telegram when a module stops, when a certificate fails (`certificate.failed`, see [Routes](#routes)), and of every `check.*` event (see [Checks](#checks)). A channel is an entry written on the server:
+`porthmos-module-notify` tells ntfy, a webhook, email, Discord, Slack or Telegram when a module stops, when a certificate fails (`certificate.failed`, see [Routes](#routes)), and of every `check.*` and `reconcile.*` event (see [Checks](#checks) and [Reconcile](#reconcile)). A channel is an entry written on the server:
 
 ```sh
 db=/var/lib/porthmos-node/node.db
@@ -98,7 +98,7 @@ echo '{"type":"telegram","token":"secret://node/notify/telegram","chat_id":"-100
 - **Addresses:** `https`, or `http` to loopback. Email is SMTP submission with TLS required: from the start on port 465, by STARTTLS on any other, `AUTH PLAIN`. Certificates are checked against the server's authorities. Redirects are not followed. Link-local and multicast addresses are never reached, so no cloud metadata service at `169.254.169.254` is.
 - **Chat services:** Discord and Telegram messages are cut to their limits of 2000 and 4096 characters. A name in a message pings nobody on Discord or Slack. `api` in a Telegram entry names a self-hosted Bot API server instead of `https://api.telegram.org`.
 - **Test:** a new or changed channel sends a test message; raise its `test` number to send another. The result is a `notify.sent` or `notify.failed` event.
-- **Delivery:** each channel has its own queue of 32, so one that fails holds up no other. Three tries, then `notify.failed` (which is not itself sent) and a line in the journal. A `check.*` message is then kept in the module's folder and tried again every 5 minutes for a day, ahead of what came after it, so a channel that is down or a restart of the Node does not lose it; it may arrive twice. The rest is best effort: it is dropped after its tries, and lost when the Node or the module stops. At most 30 messages per channel an hour; further `check.*` messages wait for their turn, the rest are counted and told in one. `check.*` is only taken from the checks module and `certificate.failed` only from the logs module. A new channel, value or entry takes effect within seconds, without a restart. At most 16 channels.
+- **Delivery:** each channel has its own queue of 32, so one that fails holds up no other. Three tries, then `notify.failed` (which is not itself sent) and a line in the journal. A `check.*` message is then kept in the module's folder and tried again every 5 minutes for a day, ahead of what came after it, so a channel that is down or a restart of the Node does not lose it; it may arrive twice. The rest is best effort: it is dropped after its tries, and lost when the Node or the module stops. At most 30 messages per channel an hour; further `check.*` messages wait for their turn, the rest are counted and told in one. `check.*` is only taken from the checks module, `certificate.failed` only from the logs module and `reconcile.*` only from the Node itself. A new channel, value or entry takes effect within seconds, without a restart. At most 16 channels.
 
 ## Checks
 
@@ -127,7 +127,7 @@ sudo -u porthmos porthmos-node control $db remove check database
 
 ## Manifest repository
 
-`porthmos-module-repo` reads a project's [manifest repository](https://github.com/Tolmon/porthmos-common/tree/main/porthmos-manifest) over SSH with the server's own `git` and `ssh`, with a deploy key kept in the secret store, and keeps the last checkout that validated. Nothing applies it yet. On the server:
+`porthmos-module-repo` reads a project's [manifest repository](https://github.com/Tolmon/porthmos-common/tree/main/porthmos-manifest) over SSH with the server's own `git` and `ssh`, with a deploy key kept in the secret store, and keeps the last checkout that validated. Its routes can be [applied](#reconcile). On the server:
 
 ```sh
 db=/var/lib/porthmos-node/node.db
@@ -140,8 +140,26 @@ echo '{"url":"ssh://git@github.com/you/shop.git","branch":"main","host_key":"ssh
 - **The entry** is recorded under the project's name, which the repository's `project.toml` must say too. `url` is `ssh://user@host[:port]/path` only. `host_key` is the server's public host key (type and base64): compare it with what your provider publishes. No other key is accepted, and nothing is trusted on first use.
 - **The key** has no passphrase. Make it for this one repository and give it no write access. The Node passes it to this module only, which writes it to a folder in memory for as long as a fetch takes; `ssh` reads it from there. It is in no argument, environment variable, log line or event, and what `git` and `ssh` print is not copied anywhere. Reads are audited. Entries are written with `control` on the server only.
 - **When:** when the entry or the key changes; raise `check` to read again. There is no polling and no webhook.
-- **Result:** a `repo.read` or `repo.failed` event with the project's name; the journal has the commit id, or a code: `repo.no_key`, `repo.auth`, `repo.host_key`, `repo.unreachable`, `repo.no_branch`, `repo.invalid`, `repo.other_project`, `repo.unsafe_file`, `repo.too_large`, `repo.timeout`, `repo.broken`, `repo.local`, `repo.interrupted` (the module was killed twice while reading it, such as by a manifest too big to parse within its memory). After a failure the last good checkout stays.
+- **Result:** a `repo.read` or `repo.failed` event with the project's name; the journal has the commit id, or a code: `repo.no_key`, `repo.auth`, `repo.host_key`, `repo.unreachable`, `repo.no_branch`, `repo.invalid`, `repo.other_project`, `repo.unsafe_file`, `repo.too_large`, `repo.timeout`, `repo.broken`, `repo.local`, `repo.interrupted` (the module was killed twice while reading it, such as by a manifest too big to parse within its memory), and for a [polled](#reconcile) one `repo.no_host` or `repo.no_environment`. After a failure the last good checkout stays. An entry without `environment` and `host` is read only when it, its key or its `check` changes; one with them is polled (see [Reconcile](#reconcile)).
 - **The repository is not trusted:** a shallow fetch of the one branch, over SSH only, into a throwaway bare repository with no configuration or hooks. Nothing is checked out: only `project.toml`, `env/*.toml` and `blueprints/*.toml` are written, from their blobs; a symbolic link or submodule in their place is refused, and submodules are never fetched. A fetch takes at most 2 minutes, 64 MiB of disk and 32 MiB a file, within the module's memory limit, so a large repository cannot be read; the manifest's files are at most 1 MiB each and 8 MiB together. At most 8 repositories.
+
+## Reconcile
+
+The routes of a manifest repository are applied to this server, one approval at a time. Add to the `repo` entry which environment and which of the manifest's `hosts` this server is; both are set here, so the repository cannot choose them:
+
+```bash
+echo '{"url":"ssh://git@github.com/you/shop.git","branch":"main","host_key":"ssh-ed25519 AAAA...","key":"secret://node/repo/shop",
+  "environment":"prod","host":"web1"}' | sudo -u porthmos porthmos-node control $db set repo shop
+sudo -u porthmos porthmos-node control $db status | jq .reconcile   # the pending plan and its id
+sudo -u porthmos porthmos-node control $db approve 3f9a0c1d2e4b5a69
+```
+
+- **Poll:** every `every` seconds (60; 5 to 86400) the branch is looked at (`git ls-remote`) and fetched only when it has moved. After a failure to reach it the wait doubles each time, up to 15 minutes.
+- **Plan:** the routes to apps on `host` are compared with those of the desired entry `<project>/<environment>`. The plan lists what is added, changed and removed; read every host name and port, as each publishes a port of the server. It fails, instead of being offered, when another entry serves one of its hosts, the proxy would refuse it, or the manifest does not have the environment or host.
+- **Approve:** every plan, whatever `apply` in the repository says: commits are not signed yet, so a push proves nothing about who made it. The id covers the commit and the entry before and after. A newer commit, or a change to the entry or the `repo` entry, gives another id, and the old one approves nothing. `approve` is for the server only, not the socket.
+- **Applied:** the entry's `routes` are replaced (its other keys stay), and `applied` is said once the proxy says Caddy serves them. If it cannot, the plan is `failed`; the desired entry keeps the new routes and the proxy keeps trying them, so **no route change of any project is served** until that is put right by a new commit and approval, or `control set desired`. Without the [caddy blueprint](#routes) it stays `applying`.
+- **Not applied by this version:** apps and blueprints for this host are named in the plan under `not_applied`. Nothing undoes a change made by hand; `drifted` says that the entry's routes are no longer the approved ones.
+- **Events:** `reconcile.pending`, `reconcile.applied` and `reconcile.failed` go to [notification](#notifications) channels. Removing the `repo` entry stops polling and leaves the routes.
 
 ## Log search
 
