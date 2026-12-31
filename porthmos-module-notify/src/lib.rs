@@ -5,7 +5,8 @@
 //! folder, a log line or an event.
 //!
 //! Each channel has a task and a bounded queue of its own, so one that fails or hangs holds up no other.
-//! Delivery is best effort: what is queued is lost when the module stops.
+//! A `check.*` message is also kept in the module's folder until it is delivered or a day old. The rest is best
+//! effort: it is lost when the module stops.
 
 mod channel;
 mod send;
@@ -14,13 +15,14 @@ use std::{
     collections::{HashMap, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::mpsc,
+    sync::Notify,
     task::JoinHandle,
     time::{Instant, sleep, timeout},
 };
@@ -35,11 +37,15 @@ const QUEUE: usize = 32;
 /// Before the second and third try.
 const BACKOFF: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(30)];
 const ATTEMPT: Duration = Duration::from_secs(20);
+/// The pause before a kept message is tried again.
+const AGAIN: Duration = Duration::from_secs(300);
+/// Older than this it is no news.
+const KEPT_FOR: TimeDelta = TimeDelta::days(1);
 
 /// How the module announces `notify.sent` and `notify.failed`, with the channel's name.
 pub type Publish = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Message {
     pub kind: String,
     pub source: String,
@@ -50,6 +56,11 @@ pub(crate) struct Message {
 impl Message {
     fn new(kind: &str, source: &str, about: &str) -> Self {
         Self { kind: kind.into(), source: source.into(), about: about.into(), at: Utc::now() }
+    }
+
+    /// Whether it must outlive the module.
+    fn kept(&self) -> bool {
+        self.kind.starts_with("check.")
     }
 
     /// Built from names and codes only.
@@ -71,9 +82,72 @@ pub struct Notifier {
     early: Option<Vec<Message>>,
 }
 
+/// What waits for one channel, oldest first; of it, what must be kept is written to `file` at every change.
+struct Outbox {
+    file: PathBuf,
+    waiting: Mutex<VecDeque<Message>>,
+    added: Notify,
+}
+
+impl Outbox {
+    fn open(file: PathBuf) -> Self {
+        // Names and codes only: nothing secret is in a message.
+        let kept = std::fs::read(&file).ok().and_then(|kept| serde_json::from_slice(&kept).ok());
+        Self { file, waiting: Mutex::new(kept.unwrap_or_default()), added: Notify::new() }
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, VecDeque<Message>> {
+        self.waiting.lock().expect("no holder of the lock panics")
+    }
+
+    /// `false` when there is no room for it.
+    fn add(&self, message: Message) -> bool {
+        let mut waiting = self.waiting();
+        if waiting.len() >= QUEUE {
+            return false;
+        }
+        let kept = message.kept();
+        waiting.push_back(message);
+        if kept {
+            self.save(&waiting);
+        }
+        self.added.notify_one();
+        true
+    }
+
+    /// The oldest, which stays until `done`: only the channel's own task takes from here.
+    async fn first(&self) -> Message {
+        loop {
+            if let Some(message) = self.waiting().front() {
+                return message.clone();
+            }
+            self.added.notified().await;
+        }
+    }
+
+    fn done(&self) {
+        let mut waiting = self.waiting();
+        if waiting.pop_front().is_some_and(|message| message.kept()) {
+            self.save(&waiting);
+        }
+    }
+
+    fn save(&self, waiting: &VecDeque<Message>) {
+        let kept: Vec<&Message> = waiting.iter().filter(|message| message.kept()).collect();
+        let new = self.file.with_extension("new");
+        let written = serde_json::to_vec(&kept)
+            .map_err(std::io::Error::from)
+            .and_then(|bytes| std::fs::write(&new, bytes))
+            .and_then(|()| std::fs::rename(&new, &self.file));
+        if let Err(error) = written {
+            tracing::warn!("cannot keep what is not yet sent: {}", error.kind());
+        }
+    }
+}
+
 struct Running {
     channel: Named,
-    queue: mpsc::Sender<Message>,
+    queue: Arc<Outbox>,
     task: JoinHandle<()>,
 }
 
@@ -101,6 +175,10 @@ impl Notifier {
             };
             self.channels.insert(channel.name, running);
         }
+        // What waited for a channel that is no more goes to nobody.
+        for name in old.keys() {
+            let _ = std::fs::remove_file(self.file("unsent", name));
+        }
         for message in self.early.take().unwrap_or_default() {
             self.queue(message);
         }
@@ -121,22 +199,22 @@ impl Notifier {
 
     fn queue(&self, message: Message) {
         for running in self.channels.values() {
-            if running.queue.try_send(message.clone()).is_err() {
+            if !running.queue.add(message.clone()) {
                 tracing::warn!("channel {}: too many waiting, one is dropped", running.channel.name);
             }
         }
     }
 
+    /// A file of the module's folder about the channel `name`.
+    fn file(&self, what: &str, name: &str) -> PathBuf {
+        self.folder.join(format!("{what}-{}", digest(name.as_bytes())))
+    }
+
     fn start(&self, channel: Named) -> Running {
-        let (queue, waiting) = mpsc::channel(QUEUE);
-        let digest = |of: &[u8]| {
-            let mut hash = DefaultHasher::new();
-            of.hash(&mut hash);
-            format!("{:016x}", hash.finish())
-        };
+        let queue = Arc::new(Outbox::open(self.file("unsent", &channel.name)));
         // Of the entry alone: a new secret value needs no test, and none is written down.
         let entry = digest(&serde_json::to_vec(&channel.channel).unwrap_or_default());
-        let marker = self.folder.join(format!("tested-{}", digest(channel.name.as_bytes())));
+        let marker = self.file("tested", &channel.name);
         let test = std::fs::read_to_string(&marker).ok().as_deref() != Some(&entry);
         let worker = Worker {
             channel: channel.clone(),
@@ -145,9 +223,15 @@ impl Notifier {
             publish: self.publish.clone(),
             sent: Sent::default(),
         };
-        let task = tokio::spawn(worker.run(waiting, test.then_some((marker, entry))));
+        let task = tokio::spawn(worker.run(queue.clone(), test.then_some((marker, entry))));
         Running { channel, queue, task }
     }
+}
+
+fn digest(of: &[u8]) -> String {
+    let mut hash = DefaultHasher::new();
+    of.hash(&mut hash);
+    format!("{:016x}", hash.finish())
 }
 
 struct Worker {
@@ -159,11 +243,13 @@ struct Worker {
 }
 
 impl Worker {
-    async fn run(mut self, mut waiting: mpsc::Receiver<Message>, test: Option<(PathBuf, String)>) {
+    async fn run(mut self, waiting: Arc<Outbox>, test: Option<(PathBuf, String)>) {
         if let Some((marker, entry)) = test {
             let delivered = self.send(Message::new("notify.test", "notify", &self.channel.name)).await;
             if delivered {
                 (self.publish)("notify.sent", &self.channel.name);
+            } else {
+                (self.publish)("notify.failed", &self.channel.name);
             }
             // With a secret still to be set the test has not been tried: it is once it is.
             if self.channel.channel.secrets().all(|secret| self.channel.secrets.contains_key(secret))
@@ -173,29 +259,41 @@ impl Worker {
             }
         }
         let mut held = 0_u64;
+        // Whether the oldest has been said to have failed, so that it is said once.
+        let mut said = false;
         loop {
             let free = self.sent.free_at(Instant::now());
             let message = tokio::select! {
-                message = waiting.recv() => match message {
-                    Some(message) => message,
-                    None => return,
-                },
+                message = waiting.first() => message,
                 () = sleep(free.saturating_duration_since(Instant::now())), if held > 0 => {
                     let summary = Message::new("notify.held", "notify", &format!("{held} more were not sent one by one"));
                     held = 0;
-                    self.send(summary).await;
+                    if !self.send(summary).await {
+                        (self.publish)("notify.failed", &self.channel.name);
+                    }
                     continue;
                 }
             };
-            if held > 0 || free > Instant::now() {
+            if message.kept() && Utc::now() - message.at > KEPT_FOR {
+                tracing::warn!("channel {}: a message a day old is dropped", self.channel.name);
+            } else if held > 0 || free > Instant::now() {
                 held += 1;
-            } else {
-                self.send(message).await;
+            } else if !self.send(message.clone()).await {
+                if !std::mem::replace(&mut said, true) {
+                    (self.publish)("notify.failed", &self.channel.name);
+                }
+                // Those behind it wait too, so that a recovery never arrives before its failure.
+                if message.kept() {
+                    sleep(AGAIN).await;
+                    continue;
+                }
             }
+            said = false;
+            waiting.done();
         }
     }
 
-    /// Three tries, then `notify.failed`, which is never itself sent.
+    /// Three tries. `notify.failed`, which the caller announces, is never itself sent.
     async fn send(&mut self, message: Message) -> bool {
         self.sent.note(Instant::now());
         let mut pauses = BACKOFF.into_iter();
@@ -209,11 +307,9 @@ impl Worker {
             tracing::warn!("channel {}: {why}", self.channel.name);
             match pauses.next() {
                 Some(pause) => sleep(pause).await,
-                None => break,
+                None => return false,
             }
         }
-        (self.publish)("notify.failed", &self.channel.name);
-        false
     }
 }
 
@@ -245,6 +341,7 @@ mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
+        sync::mpsc,
     };
 
     use super::*;
@@ -293,6 +390,16 @@ mod tests {
         Named { name: name.into(), channel: Channel::Webhook { url: url.into(), token: None, test: 0 }, secrets }
     }
 
+    async fn until_nothing_is_kept(file: &Path) {
+        timeout(Duration::from_secs(10), async {
+            while std::fs::read_to_string(file).unwrap() != "[]" {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("emptied");
+    }
+
     fn notifier(folder: &Path) -> (Notifier, Arc<Mutex<Vec<String>>>) {
         let told = Arc::new(Mutex::new(Vec::new()));
         let publish = {
@@ -328,6 +435,7 @@ mod tests {
         assert_eq!(next(&mut got).await["about"], "shop", "the early event, and no other");
         assert_eq!(next(&mut tries).await["kind"], "notify.test");
         assert_eq!(*told.lock().unwrap(), ["notify.sent good"]);
+        until_nothing_is_kept(&first.file("unsent", "good")).await;
         drop(first);
 
         let (mut again, _) = notifier(dir.path());
@@ -338,6 +446,33 @@ mod tests {
             let kept = std::fs::read_to_string(entry.unwrap().path()).unwrap();
             assert!(!kept.contains("127.0.0.1"), "a secret value was written down");
         }
+    }
+
+    /// The channel is down when the check fails: the message is kept, and the next module sends it.
+    #[tokio::test]
+    async fn an_unsent_check_message_outlives_the_module_and_arrives_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (good, mut got) = webhook("200 OK").await;
+        let secret = "secret://node/notify/hook";
+        let channel =
+            |value: &[(&str, &str)]| Config { server: "web1".into(), channels: vec![named("hook", secret, value)] };
+        let (mut first, _) = notifier(dir.path());
+        first.configure(channel(&[]));
+        first.event("check.failed", "checks", "shop");
+        first.event("module.stopped", "metrics", "went silent");
+        first.event("check.recovered", "checks", "shop");
+        drop(first);
+
+        let (mut again, _) = notifier(dir.path());
+        again.configure(channel(&[(secret, &good)]));
+        assert_eq!(next(&mut got).await["kind"], "notify.test");
+        assert_eq!(next(&mut got).await["kind"], "check.failed");
+        assert_eq!(next(&mut got).await["kind"], "check.recovered", "and nothing that need not be kept");
+        // Delivered is delivered: the file empties.
+        let file = again.file("unsent", "hook");
+        until_nothing_is_kept(&file).await;
+        again.configure(Config { server: "web1".into(), channels: Vec::new() });
+        assert!(!file.exists(), "a removed channel leaves nothing");
     }
 
     #[tokio::test(start_paused = true)]
