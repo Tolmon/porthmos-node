@@ -13,7 +13,7 @@ permissions:
 
 env:
   # porthmos-release, from Tolmon/porthmos-update
-  RELEASE_TOOL_REV: 3ceefc77c287fbe097a25d34cf09beed68301991
+  RELEASE_TOOL_REV: 7aba6c5d23f336fd273dce857093892f2a8fdc7b
 
 # No build cache anywhere here: what gets signed is built from the tagged source alone.
 jobs:
