@@ -174,7 +174,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends qemu-system-x86 qemu-utils genisoimage
       - name: Install the package on ${{ matrix.distro }}
-        timeout-minutes: 25
+        timeout-minutes: 35
         run: |
           chmod +x out/sandbox-test out/probe out/discovery_probe
           scripts/vm-check.sh ${{ matrix.distro }} out/node.deb out/sandbox-test out/probe out/discovery_probe

@@ -187,7 +187,7 @@ impl Notifier {
 
     /// Passes on an event that is worth telling.
     pub fn event(&mut self, kind: &str, source: &str, about: &str) {
-        if !kind.starts_with("check.") && kind != "module.stopped" {
+        if !kind.starts_with("check.") && kind != "module.stopped" && kind != "certificate.failed" {
             return;
         }
         let message = Message::new(kind, source, about);
@@ -495,6 +495,8 @@ mod tests {
         again.configure(Config { server: "web1".into(), channels: channels() });
         again.event("module.stopped", "metrics", "went silent");
         assert_eq!(next(&mut got).await["kind"], "module.stopped", "no second test");
+        again.event("certificate.failed", "logs", "a.com: refused");
+        assert_eq!(next(&mut got).await["about"], "a.com: refused");
         for entry in std::fs::read_dir(dir.path()).unwrap() {
             let kept = std::fs::read_to_string(entry.unwrap().path()).unwrap();
             assert!(!kept.contains("127.0.0.1"), "a secret value was written down");

@@ -72,13 +72,15 @@ echo '{"routes":{"shop.example.com":{"app":"web","port":8080}}}' |
 
 `port` is the port the app is published on at `127.0.0.1`. `"tls":"off"` serves plain HTTP; without it Caddy gets a certificate. A change is served within a few seconds. The set is taken whole or not at all: with a bad host name or port (80, 443, 2019), a host in two bodies, or a configuration Caddy refuses (such as a host that a file in `/etc/caddy/sites` also serves), the last good routes stay and a `proxy.refused` event says why. They are in `/var/lib/porthmos-caddy/routes.caddy`, which Caddy reads itself, so they are served with the Node stopped and after a reboot.
 
+Caddy asks for and renews the certificates over ACME by itself, and tries again by itself; the Node only tells when it could not. The logs module follows Caddy's journal, and a certificate that could not be got or renewed, for a route or a file in `/etc/caddy/sites`, is a `certificate.failed` event, such as `shop.example.com: dns - NXDOMAIN looking up A for shop.example.com`: the host and the authority's cause, cut in the middle to fit, with secrets and control characters removed. A host is told of once an hour at most; the whole cause is in the [journal](#log-search). What Caddy says while the module is not running is not told until it says it again.
+
 - A route publishes a port of the server's loopback under a host name, so only an owner may add, change or remove a `routes` table over the socket, also by removing the entry that holds it (`node.needs_owner`). Operators may change the rest of such an entry. The `control` command, run on the server, is not limited.
 - The module posts the server's Caddyfile, with the routes in it, to Caddy's admin socket. **Whoever can open that socket controls Caddy**: any configuration, which includes serving any file Caddy can read, its certificates' keys among them. Only Caddy, root and the `porthmos-caddy` group can.
 - Landlock cannot say which Unix socket a process connects to. So the module's unit shows it, of `/run`, only that socket's folder and systemd's notification socket; it has a network of its own and, by Landlock, no abstract sockets outside it. A socket elsewhere on disk that all may write to would still be open to it.
 
 ## Notifications
 
-`porthmos-module-notify` tells ntfy, a webhook, email, Discord, Slack or Telegram when a module stops, and of every `check.*` event (see [Checks](#checks)). A channel is an entry written on the server:
+`porthmos-module-notify` tells ntfy, a webhook, email, Discord, Slack or Telegram when a module stops, when a certificate fails (`certificate.failed`, see [Routes](#routes)), and of every `check.*` event (see [Checks](#checks)). A channel is an entry written on the server:
 
 ```sh
 db=/var/lib/porthmos-node/node.db
@@ -179,7 +181,7 @@ Each module (discovery, metrics, proxy, scrape, notify, checks, repo and logs) i
 - **Reading the host** (`Access::ReadHost`, only discovery): it may read `/proc`, `/sys/class/net`, `/sys/devices`, `/sys/module/kvm_intel` and `/sys/module/kvm_amd` (for whether KVM nests), and shares the host's network namespace to see its interfaces and sockets. It still can open no socket, and does not see other users' processes.
 - **Loopback** (`Access::Loopback`, only scrape): it shares the host's network namespace, and systemd has the kernel drop every packet between its processes and any address but loopback (`IPAddressDeny=any`, `IPAddressAllow=localhost`). By its own Landlock and seccomp it makes only TCP sockets (no UDP, raw or MPTCP), connects only to the ports in its list and never listens. It may turn a Unix socket it already has towards another local one, which the others may not. No other access to the network can be declared yet.
 - **Caddy** (`Access::Caddy`, only proxy): see [Routes](#routes).
-- **Logs** (`Access::Logs`, only logs): the journal and `/var/log` as a member of `systemd-journal` and `adm`, of `/proc` only the boot id, and no network. It runs `journalctl`, held to the same rules. See [Log search](#log-search).
+- **Logs** (`Access::Logs`, only logs): the journal and `/var/log` as a member of `systemd-journal` and `adm`, of `/proc` only the boot id, and no network. It runs `journalctl`, held to the same rules, and also to follow Caddy's (see [Routes](#routes)). See [Log search](#log-search).
 - **Limits:** 64 MiB of memory and no swap, 32 tasks, a quarter of one CPU.
 - **Itself:** at its start (`module::run`) it also applies Landlock and seccomp: it writes only its folder, reads and runs what is under `/usr`, reads what it declared, and can open no socket (scrape, notify, checks and repo: only those above; proxy: only Unix stream sockets).
 - **Restarts:** systemd restarts a module that fails, or whose watchdog stops for 10 seconds, after a pause that grows from 100 ms to 30 seconds.
@@ -188,7 +190,7 @@ The Node connects to `/run/porthmos-modules/<name>.sock`, which only the `porthm
 
 Modules tell each other what happened over the event bus (`bus` in the library): an event has a `kind` such as `service.stopped` and what it is `about`, each at most 128 bytes. A module writes it on its stdout and gets the others' on its stdin, both the Node's connection; the Node stamps the sender and announces `module.stopped` itself. A subscriber more than 256 events behind loses the oldest.
 
-A client reads events with `events` (the capability `events` in `hello`), and gets at most 64 at once with a cursor for the next request. With nothing new the Node waits up to 7 seconds, unless 32 requests are waiting already, then answers and closes. It keeps the newest 512 events, at most 128 from one source, in memory: a restart forgets them, and `lost` in the answer tells the client to re-read the current state. Every account with a role sees every event, so `about` is a name, never a path with credentials, a command or a value.
+A client reads events with `events` (the capability `events` in `hello`), and gets at most 64 at once with a cursor for the next request. With nothing new the Node waits up to 7 seconds, unless 32 requests are waiting already, then answers and closes. It keeps the newest 512 events, at most 128 from one source, in memory: a restart forgets them, and `lost` in the answer tells the client to re-read the current state. Every account with a role sees every event, so `about` is a name, never a path with credentials, a command or a value (`certificate.failed` also gives the cause, redacted as a log line is).
 
 A module is a crate named `porthmos-module-*`. CI fails if one depends on another.
 

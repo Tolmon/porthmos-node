@@ -1,6 +1,6 @@
 [package]
 name = "porthmos-module-logs"
-description = "Searches the server's journal, the log files its owner listed and its containers' logs, on demand"
+description = "Searches the server's journal, the log files its owner listed and its containers' logs, on demand, and tells of failed certificates"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

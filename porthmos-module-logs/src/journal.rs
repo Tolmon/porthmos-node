@@ -20,7 +20,7 @@ fn cursor_like(cursor: &str) -> bool {
 }
 
 /// The next line, or its first `MAX_ENTRY_BYTES` with the rest thrown away; `None` at the end.
-async fn entry(from: &mut (impl AsyncBufRead + Unpin), into: &mut Vec<u8>) -> std::io::Result<Option<()>> {
+pub(crate) async fn entry(from: &mut (impl AsyncBufRead + Unpin), into: &mut Vec<u8>) -> std::io::Result<Option<()>> {
     into.clear();
     loop {
         let read = from.fill_buf().await?;
