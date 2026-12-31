@@ -91,10 +91,12 @@ jobs:
       - name: A desired state change survives a restart and shows in the status report
         run: |
           node() { sudo -u porthmos porthmos-node control /var/lib/porthmos-node/node.db "$@"; }
+          # sshd-check.sh has made changes of its own
+          before=$(node status | jq .revision)
           # written while the service has the database open
           echo '{"replicas":2}' | node set desired shop/prod/web
           sudo systemctl restart porthmos-node
-          node status | jq -e '.revision == 1 and .desired["shop/prod/web"].body.replicas == 2'
+          node status | jq -e --argjson before "$before" '.revision == $before + 1 and .desired["shop/prod/web"].body.replicas == 2'
           # queued work is run by the hardened service, with no client connected
           node queue control.summary
           sleep 3

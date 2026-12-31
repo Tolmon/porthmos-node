@@ -1,18 +1,20 @@
 #!/bin/bash
 # The installed Node reached through sshd, forwarded and bridged, on a throwaway sshd with temporary keys and users:
 #   sudo scripts/sshd-check.sh [socket]
+# Changes the Node's desired state and writes to its audit log: for a test machine only.
 # Uses the distribution's sshd_config, on 127.0.0.1:2222. Never touches ~/.ssh or the running sshd.
 set -euo pipefail
 
 node=${1:-/run/porthmos-node/node.sock}
 here=$(dirname "$(readlink -f "$0")")
 tmp=$(mktemp -d)
-owner=pm-owner outsider=pm-outsider
+owner=pm-owner outsider=pm-outsider operator=pm-operator viewer=pm-viewer
+log=/var/lib/porthmos-node/audit.jsonl
 sshd_pid=
 
 cleanup() {
     [ -z "$sshd_pid" ] || kill "$sshd_pid" || true
-    for user in $owner $outsider; do userdel "$user" 2>/dev/null || true; done
+    for user in $owner $outsider $operator $viewer; do userdel "$user" 2>/dev/null || true; done
     rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -21,19 +23,23 @@ fail() { echo "FAIL: $*" >&2; cat "$tmp/sshd.log" >&2 || true; exit 1; }
 # '*' is no password, but not a locked account, which sshd would refuse.
 useradd --no-create-home --password '*' --shell /bin/sh --groups porthmos $owner
 useradd --no-create-home --password '*' --shell /bin/sh $outsider
+useradd --no-create-home --password '*' --shell /bin/sh --groups porthmos,porthmos-operator $operator
+useradd --no-create-home --password '*' --shell /bin/sh --groups porthmos $viewer
 
 chmod 755 "$tmp" # sshd reads authorized_keys as the user logging in
-for key in host user ca certified; do ssh-keygen -q -t ed25519 -N '' -f "$tmp/$key"; done
+for key in host user ca certified $operator $viewer; do ssh-keygen -q -t ed25519 -N '' -f "$tmp/$key"; done
 cp "$tmp/user.pub" "$tmp/authorized_keys"
-echo porthmos-role:operator >"$tmp/principals" # as Porthmos's certificates name a role, not the account
-chmod 644 "$tmp/authorized_keys" "$tmp/principals"
+# As Porthmos's certificates name a role, not the account: each account lists the roles that may log in to it.
+for user in $owner $operator; do echo porthmos-role:operator >"$tmp/principals.$user"; done
+echo porthmos-role:viewer >"$tmp/principals.$viewer"
+chmod 644 "$tmp/authorized_keys" "$tmp"/principals.*
 echo "[127.0.0.1]:2222 $(cat "$tmp/host.pub")" >"$tmp/known_hosts"
 
 mkdir -p /run/sshd
 "$(command -v sshd || echo /usr/sbin/sshd)" -D -e -h "$tmp/host" \
     -o ListenAddress=127.0.0.1 -o Port=2222 -o PidFile=none -o StrictModes=no \
     -o AuthorizedKeysFile="$tmp/authorized_keys" -o TrustedUserCAKeys="$tmp/ca.pub" \
-    -o AuthorizedPrincipalsFile="$tmp/principals" \
+    -o AuthorizedPrincipalsFile="$tmp/principals.%u" \
     2>"$tmp/sshd.log" &
 sshd_pid=$!
 sleep 1
@@ -101,6 +107,37 @@ grep -q 'open failed' <<<"$out" || fail "that certificate failed for another rea
 out=$(over_bridge $owner certified $owner) || fail "that certificate did not reach the Node through the bridge"
 grep -q '"type":"hello"' <<<"$out" || fail "no Hello through the bridge: $out"
 if grep -q '"type":"refused"' <<<"$out"; then fail "the certificate's account was refused: $out"; fi
+
+echo "== two users with their own certificates: each does what their role allows, and the log names them"
+for role in operator viewer; do
+    user=pm-$role
+    ssh-keygen -q -s "$tmp/ca" -I "user:$user/check" -n "porthmos-role:$role" -V +5m "$tmp/$user.pub"
+done
+# One write through the bridge, as the account its certificate logs in to. Prints the Node's answers.
+write() { # user id
+    printf '%s\n' '{"type":"hello","api_versions":{"start":1,"end":1},"product_version":"sshd-check"}' \
+        "{\"type\":\"set_item\",\"subject\":{\"kind\":\"user\",\"id\":\"$1\"},\"operation_id\":\"$2\",\"epoch\":0,\"kind\":\"desired\",\"name\":\"sshd-check\",\"body\":{}}" |
+        (as "$1" "$1" -T porthmos-node bridge "$node")
+}
+run=$$-$(date +%s)
+out=$(write $operator "$run-o") || fail "the operator did not reach the Node"
+grep -q '"type":"changed"' <<<"$out" || fail "the operator cannot write: $out"
+out=$(write $viewer "$run-v") || fail "the viewer did not reach the Node"
+grep -q node.needs_operator <<<"$out" || fail "the viewer was not refused a write: $out"
+if out=$(as $operator $viewer true 2>&1); then fail "the viewer's certificate logged in to the operator's account"; fi
+grep -q 'Permission denied' <<<"$out" || fail "that login failed for another reason: $out"
+for user in $operator $viewer; do
+    grep -q "Accepted publickey for $user .* ID user:$user/check " "$tmp/sshd.log" ||
+        fail "sshd did not log whose certificate logged in to $user"
+done
+python3 - "$log" "$run" <<'END' || fail "the audit log does not name them"
+import json, sys
+seen = {(r["action"], r["outcome"], r["payload"].get("subject"), r["payload"].get("role"))
+        for r in map(json.loads, open(sys.argv[1]))}
+for wanted in [("node.control_set", "ok", "user:pm-operator", "operator"),
+               ("node.control_set", "denied", "user:pm-viewer", "viewer")]:
+    assert wanted in seen, wanted
+END
 
 echo "== a certificate is accepted until it expires"
 sign -V +20s

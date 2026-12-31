@@ -278,7 +278,7 @@ ssh -T you@server porthmos-node bridge
 
 It needs `porthmos-node` on the server's `PATH` (the package installs it in `/usr/bin`) and takes another socket path as an argument. It runs as your account, so the group and identity rules are the same, adds no privilege and opens no port. One run is one connection: it ends when the Node closes it, and after 11 seconds at the latest. A forced command (`command=`, `ForceCommand`, a certificate's `force-command`) stops it. The desktop app does not connect to the Node yet.
 
-`sudo scripts/sshd-check.sh` checks both ways against the installed Node with a throwaway sshd, keys and users, with a certificate too: it reaches the Node until it expires. The Node does not read certificates; sshd checks them and the Node sees the account. CI runs it.
+`sudo scripts/sshd-check.sh` checks both ways against the installed Node with a throwaway sshd, keys and users, with certificates too: one reaches the Node until it expires, and an operator and a viewer, each with their own, do what their role allows and are named in the audit log. It changes the Node's desired state, so it is for a test machine only. The Node does not read certificates; sshd checks them and the Node sees the account. CI runs it.
 
 ## Releases
 

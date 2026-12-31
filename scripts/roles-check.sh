@@ -12,6 +12,9 @@ cleanup() { for user in $users; do userdel "$user" 2>/dev/null || true; done; }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; tail -n 20 $log >&2 || true; exit 1; }
 
+# The Node counts writes by uid, which a new account can take over from a deleted one.
+systemctl restart porthmos-node
+sleep 2
 getent group porthmos-operator porthmos-owner >/dev/null || fail "the package did not make the role groups"
 useradd --no-create-home --groups porthmos pr-viewer
 useradd --no-create-home --groups porthmos,porthmos-operator pr-operator
