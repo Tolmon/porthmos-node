@@ -180,6 +180,13 @@ pub(crate) fn change_in(
     Ok(made as u64)
 }
 
+/// Leaves of an app's environment the names only: what `status` shows.
+pub(crate) fn env_names(app: Option<&mut Value>) {
+    let Some(env) = app.and_then(|app| app.get_mut("env")) else { return };
+    let names = env.as_object().map(|env| env.keys().cloned().collect::<Vec<_>>());
+    *env = json!(names);
+}
+
 /// The `routes` of a stored body, as `routes` below hands them to the proxy module.
 fn route_table(body: Option<&str>) -> Result<Option<Value>, Error> {
     let Some(body) = body else { return Ok(None) };
@@ -254,7 +261,11 @@ pub fn status(db: &mut Connection) -> Result<Value, Error> {
     while let Some(row) = rows.next().map_err(failed)? {
         let kind: String = row.get(0).map_err(failed)?;
         let body: String = row.get(2).map_err(failed)?;
-        let body: Value = serde_json::from_str(&body).map_err(failed)?;
+        let mut body: Value = serde_json::from_str(&body).map_err(failed)?;
+        if kind == "desired" {
+            let apps = body.get_mut("apps").and_then(Value::as_object_mut);
+            apps.into_iter().flat_map(|apps| apps.values_mut()).for_each(|app| env_names(Some(app)));
+        }
         let item = json!({ "revision": row.get::<_, i64>(3).map_err(failed)?, "body": body });
         let list = match kind.as_str() {
             "server" => &mut servers,

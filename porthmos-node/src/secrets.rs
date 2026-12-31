@@ -337,6 +337,12 @@ impl SecretReader {
     }
 }
 
+/// The newest version of a secret, on the Node's database; no value is read.
+pub(crate) fn newest(db: &Connection, reference: &str) -> rusqlite::Result<Option<u64>> {
+    let query = "SELECT MAX(version) FROM secret WHERE path = ?1";
+    db.query_row(query, [reference], |row| Ok(row.get::<_, Option<i64>>(0)?.map(|version| version as u64)))
+}
+
 /// The cause never repeats the text: a caller may have passed the value where the name belongs.
 fn check(reference: &str) -> Result<(), Error> {
     match SecretRef::parse(reference) {

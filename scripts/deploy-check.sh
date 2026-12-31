@@ -163,6 +163,34 @@ await 30 said '.approved.apps.web.running == "running" and (.approved.apps.web.d
 greeting() { docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $web | grep -qx "GREETING=$1"; }
 greeting one || fail "no environment"
 
+echo "== a secret variable reaches the app, and its value is nowhere else"
+# `secret <value>`
+secret() { printf %s "$1" | node secret set "$db" secret://blog/dev/token >/dev/null; }
+token() { docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $web | grep -qx "TOKEN=$1"; }
+secret hush-one
+app $hub/nginx:1.27-alpine 'one"\nTOKEN = "secret://blog/dev/token'
+planned
+said '.pending.warnings | any(contains("TOKEN is secret://blog/dev/token version "))'
+node control "$db" approve "$(pending)" >/dev/null
+await 300 said '.approved.state == "applied"'
+token hush-one || fail "no secret"
+# A new value of the same commit is a new plan, and runs only once approved.
+secret hush-two
+await 60 said '.pending.apps_changed.web != null'
+token hush-one || fail "replaced without approval"
+node control "$db" approve "$(pending)" >/dev/null
+await 300 said '.approved.state == "applied"'
+token hush-two || fail "not rotated"
+{
+    node control "$db" status
+    journalctl -b --no-pager
+    cat $audit /var/lib/porthmos-node/audit.jsonl "$db"*
+    docker inspect -f '{{json .Config.Labels}}' $web
+} >"$tmp/everything"
+grep -aq secret://blog/dev/token "$tmp/everything" || fail "nothing to search"
+! grep -aq hush- "$tmp/everything" || fail "a secret value is kept or shown"
+said '.approved.apps.web.app.env == ["GREETING", "TOKEN"]'
+
 echo "== a changed value replaces it; an image that does not stay up brings the old one back"
 app $hub/nginx:1.27-alpine two
 planned

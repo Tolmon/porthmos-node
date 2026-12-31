@@ -7,14 +7,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 
 use porthmos_audit::AuditLog;
 use porthmos_error::Error;
 use porthmos_module_repo::App;
-use porthmos_ops::Subject;
+use porthmos_ops::{Subject, SubjectKind};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -25,6 +25,7 @@ use crate::{
     bus::{Bus, Event},
     control::{self, Kind},
     deploy::{self, Reply, Request, Running},
+    secrets::{self, Secrets},
 };
 
 const EVERY: Duration = Duration::from_secs(2);
@@ -48,6 +49,9 @@ pub(super) enum Step {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Deployed {
     pub app: App,
+    /// The approved version of each variable that is a secret reference.
+    #[serde(default)]
+    pub secrets: BTreeMap<String, u64>,
     pub state: Step,
     pub error: Option<String>,
     /// Docker's word for it now, and the digest of the image it runs.
@@ -56,8 +60,8 @@ pub(super) struct Deployed {
 }
 
 impl Deployed {
-    pub fn new(app: App) -> Self {
-        Self { app, state: Step::Pending, error: None, running: None, digest: None }
+    pub fn new(app: App, secrets: BTreeMap<String, u64>) -> Self {
+        Self { app, secrets, state: Step::Pending, error: None, running: None, digest: None }
     }
 }
 
@@ -70,7 +74,7 @@ pub(super) struct Waiting {
 }
 
 enum Work {
-    Apply { environment: String, name: String, app: App },
+    Apply { environment: String, name: String, app: App, versions: BTreeMap<String, u64> },
     Remove { environment: String, name: String },
     Routes,
 }
@@ -106,7 +110,8 @@ fn next(db: &Connection, later: &BTreeSet<String>) -> Result<Option<Found>, Erro
         let work = if let Some(key) = first.map(|(key, _)| key).find(free) {
             Some(remove(key))
         } else if let Some((name, one)) = pending.next() {
-            Some(Work::Apply { environment: approved.environment.clone(), name: name.clone(), app: one.app.clone() })
+            let (environment, app, versions) = (approved.environment.clone(), one.app.clone(), one.secrets.clone());
+            Some(Work::Apply { environment, name: name.clone(), app, versions })
         } else if approved.waiting.is_some() {
             Some(Work::Routes)
         } else {
@@ -201,7 +206,10 @@ fn looked(db: &mut Connection, running: &[Running]) -> Result<Vec<Event>, Error>
                 continue;
             }
             let id = format!("{project}/{environment}/{name}");
-            match running.iter().find(|running| running.app == id && running.spec == deploy::spec(&one.app)) {
+            match running
+                .iter()
+                .find(|running| running.app == id && running.spec == deploy::spec(&one.app, &one.secrets))
+            {
                 Some(found) => (one.running, one.digest) = (Some(found.state.clone()), Some(found.digest.clone())),
                 None => {
                     (one.state, one.error, one.running) = (Step::Failed, Some("deploy.missing".into()), None);
@@ -227,6 +235,33 @@ fn deployed(db: &Connection) -> Result<bool, Error> {
     Ok(false)
 }
 
+/// The approved values of an app's secrets, each read through a reader that can read these and no other. The
+/// inner error is a code for the app, when what was approved can no longer be had.
+fn values(
+    store: &Arc<Secrets>, app: &App, versions: &BTreeMap<String, u64>,
+) -> Result<Result<deploy::Values, &'static str>, Error> {
+    let references: Vec<&str> = versions.keys().filter_map(|key| app.env.get(key)).map(String::as_str).collect();
+    let reader = store.reader(Subject::new(SubjectKind::System, "node/deploy"), &references)?;
+    let database = store.database();
+    let mut values = deploy::Values::new();
+    for (key, &version) in versions {
+        let Some(reference) = app.env.get(key) else { return Ok(Err("deploy.secret_changed")) };
+        let value = match reader.get(reference) {
+            Ok(value) => value,
+            Err(error) if error.code == "node.secret_not_found" => return Ok(Err("deploy.secret_changed")),
+            Err(error) => return Err(error),
+        };
+        // Asked after the read: versions only grow, so the one just read is the approved one.
+        let newest = secrets::newest(&database.lock().expect("no holder of the lock panics"), reference);
+        if newest.map_err(super::failed)? != Some(version) {
+            return Ok(Err("deploy.secret_changed"));
+        }
+        let Ok(value) = std::str::from_utf8(value.expose()) else { return Ok(Err("deploy.secret_invalid")) };
+        values.insert(key.clone(), deploy::Secret { version, value: value.to_owned() });
+    }
+    Ok(Ok(values))
+}
+
 /// What the loop remembers between two turns.
 #[derive(Default)]
 pub(super) struct Driver {
@@ -237,14 +272,15 @@ pub(super) struct Driver {
 impl Driver {
     /// Does one thing, asking the service at `socket`. `Ok(true)` when there may be more at once.
     pub(super) async fn turn(
-        &mut self, database: &Mutex<Connection>, log: &AuditLog, socket: &Path, send: &(dyn Fn(Event) + Send + Sync),
+        &mut self, store: &Arc<Secrets>, log: &AuditLog, socket: &Path, send: &(dyn Fn(Event) + Send + Sync),
     ) -> Result<bool, Failure> {
+        let database = store.database();
         let locked = || database.lock().expect("no holder of the lock panics");
         let found = next(&locked(), &self.later)?;
         let Some(Found { project, plan, work }) = found else { return Ok(false) };
         match work {
             Work::Routes => write_routes(&mut locked(), log, &project)?.into_iter().for_each(send),
-            Work::Apply { environment, name, app } => {
+            Work::Apply { environment, name, app, versions } => {
                 let mark = |state: &mut State, step, error: Option<String>| {
                     let apps = state.approved.as_mut().and_then(|approved| approved.apps.as_mut());
                     if let Some(one) = apps.and_then(|apps| apps.get_mut(&name)) {
@@ -252,8 +288,13 @@ impl Driver {
                     }
                 };
                 record(&mut locked(), &project, &plan, |state| mark(state, Step::Pulling, None))?;
-                let request = Request::Apply { project: project.clone(), environment, name: name.clone(), app };
-                let reply = deploy::ask(socket, &request).await;
+                let reply = match values(store, &app, &versions)? {
+                    Ok(secrets) => {
+                        let (project, name) = (project.clone(), name.clone());
+                        deploy::ask(socket, &Request::Apply { project, environment, name, app, secrets }).await
+                    }
+                    Err(code) => Ok(Reply::Error(code.into())),
+                };
                 let (step, error) = match reply {
                     Ok(Reply::Done(_)) => (Step::Applied, None),
                     Ok(Reply::Error(code)) if code != "deploy.docker_unavailable" => (Step::Failed, Some(code)),
@@ -293,7 +334,8 @@ impl Driver {
 }
 
 /// Runs for as long as the Node does.
-pub async fn run(database: Arc<Mutex<Connection>>, log: AuditLog, bus: Bus, socket: PathBuf) {
+pub async fn run(store: Arc<Secrets>, log: AuditLog, bus: Bus, socket: PathBuf) {
+    let database = store.database();
     let send = {
         let bus = bus.clone();
         // Nobody listening is not a failure.
@@ -302,7 +344,7 @@ pub async fn run(database: Arc<Mutex<Connection>>, log: AuditLog, bus: Bus, sock
     let mut driver = Driver::default();
     let mut look = Instant::now();
     loop {
-        match driver.turn(&database, &log, &socket, &send).await {
+        match driver.turn(&store, &log, &socket, &send).await {
             Ok(true) => continue,
             Ok(false) => sleep(EVERY).await,
             Err(Failure::Away) => sleep(AGAIN).await,

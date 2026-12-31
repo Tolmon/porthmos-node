@@ -321,7 +321,7 @@ fn read_host(checkout: &Path, environment: &str, host: &str) -> Result<ForHost, 
     if apps.len() > MAX_APPS || serde_json::to_vec(&apps).map_or(true, |text| text.len() > MAX_APPS_BYTES) {
         return Err("repo.too_large");
     }
-    let secret = apps.iter().filter(|(_, app)| app.is_none()).map(|(name, _)| format!("app/{name} secrets"));
+    let secret = apps.iter().filter(|(_, app)| app.is_none()).map(|(name, _)| format!("app/{name} secret files"));
     let blueprints = environment.blueprints.iter().filter(|(_, blueprint)| here(&blueprint.hosts));
     let mut not_applied: Vec<String> = secret.chain(blueprints.map(|(name, _)| format!("blueprint/{name}"))).collect();
     if not_applied.len() > MAX_NOT_APPLIED {
@@ -332,17 +332,18 @@ fn read_host(checkout: &Path, environment: &str, host: &str) -> Result<ForHost, 
     Ok(ForHost { routes, apps, not_applied })
 }
 
-/// The app as it is deployed, or `None` when it needs a secret.
+/// The app as it is deployed, or `None` when it needs secret files. A secret variable stays a reference: the
+/// module never has its value.
 fn deployable(app: &porthmos_manifest::App) -> Option<App> {
     if !app.files.is_empty() {
         return None;
     }
     let env = app.env.iter().map(|(name, value)| match value {
-        EnvValue::Plain(plain) => Some((name.clone(), plain.plain.clone())),
-        EnvValue::Text(text) => (!text.starts_with("secret://")).then(|| (name.clone(), text.clone())),
+        EnvValue::Plain(plain) => (name.clone(), plain.plain.clone()),
+        EnvValue::Text(text) => (name.clone(), text.clone()),
     });
     let ports = app.ports.iter().map(|port| Port { host: port.host, container: port.container });
-    Some(App { image: app.image.clone(), ports: ports.collect(), env: env.collect::<Option<_>>()? })
+    Some(App { image: app.image.clone(), ports: ports.collect(), env: env.collect() })
 }
 
 /// The longest a failed poll waits, in seconds, unless `every` is longer.
