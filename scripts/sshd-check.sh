@@ -25,13 +25,15 @@ useradd --no-create-home --password '*' --shell /bin/sh $outsider
 chmod 755 "$tmp" # sshd reads authorized_keys as the user logging in
 for key in host user ca certified; do ssh-keygen -q -t ed25519 -N '' -f "$tmp/$key"; done
 cp "$tmp/user.pub" "$tmp/authorized_keys"
-chmod 644 "$tmp/authorized_keys"
+echo porthmos-role:operator >"$tmp/principals" # as Porthmos's certificates name a role, not the account
+chmod 644 "$tmp/authorized_keys" "$tmp/principals"
 echo "[127.0.0.1]:2222 $(cat "$tmp/host.pub")" >"$tmp/known_hosts"
 
 mkdir -p /run/sshd
 "$(command -v sshd || echo /usr/sbin/sshd)" -D -e -h "$tmp/host" \
     -o ListenAddress=127.0.0.1 -o Port=2222 -o PidFile=none -o StrictModes=no \
     -o AuthorizedKeysFile="$tmp/authorized_keys" -o TrustedUserCAKeys="$tmp/ca.pub" \
+    -o AuthorizedPrincipalsFile="$tmp/principals" \
     2>"$tmp/sshd.log" &
 sshd_pid=$!
 sleep 1
@@ -89,7 +91,7 @@ echo "== plain SSH still works"
 
 echo "== a certificate needs permit-port-forwarding to reach the Node"
 # Its key is not in authorized_keys, so only the certificate lets it in. ssh picks up <key>-cert.pub.
-sign() { ssh-keygen -q -s "$tmp/ca" -I check -n $owner -V +5m "$@" "$tmp/certified.pub"; }
+sign() { ssh-keygen -q -s "$tmp/ca" -I check -n porthmos-role:operator -V +5m "$@" "$tmp/certified.pub"; }
 sign
 through $owner certified $owner || fail "a certificate that may forward did not reach the Node"
 sign -O no-port-forwarding
@@ -99,5 +101,13 @@ grep -q 'open failed' <<<"$out" || fail "that certificate failed for another rea
 out=$(over_bridge $owner certified $owner) || fail "that certificate did not reach the Node through the bridge"
 grep -q '"type":"hello"' <<<"$out" || fail "no Hello through the bridge: $out"
 if grep -q '"type":"refused"' <<<"$out"; then fail "the certificate's account was refused: $out"; fi
+
+echo "== a certificate is accepted until it expires"
+sign -V +20s
+through $owner certified $owner || fail "a certificate in its lifetime did not reach the Node"
+sleep 25
+if out=$(over_bridge $owner certified $owner 2>&1); then fail "an expired certificate reached the Node"; fi
+grep -q 'Permission denied' <<<"$out" || fail "the expired certificate failed for another reason: $out"
+grep -q 'Certificate invalid: expired' "$tmp/sshd.log" || fail "sshd did not refuse it as expired"
 
 echo "OK"
