@@ -43,7 +43,7 @@ fn strip_escapes(text: &str) -> String {
 }
 
 /// At most `max` bytes of `text`, cut between characters.
-fn cut(text: &str, max: usize) -> &str {
+pub(crate) fn cut(text: &str, max: usize) -> &str {
     let mut end = max.min(text.len());
     while !text.is_char_boundary(end) {
         end -= 1;
@@ -52,7 +52,7 @@ fn cut(text: &str, max: usize) -> &str {
 }
 
 /// The text as it may be sent: redacted, on one line, with no control character but the tab.
-fn clean(raw: &str) -> String {
+pub(crate) fn clean(raw: &str) -> String {
     let mut raw = strip_escapes(cut(raw, MAX_RAW_BYTES));
     // Before the line breaks go: a block of several lines is told by them.
     raw = REDACTOR.text(raw.trim_end_matches(['\n', '\r'])).text;

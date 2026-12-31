@@ -3,7 +3,7 @@
 use std::{process::ExitCode, time::Duration};
 
 use porthmos_api::logs::{decode, encode};
-use porthmos_module_logs::{Config, Containers, Places, answer};
+use porthmos_module_logs::{Config, Containers, Places, answer, watch_certificates};
 use porthmos_node::{
     bus::{self, Told},
     helper, module,
@@ -20,11 +20,19 @@ fn main() -> ExitCode {
         let mut containers = Helper { client, lost: false };
         let (places, mut config) = (Places::default(), Config::default());
         let mut told = bus::told();
+        // Here because this module already reads the journal; it needs no permission more for it.
+        let certificates = watch_certificates(&places.journalctl, |about| {
+            if let Err(error) = bus::publish("certificate.failed", about) {
+                tracing::warn!("cannot publish: {error}");
+            }
+        });
+        tokio::pin!(certificates);
         loop {
             let told = tokio::select! {
                 told = told.recv() => told,
                 // As after a restart of the helper: start again now, not at the next search.
                 () = containers.closed() => return Err("the helper is lost"),
+                () = &mut certificates => continue,
             };
             let Some(told) = told else { break };
             match told {

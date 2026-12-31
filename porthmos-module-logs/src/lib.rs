@@ -5,7 +5,10 @@
 //! size and time, a line is stripped of what could drive a terminal and of the secrets the patterns see, and
 //! the text searched for is looked for only in what is left, so that a search cannot be used to guess at what
 //! was removed.
+//!
+//! It also follows Caddy's journal for the certificates Caddy could not get or renew (`watch_certificates`).
 
+mod certificates;
 mod file;
 mod journal;
 mod line;
@@ -18,6 +21,7 @@ use tokio::time::Instant;
 
 use crate::line::Page;
 
+pub use certificates::watch as watch_certificates;
 pub use file::{Listed, MAX_FILES, ROOT};
 
 /// How long one question is worked on. Well within the Node's connection.
