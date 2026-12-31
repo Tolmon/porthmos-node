@@ -259,3 +259,13 @@ async fn a_cursor_into_the_middle_of_a_line_shows_no_piece_of_it() {
         assert_eq!(texts, ["2026-12-31T10:00:00Z older"], "{at}");
     }
 }
+
+#[tokio::test]
+async fn a_containers_cursor_does_not_reach_past_the_time_asked_about() {
+    let lines = vec!["2026-12-31T10:00:00Z inside".into(), "2026-12-31T12:00:00Z later".into()];
+    let mut docker = Docker { lines, asked: Vec::new() };
+    let asked = question(Source::Container { name: "web".into() }, "", Some(u64::MAX.to_string()));
+    let page = answer(&asked, &Config::default(), &Places::default(), &mut docker).await.unwrap();
+    let Message::LogsPage { lines, .. } = page else { panic!() };
+    assert_eq!(lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(), ["inside"]);
+}

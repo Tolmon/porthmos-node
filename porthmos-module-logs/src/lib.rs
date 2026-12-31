@@ -89,9 +89,11 @@ async fn container(
     page: &mut Page, containers: &mut impl Containers, name: &str, cursor: Option<&str>,
 ) -> Result<Option<String>, &'static str> {
     let since = page.from.saturating_mul(1_000_000);
+    let newest = page.to.saturating_mul(1_000_000).saturating_add(999_999);
+    // A cursor is the client's word: it does not reach past the time asked about, which is what is audited.
     let until = match cursor {
-        Some(cursor) => cursor.parse().map_err(|_| "logs.bad_cursor")?,
-        None => page.to.saturating_mul(1_000_000).saturating_add(999_999),
+        Some(cursor) => cursor.parse::<u64>().map_err(|_| "logs.bad_cursor")?.min(newest),
+        None => newest,
     };
     if until < since {
         return Ok(None);
