@@ -84,7 +84,7 @@ for name in web port cert; do await 20 stands "$name" passing; done
 
 echo "== a certificate that ends soon and a link-local address fail, the silenced one telling nothing"
 await 60 heard check.failed soon
-why soon | grep -q 'ends in [34] days' || fail "soon: $(why soon)"
+grep -q 'ends in [34] days' <<<"$(why soon)" || fail "soon: $(why soon)"
 await 20 stands metadata failing
 [ "$(why metadata)" = "no address it may be sent to" ] || fail "metadata: $(why metadata)"
 
@@ -165,7 +165,7 @@ check low <<<'{"type":"memory","above":1,"group":"load","interval":10}'
 check cpu <<<'{"type":"cpu","above":50,"group":"load","interval":10}'
 for name in disk disks memory cpu; do await 40 stands "$name" passing; done
 await 40 heard check.failed load
-why low | grep -q 'memory at [0-9]*%, above 1%' || fail "low: $(why low)"
+grep -q 'memory at [0-9]*%, above 1%' <<<"$(why low)" || fail "low: $(why low)"
 # Until there is no room left, which dd reports as a failure.
 dd if=/dev/zero of="$mounted/full" bs=1M status=none 2>/dev/null || true
 busy=()
@@ -175,7 +175,7 @@ for _ in $(seq "$(nproc)"); do
 done
 pids+=("${busy[@]}")
 await 60 heard check.failed disk
-why disk | grep -q "disk $mounted at [0-9]*%, above 80%" || fail "disk: $(why disk)"
+grep -q "disk $mounted at [0-9]*%, above 80%" <<<"$(why disk)" || fail "disk: $(why disk)"
 await 60 stands cpu failing
 [ "$(told check.failed load)" = 1 ] || fail "the group was told $(told check.failed load) times"
 rm "$mounted/full"
@@ -207,7 +207,7 @@ for name in journal file hushed; do await 40 stands "$name" passing; done
 printf '%s\n' "$mark-file $rest" "$mark-file $rest" >>"$log"
 sleep 15
 stands file passing || fail "two lines are not above 2: $(why file)"
-said() { why "$1" | grep -qx "$2"; }
+said() { grep -qx "$2" <<<"$(why "$1")"; }
 printf '%s\n' "$mark-file $rest" "$mark-file $rest" "$mark-file $rest" >>"$log"
 await 30 said file '3 matching lines, above 2'
 logger -t checks-check "$mark-journal $rest"
@@ -219,16 +219,15 @@ sleep 3
 [ "$(told check.failed hushed)" = 0 ] || fail "a silenced log check told"
 await 60 heard check.recovered lines
 grep -rq "$rest" "$got" /var/lib/porthmos-node /var/lib/porthmos-modules && fail "a matched line was kept"
-journalctl -u porthmos-node -u "$unit" -u porthmos-module-logs -u porthmos-module-notify --no-pager |
-    grep -q "$rest" && fail "a matched line is in our journal"
-report | grep -q "$rest" && fail "a matched line is in the report"
+grep -q "$rest" <<<"$(journalctl -u porthmos-node -u "$unit" -u porthmos-module-logs -u porthmos-module-notify --no-pager)" && fail "a matched line is in our journal"
+grep -q "$rest" <<<"$(report)" && fail "a matched line is in the report"
 for name in journal file hushed; do node control "$db" remove check "$name" >/dev/null; done
 node control "$db" remove logs checked >/dev/null
 rm "$log"
 
 echo "== the module listens on nothing, is confined and cannot dump its memory"
 pid=$(systemctl show -p MainPID --value "$unit")
-if ss -Hltunp | grep -q porthmos-module; then fail "a module listens"; fi
+if grep -q porthmos-module <<<"$(ss -Hltunp)"; then fail "a module listens"; fi
 grep -q '^CapEff:[[:space:]]*0*$' "/proc/$pid/status" || fail "has capabilities"
 grep -q '^Seccomp:[[:space:]]*2' "/proc/$pid/status" || fail "no seccomp"
 [ "$(systemctl show -p LimitCORE --value "$unit")" = 0 ] || fail "core dumps"

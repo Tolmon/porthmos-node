@@ -103,7 +103,7 @@ for path in /s3cret-discord /s3cret-slack "/bot$bot/sendMessage"; do
     await 5 has ".path == \"$path\" and (.body | contains(\"notify.test\"))"
 done
 if has '.clear_login'; then fail "a password went out before TLS"; fi
-sent() { events | grep -qx "notify.sent $1"; }
+sent() { grep -qx "notify.sent $1" <<<"$(events)"; }
 for name in phone hook discord slack telegram mail587 mail465; do await 10 sent "$name"; done
 
 echo "== a module that stops is told of"
@@ -114,7 +114,7 @@ await 5 has ".path == \"/$hook\" and $stopped"
 await 5 has ".to == \"mail\" and $stopped" 2
 
 echo "== the channels that cannot be reached are said to have failed, after their tries"
-failed() { events | grep -qx "notify.failed $1"; }
+failed() { grep -qx "notify.failed $1" <<<"$(events)"; }
 await 90 failed dead
 await 90 failed silent
 if failed phone; then fail "phone failed"; fi
@@ -142,7 +142,7 @@ for user in ow-lost ow-owner porthmos; do
 done
 if porthmos-node recover-owner ow-nobody; then fail "an account that is not there was recovered"; fi
 if porthmos-node recovery-record "$db" ow-lost ok; then fail "root wrote into the Node's files"; fi
-if id -nG ow-lost | grep -qw porthmos-owner; then fail "a refusal added a group"; fi
+if grep -qw porthmos-owner <<<"$(id -nG ow-lost)"; then fail "a refusal added a group"; fi
 porthmos-node recover-owner ow-lost
 [ "$(id -nG ow-lost | tr ' ' '\n' | sort | xargs)" = "ow-lost porthmos porthmos-owner users" ] ||
     fail "groups: $(id -nG ow-lost)"
@@ -175,7 +175,7 @@ listening=$!
 trap 'kill $serving $listening; ip link del check0' EXIT
 sleep 1
 channel metadata <<<'{"type":"webhook","url":"https://169.254.77.1:9200/"}'
-refused() { journalctl -u "$unit" --no-pager | grep -q "channel metadata: no address it may be sent to"; }
+refused() { grep -q "channel metadata: no address it may be sent to" <<<"$(journalctl -u "$unit" --no-pager)"; }
 await 15 refused
 pid=$(systemctl show -p MainPID --value "$unit")
 cgroup=/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")
@@ -200,7 +200,7 @@ for target in tcp:169.254.77.1 tcp:::ffff:169.254.77.1 tcp:fe80::77%check0 udp:1
 done
 
 echo "== the module listens on nothing, shares no capability and cannot dump its memory"
-if ss -Hltunp | grep -q porthmos-module; then fail "a module listens"; fi
+if grep -q porthmos-module <<<"$(ss -Hltunp)"; then fail "a module listens"; fi
 grep -q '^CapEff:[[:space:]]*0*$' "/proc/$pid/status" || fail "has capabilities"
 grep -q '^Seccomp:[[:space:]]*2' "/proc/$pid/status" || fail "no seccomp"
 [ "$(systemctl show -p LimitCORE --value "$unit")" = 0 ] || fail "core dumps"

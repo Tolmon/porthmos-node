@@ -93,13 +93,13 @@ grep -q '"node.logs_search"' /var/lib/porthmos-node/audit.jsonl || fail "not aud
 grep -q 'container/chatty' /var/lib/porthmos-node/audit.jsonl || fail "the source is not audited"
 grep -q '"helper.log_read"' /var/lib/porthmos-helper/audit.jsonl || fail "the helper did not audit"
 grep -q "$mark" /var/lib/porthmos-node/audit.jsonl /var/lib/porthmos-helper/audit.jsonl && fail "in an audit log"
-journalctl -u porthmos-node -u "$unit" -u porthmos-helper --no-pager | grep -q "$mark" && fail "in a journal"
+grep -q "$mark" <<<"$(journalctl -u porthmos-node -u "$unit" -u porthmos-helper --no-pager)" && fail "in a journal"
 
 echo "== held to its unit, with nothing killed"
 pid=$(systemctl show -p MainPID --value "$unit")
 [ "$(readlink "/proc/$pid/ns/net")" != "$(readlink /proc/1/ns/net)" ] || fail "shares the network"
 grep -q '^Seccomp:[[:space:]]*2' "/proc/$pid/status" || fail "no seccomp"
-journalctl -k --no-pager | grep -m3 type=1326 && fail "seccomp killed something"
+grep -m3 type=1326 <<<"$(journalctl -k --no-pager)" && fail "seccomp killed something"
 systemctl show -p User -p MemoryPeak "$unit"
 
 node control "$db" remove logs check >/dev/null

@@ -59,17 +59,16 @@ out=$(setpriv --reuid=pr-orphan --regid=porthmos --clear-groups python3 -c "$cli
 grep -q node.no_role <<<"$out" || fail "an owner outside porthmos was not refused: $out"
 
 echo "== a viewer reads and cannot write"
-ask pr-viewer "$read_state" | grep -q '"type":"control_page"' || fail "the viewer cannot read"
-ask pr-viewer "$(set_item "$run-v")" | grep -q node.needs_operator || fail "the viewer was not refused a write"
+grep -q '"type":"control_page"' <<<"$(ask pr-viewer "$read_state")" || fail "the viewer cannot read"
+grep -q node.needs_operator <<<"$(ask pr-viewer "$(set_item "$run-v")")" || fail "the viewer was not refused a write"
 
 echo "== an operator and an owner write"
-ask pr-operator "$(set_item "$run-o")" | grep -q '"type":"changed"' || fail "the operator cannot write"
-ask pr-operator "$(set_item "$run-o")" | grep -q node.operation_repeated || fail "a repeated write was not refused"
-ask pr-owner "$(set_item "$run-w")" | grep -q '"type":"changed"' || fail "the owner cannot write"
-ask pr-operator "{\"type\":\"queue_task\",\"subject\":SUBJECT,\"operation_id\":\"$run-q\",\"epoch\":0,\"operation\":\"control.summary\"}" |
-    grep -q '"type":"task_queued"' || fail "the operator cannot queue"
+grep -q '"type":"changed"' <<<"$(ask pr-operator "$(set_item "$run-o")")" || fail "the operator cannot write"
+grep -q node.operation_repeated <<<"$(ask pr-operator "$(set_item "$run-o")")" || fail "a repeated write was not refused"
+grep -q '"type":"changed"' <<<"$(ask pr-owner "$(set_item "$run-w")")" || fail "the owner cannot write"
+grep -q '"type":"task_queued"' <<<"$(ask pr-operator "{\"type\":\"queue_task\",\"subject\":SUBJECT,\"operation_id\":\"$run-q\",\"epoch\":0,\"operation\":\"control.summary\"}")" || fail "the operator cannot queue"
 sleep 3
-ask pr-viewer '{"type":"tasks","subject":SUBJECT}' | grep -q '"queued_by":"user:pr-operator","queued_at":[0-9]*,"state":"done"' ||
+grep -q '"queued_by":"user:pr-operator","queued_at":[0-9]*,"state":"done"' <<<"$(ask pr-viewer '{"type":"tasks","subject":SUBJECT}')" ||
     fail "the queued task did not run"
 
 echo "== only an owner sets, lists and deletes secrets, and the value shows nowhere"
@@ -164,7 +163,7 @@ expect pr-keeper '"type":"secret_deleted"' "$(secret delete "$run-s7")"
 expect pr-keeper node.secret_not_found "$(secret delete "$run-s8")"
 ! grep -q "$value" <<<"$answers" || fail "an answer holds the value"
 ! grep -rqa "$value" /var/lib/porthmos-node || fail "the value is on disk or in the audit log"
-! journalctl --since "$since" --no-pager | grep -q "$value" || fail "the value is in the journal"
+! grep -q "$value" <<<"$(journalctl --since "$since" --no-pager)" || fail "the value is in the journal"
 python3 - $log <<'END' || fail "the log does not name the secret writes"
 import json, sys
 seen = {(r["action"], r["outcome"], r["payload"].get("subject"), r["payload"].get("role"))
@@ -177,7 +176,7 @@ END
 
 echo "== a removal takes effect at the next connection, from a session that still has the group"
 gpasswd -a pr-removed porthmos-operator >/dev/null
-ask pr-removed "$(set_item "$run-r1")" | grep -q '"type":"changed"' || fail "the new operator cannot write"
+grep -q '"type":"changed"' <<<"$(ask pr-removed "$(set_item "$run-r1")")" || fail "the new operator cannot write"
 gpasswd -d pr-removed porthmos-operator >/dev/null
 out=$(setpriv --reuid=pr-removed --regid=porthmos --groups porthmos-operator python3 -c "$client" $node pr-removed "$(set_item "$run-r2")")
 grep -q node.needs_operator <<<"$out" || fail "a removed operator still writes: $out"
@@ -208,6 +207,6 @@ done
 grep -q node.write_limit <<<"$out" || fail "not refused for the limit: $out"
 # pr-owner wrote once above.
 [ $accepted = 59 ] || fail "$accepted writes accepted after the first"
-ask pr-operator "$(set_item "$run-after")" | grep -q '"type":"changed"' || fail "one user's limit stopped another"
+grep -q '"type":"changed"' <<<"$(ask pr-operator "$(set_item "$run-after")")" || fail "one user's limit stopped another"
 
 echo "OK"
