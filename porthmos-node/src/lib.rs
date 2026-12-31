@@ -318,11 +318,10 @@ async fn converse(
     peer: &mut Option<Peer>, pending: &mut Option<Pending>,
 ) -> Result<(), Error> {
     let uid = stream.get_ref().peer_cred().map_err(io_error)?.uid();
-    // shortcut: NSS blocks the runtime. A thread for it would put a guard page inside the Node's memory, which
-    // `scripts/roles-check.sh` then cannot read to the end.
-    let user = User::from_uid(Uid::from_raw(uid)).ok().flatten().ok_or_else(|| Error::new("node.unknown_peer"))?;
+    let user = gate.look_up(move || User::from_uid(Uid::from_raw(uid))).await?.ok().flatten();
+    let user = user.ok_or_else(|| Error::new("node.unknown_peer"))?;
     let peer = peer.insert(Peer { user: user.name.clone(), role: None });
-    peer.role = gate.role(&user)?;
+    peer.role = gate.role(user).await?;
 
     let theirs = match read(stream).await? {
         Some(Incoming::Node(Message::Hello(theirs))) => theirs,

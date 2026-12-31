@@ -317,14 +317,21 @@ async fn one_user_cannot_hold_every_connection() {
     let closed = tokio::time::timeout(Duration::from_secs(2), over.read_to_end(&mut reply)).await;
     assert!(closed.is_ok() && reply.is_empty());
 
-    // A closed one gives its place back.
+    // A closed one gives its place back, once the Node has seen it go: well before the others reach the limit.
     drop(held.pop());
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let mut again = UnixStream::connect(&path).await.unwrap();
-    again.write_all(b"junk\n").await.unwrap();
-    let mut reply = Vec::new();
-    again.read_to_end(&mut reply).await.unwrap();
-    assert!(!reply.is_empty());
+    let answered = async {
+        loop {
+            let mut again = UnixStream::connect(&path).await.unwrap();
+            let mut reply = Vec::new();
+            // Still over the cap: closed unanswered, perhaps with a reset.
+            let sent = again.write_all(b"junk\n").await.is_ok() && again.read_to_end(&mut reply).await.is_ok();
+            if sent && !reply.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), answered).await.expect("the place was not given back");
 }
 
 const REF: &str = "secret://shop/prod/db-password";
