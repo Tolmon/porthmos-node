@@ -1,9 +1,10 @@
-//! What the Node does for the checks module: passes it the `check` entries.
+//! What the Node does for the checks module: passes it the `check` entries and the server's figures.
 
 use std::{sync::Arc, time::Duration};
 
+use porthmos_api::discovery;
 use porthmos_error::Error;
-use porthmos_module_checks::{Check, Config, Named};
+use porthmos_module_checks::{Check, Config, Figures, Named};
 use rusqlite::Connection;
 use tokio::time::sleep;
 
@@ -31,6 +32,20 @@ pub async fn run(secrets: Arc<Secrets>, bus: Bus) {
         if told.as_ref() != Some(&now) && bus.tell(CHECKS, bus::CONFIG, &now.1) {
             told = Some(now);
         }
+    }
+}
+
+/// Passes on what the checks judge of a discovery report, and nothing else of it: the module has the network.
+pub(crate) fn figures(bus: &Bus, report: &[u8]) {
+    if bus.connection(CHECKS).is_none() {
+        return;
+    }
+    // One that cannot be read is logged where it is asked for.
+    let Ok(report) = discovery::decode_report(report) else { return };
+    let cpu_percent = report.cpu.and_then(|cpu| cpu.percent);
+    let figures = Figures { cpu_percent, memory: report.memory, disks: report.disks };
+    if let Ok(line) = serde_json::to_vec(&figures) {
+        bus.tell(CHECKS, bus::REPORT, &line);
     }
 }
 

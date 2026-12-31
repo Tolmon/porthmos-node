@@ -8,7 +8,10 @@ use porthmos_node::{
     bus::{self, Told},
     module::{self, Access},
 };
-use tokio::sync::mpsc;
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
 
 struct Stdout;
 
@@ -30,22 +33,29 @@ fn main() -> ExitCode {
     porthmos_log::init("info");
     let done = module::run(Access::Outbound, async {
         let (config, configs) = mpsc::channel(1);
+        let (figures, readings) = watch::channel(None);
         let mut told = bus::told();
         let listen = async move {
             while let Some(told) = told.recv().await {
-                if let Told::Config(bytes) = told {
-                    match serde_json::from_slice(&bytes) {
+                match told {
+                    Told::Config(bytes) => match serde_json::from_slice(&bytes) {
                         Ok(read) => drop(config.send(read).await),
                         // Not serde's words, which can repeat an address.
                         Err(_) => tracing::warn!("the checks cannot be read"),
-                    }
+                    },
+                    Told::Report(bytes) => match serde_json::from_slice(&bytes) {
+                        Ok(read) => drop(figures.send_replace(Some((Instant::now(), read)))),
+                        Err(_) => tracing::warn!("the server's figures cannot be read"),
+                    },
+                    _ => {}
                 }
             }
             // The Node is gone; the next beat ends the process.
             std::future::pending::<()>().await
         };
         // Its folder, where `run` has put us.
-        let checks = porthmos_module_checks::run(configs, PathBuf::from("."), PathBuf::from(AUTHORITIES), Stdout);
+        let checks =
+            porthmos_module_checks::run(configs, readings, PathBuf::from("."), PathBuf::from(AUTHORITIES), Stdout);
         tokio::join!(listen, checks);
     });
     match done {

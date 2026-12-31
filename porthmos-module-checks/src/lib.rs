@@ -1,6 +1,7 @@
-//! Runs the HTTP, TCP and certificate checks the server's owner configured.
+//! Runs the HTTP, TCP, certificate, CPU, memory and disk checks the server's owner configured.
 //!
-//! The Node passes it the `check` entries (`Config`). It connects only to what they name, announces
+//! The Node passes it the `check` entries (`Config`) and the server's figures (`Figures`). It connects only to
+//! what the entries name, announces
 //! `check.failed` and `check.recovered` of a group (see `state`), and hands the Node how each check stands.
 //! A server cannot tell of its own death: a second one checking it can.
 
@@ -12,18 +13,24 @@ use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
 
 use porthmos_api::checks::{MAX_CHECKS, MAX_REPORT_BYTES};
 use tokio::{
-    sync::{Semaphore, mpsc},
+    sync::{Semaphore, mpsc, watch},
     task::JoinHandle,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 
-pub use check::{Check, Config, Kind, Named};
+pub use check::{Check, Config, Figures, Kind, Named};
 use state::State;
 
 /// The most tries at once. A name is looked up on a thread of its own, and the unit allows 32 tasks.
 const AT_ONCE: usize = 16;
 /// How often a silence is seen to have ended.
 const LOOK: Duration = Duration::from_secs(1);
+
+/// Older figures say nothing about the server now. Discovery reads every few seconds.
+const STALE: Duration = Duration::from_secs(60);
+
+/// The newest figures and when they came.
+pub type Readings = watch::Receiver<Option<(Instant, Figures)>>;
 
 /// What the module says to the Node.
 pub trait Node {
@@ -34,7 +41,9 @@ pub trait Node {
 }
 
 /// Runs the checks of the newest `Config` for as long as `configs` is open. `folder` is the module's own.
-pub async fn run(mut configs: mpsc::Receiver<Config>, folder: PathBuf, authorities: PathBuf, node: impl Node) {
+pub async fn run(
+    mut configs: mpsc::Receiver<Config>, readings: Readings, folder: PathBuf, authorities: PathBuf, node: impl Node,
+) {
     let kept = folder.join("state.json");
     let mut state: State = fs::read(&kept).ok().and_then(|kept| serde_json::from_slice(&kept).ok()).unwrap_or_default();
     let (tried, mut outcomes) = mpsc::channel(MAX_CHECKS);
@@ -62,7 +71,8 @@ pub async fn run(mut configs: mpsc::Receiver<Config>, folder: PathBuf, authoriti
                                 task.abort();
                             }
                             let (name, check) = (name.clone(), check.clone());
-                            tokio::spawn(every(name, check, authorities.clone(), slots.clone(), tried.clone()))
+                            let (readings, tried) = (readings.clone(), tried.clone());
+                            tokio::spawn(every(name, check, readings, authorities.clone(), slots.clone(), tried))
                         }
                     };
                     running.insert(name.clone(), (check.clone(), task));
@@ -71,12 +81,14 @@ pub async fn run(mut configs: mpsc::Receiver<Config>, folder: PathBuf, authoriti
             }
             Some((name, check, outcome)) = outcomes.recv() => {
                 // One of a target that has just been changed says nothing about the new one.
-                let same = |was: &Check| (was.kind, &was.target, was.status) == (check.kind, &check.target, check.status);
-                if running.get(&name).is_some_and(|(was, _)| same(was)) {
+                let tries = |of: &Check| (of.kind, of.target.clone(), of.status, of.above);
+                if running.get(&name).is_some_and(|(was, _)| tries(was) == tries(&check)) {
                     if let Err(why) = &outcome {
                         tracing::info!("check {name}: {why}");
                     }
-                    state.tried(&name, outcome, now());
+                    // A figure near its limit crosses it back and forth: it recovers as slowly as it fails.
+                    let again = if check.kind.metric() { state::MISSES } else { 1 };
+                    state.tried(&name, again, outcome, now());
                 }
             }
             () = sleep(LOOK) => {}
@@ -114,11 +126,23 @@ pub async fn run(mut configs: mpsc::Receiver<Config>, folder: PathBuf, authoriti
 
 /// Tries `check` for ever.
 async fn every(
-    name: String, check: Check, authorities: PathBuf, slots: Arc<Semaphore>,
+    name: String, check: Check, readings: Readings, authorities: PathBuf, slots: Arc<Semaphore>,
     tried: mpsc::Sender<(String, Check, Result<(), String>)>,
 ) {
     loop {
-        let outcome = {
+        let outcome = if check.kind.metric() {
+            let judged = readings
+                .borrow()
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < STALE)
+                .and_then(|(_, figures)| figures.judge(&check));
+            // Without a figure there is nothing to tell: look again soon rather than an interval later.
+            let Some(outcome) = judged else {
+                sleep(LOOK).await;
+                continue;
+            };
+            outcome
+        } else {
             let _slot = slots.acquire().await;
             let limit = Duration::from_secs(check.timeout());
             timeout(limit, probe::probe(&check, &authorities)).await.unwrap_or_else(|_| Err("took too long".into()))
@@ -160,6 +184,34 @@ mod tests {
         timeout(Duration::from_secs(10), found).await.unwrap_or_else(|_| panic!("never: {part}"));
     }
 
+    /// A figure not yet read, or too old, is neither a miss nor a success.
+    #[tokio::test(start_paused = true)]
+    async fn a_figure_is_judged_only_while_it_is_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, configs) = mpsc::channel(1);
+        let (figures, readings) = watch::channel(None);
+        let (said, mut heard) = mpsc::unbounded_channel();
+        let module = run(configs, readings, dir.path().into(), porthmos_net::AUTHORITIES.into(), Heard(said));
+        let test = async {
+            let check = serde_json::from_str(r#"{"type":"cpu","interval":10}"#).unwrap();
+            config.send(Config { checks: vec![Named { name: "busy".into(), check }] }).await.ok().unwrap();
+            sleep(Duration::from_secs(60)).await;
+            let busy = || Some((Instant::now(), Figures { cpu_percent: Some(99.0), ..Figures::default() }));
+            figures.send(busy()).unwrap();
+            sleep(Duration::from_secs(5)).await;
+            // Discovery goes quiet: the one reading is used while fresh, and then no more.
+            sleep(Duration::from_secs(300)).await;
+            drop(config);
+        };
+        tokio::join!(module, test);
+        let mut all = Vec::new();
+        while let Ok(said) = heard.try_recv() {
+            all.push(said);
+        }
+        assert_eq!(all.iter().filter(|said| *said == "check.failed busy").count(), 1, "{all:?}");
+        assert!(all.iter().any(|said| said.contains("CPU at 99%, above 90%")), "{all:?}");
+    }
+
     /// The whole module against a server on loopback. A redirect to a 200 is a status like any other.
     #[tokio::test]
     async fn a_check_runs_and_its_report_names_the_status_it_got() {
@@ -180,7 +232,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (config, configs) = mpsc::channel(1);
         let (said, mut heard) = mpsc::unbounded_channel();
-        let module = run(configs, dir.path().into(), porthmos_net::AUTHORITIES.into(), Heard(said));
+        let (_figures, readings) = watch::channel(None);
+        let module = run(configs, readings, dir.path().into(), porthmos_net::AUTHORITIES.into(), Heard(said));
         let test = async {
             config.send(Config { checks: vec![named("moved", "old"), named("up", "up")] }).await.ok().unwrap();
             until(&mut heard, r#""why":"HTTP status 302""#).await;

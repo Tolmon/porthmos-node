@@ -142,7 +142,7 @@ if [ "$expect" = supported ]; then
     echo "== notifications reach ntfy, a webhook and email, and no secret is written down"
     guest 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq jq openssl'
     guest 'sudo ./notify-check.sh'
-    echo "== HTTP, TCP and certificate checks run, group their failures and can be silenced"
+    echo "== HTTP, TCP, certificate, CPU, memory and disk checks run, group their failures and can be silenced"
     guest 'sudo ./checks-check.sh'
     echo "== a private manifest repository is read over SSH, and its deploy key is written nowhere"
     # The image's own sshd is what the repository is served by, on a port of its own.
