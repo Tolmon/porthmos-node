@@ -2,7 +2,7 @@
 //! `scripts/deploy-check.sh` does it again with a real one.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -24,6 +24,10 @@ struct Host {
     /// Every request that changes something.
     asked: Vec<String>,
     created: Vec<Value>,
+    /// Each image's id and its tags.
+    images: BTreeMap<String, BTreeSet<String>>,
+    /// Docker's logging driver; `json-file` if empty.
+    driver: &'static str,
 }
 
 impl Host {
@@ -33,24 +37,58 @@ impl Host {
             self.asked.push(format!("{method} {path}"));
         }
         let parts: Vec<&str> = path.split('/').skip(1).collect();
+        // An image's id is made of its reference, so a tag names one image.
+        let id = |name: &str| format!("sha256:{name}").replace('/', "_");
         match (method, &parts[..]) {
+            ("GET", ["info"]) => {
+                let driver = if self.driver.is_empty() { "json-file" } else { self.driver };
+                (200, json!({ "LoggingDriver": driver }).to_string())
+            }
+            ("GET", ["images", "json"]) => {
+                let listed = self.images.iter().map(|(id, tags)| json!({ "Id": id, "RepoTags": tags }));
+                (200, Value::from(listed.collect::<Vec<_>>()).to_string())
+            }
+            ("DELETE", ["images", rest @ ..]) => {
+                let name = rest.join("/");
+                let Some(found) = self.images.iter().find(|(id, tags)| **id == name || tags.contains(&name)) else {
+                    return (404, String::new());
+                };
+                let found = found.0.clone();
+                let tags = self.images.get_mut(&found).unwrap();
+                tags.remove(&name);
+                if tags.is_empty() {
+                    self.images.remove(&found);
+                }
+                (200, "[]".into())
+            }
             ("GET", ["containers", "json"]) => {
                 let listed = self.containers.iter().map(|(name, one)| {
                     let state = if one["State"]["Running"] == true { "running" } else { "exited" };
-                    json!({ "Names": [format!("/{name}")], "State": state, "Labels": one["Config"]["Labels"] })
+                    let image = id(one["Config"]["Image"].as_str().unwrap_or_default());
+                    let labels = &one["Config"]["Labels"];
+                    json!({ "Names": [format!("/{name}")], "State": state, "Labels": labels, "ImageID": image })
                 });
                 (200, Value::from(listed.collect::<Vec<_>>()).to_string())
             }
             ("POST", ["images", "create"]) if query.contains("missing") => {
                 (200, "{\"status\":\"Pulling\"}\r\n{\"error\":\"no such image\"}\r\n".into())
             }
-            ("POST", ["images", "create"]) => (200, "{\"status\":\"Pulled\"}\r\n".into()),
-            ("GET", ["images", .., "json"]) => {
+            ("POST", ["images", "create"]) => {
+                let (from, tag) = query.strip_prefix("fromImage=").unwrap().split_once("&tag=").unwrap();
+                let name = format!("{from}:{tag}");
+                self.images.entry(id(&name)).or_default().insert(name);
+                (200, "{\"status\":\"Pulled\"}\r\n".into())
+            }
+            ("GET", ["images", name @ .., "json"]) => {
+                let found = id(&name.join("/"));
                 let volumes = path.contains("volume").then(|| json!({ "/data": {} }));
                 (
                     200,
-                    json!({ "Id": "sha256:1", "RepoDigests": ["a@sha256:2"], "Config": { "Volumes": volumes } })
-                        .to_string(),
+                    json!({
+                        "Id": found, "RepoTags": self.images.get(&found), "RepoDigests": ["a@sha256:2"],
+                        "Config": { "Volumes": volumes },
+                    })
+                    .to_string(),
                 )
             }
             ("POST", ["containers", "create"]) => {
@@ -130,7 +168,11 @@ impl Service {
             }
         });
         let log = AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
-        let docker = Docker { socket: dir.path().join("docker.sock"), settle: Duration::from_millis(1) };
+        let docker = Docker {
+            socket: dir.path().join("docker.sock"),
+            settle: Duration::from_millis(1),
+            pulled: dir.path().join("images.json"),
+        };
         let listener = UnixListener::bind(dir.path().join("deploy.sock")).unwrap();
         tokio::spawn(deploy::serve::<()>(listener, caller, docker, log));
         Self { dir, host }
@@ -205,6 +247,9 @@ async fn an_app_is_created_replaced_and_removed_in_one_shape() {
             "HostConfig": {
                 "NetworkMode": "bridge", "PortBindings": { "80/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "8080" }] },
                 "SecurityOpt": ["no-new-privileges"], "PidsLimit": 512, "Memory": 536870912, "MemorySwap": 536870912,
+                "CapDrop": ["ALL"],
+                "CapAdd": ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "NET_BIND_SERVICE", "SETGID", "SETUID"],
+                "LogConfig": { "Type": "json-file", "Config": { "max-size": "10m", "max-file": "3" } },
                 "RestartPolicy": { "Name": "no" },
             },
         })
@@ -249,6 +294,46 @@ async fn what_cannot_be_started_leaves_the_old_one_running() {
 }
 
 #[tokio::test]
+async fn only_images_the_service_pulled_and_nothing_uses_are_removed() {
+    let service = Service::start(me());
+    let images = || service.host.lock().unwrap().images.values().flatten().cloned().collect::<Vec<_>>();
+    let by_hand = |name: &str| {
+        let id = format!("sha256:{name}");
+        service.host.lock().unwrap().images.entry(id).or_default().insert(name.into());
+    };
+    // The owner's own, unused; and one of the owner's that an app then uses.
+    by_hand("mine:1");
+    by_hand("nginx:1");
+    for image in ["nginx:1", "nginx:2", "nginx:3"] {
+        assert_eq!(service.apply(app(image)).await, Reply::Done(true));
+    }
+    assert_eq!(images(), ["mine:1", "nginx:1", "nginx:3"]);
+    // Pulled for a try that failed.
+    assert_eq!(service.apply(app("exits:1")).await, Reply::Error("deploy.start_failed".into()));
+    assert_eq!(images(), ["mine:1", "nginx:1", "nginx:3"]);
+    // A container made by hand, stopped, keeps the image.
+    let hand = json!({ "Config": { "Labels": {}, "Image": "nginx:3" }, "State": { "Running": false } });
+    service.host.lock().unwrap().containers.insert("hand".into(), hand);
+    assert_eq!(service.remove().await, Reply::Done(true));
+    assert_eq!(images(), ["mine:1", "nginx:1", "nginx:3"]);
+    // A name given by hand makes a pulled image the owner's, also after that name is gone again.
+    service.host.lock().unwrap().containers.clear();
+    service.host.lock().unwrap().images.get_mut("sha256:nginx:3").unwrap().insert("keep:1".into());
+    assert_eq!(service.remove().await, Reply::Done(true));
+    service.host.lock().unwrap().images.get_mut("sha256:nginx:3").unwrap().remove("keep:1");
+    assert_eq!(service.remove().await, Reply::Done(true));
+    assert_eq!(images(), ["mine:1", "nginx:1", "nginx:3"]);
+}
+
+#[tokio::test]
+async fn a_log_that_docker_sends_elsewhere_is_left_so() {
+    let service = Service::start(me());
+    service.host.lock().unwrap().driver = "journald";
+    assert_eq!(service.apply(app("nginx:1")).await, Reply::Done(true));
+    assert_eq!(service.host.lock().unwrap().created[0]["HostConfig"]["LogConfig"], Value::Null);
+}
+
+#[tokio::test]
 async fn a_change_that_was_cut_off_is_put_back() {
     let service = Service::start(me());
     assert_eq!(service.apply(app("nginx:1")).await, Reply::Done(true));
@@ -262,7 +347,11 @@ async fn a_change_that_was_cut_off_is_put_back() {
         host.containers.insert(format!("{NAME}.old"), old);
         host.containers.insert(NAME.into(), new);
     }
-    let docker = Docker { socket: service.dir.path().join("docker.sock"), settle: Duration::ZERO };
+    let docker = Docker {
+        socket: service.dir.path().join("docker.sock"),
+        settle: Duration::ZERO,
+        pulled: service.dir.path().join("images.json"),
+    };
     docker.recover_all().await.unwrap();
     assert_eq!(service.containers(), [(NAME.to_owned(), true, "nginx:1".to_owned())]);
 }
