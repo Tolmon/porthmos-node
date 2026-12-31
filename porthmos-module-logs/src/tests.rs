@@ -62,7 +62,10 @@ async fn problem(source: Source, cursor: Option<&str>, config: &Config, places: 
 }
 
 fn listed(name: &str, path: &Path) -> Config {
-    Config { files: vec![Named { name: name.into(), file: Listed { path: path.to_str().unwrap().into() } }] }
+    Config {
+        files: vec![Named { name: name.into(), file: Listed { path: path.to_str().unwrap().into() } }],
+        ..Config::default()
+    }
 }
 
 /// As if written within the hours asked about, whatever the clock says.

@@ -59,6 +59,10 @@ struct One {
 fn tries(named: &Named) -> u64 {
     let mut hash = DefaultHasher::new();
     (named.check.kind, &named.check.target, named.check.status, named.check.above).hash(&mut hash);
+    // Only where there is one, so that the checks kept from before it keep their state.
+    if let Some(source) = &named.check.source {
+        source.hash(&mut hash);
+    }
     hash.finish()
 }
 
@@ -79,8 +83,8 @@ impl State {
         self.unkept.retain(|news| checks.iter().any(|named| group(named) == news.group));
     }
 
-    /// Takes the outcome of one try of `name`. `again` successes in a row end a failure.
-    pub fn tried(&mut self, name: &str, again: u32, outcome: Result<(), String>, now: u64) {
+    /// Takes the outcome of one try of `name`. `misses` in a row make it failing, `again` successes end that.
+    pub fn tried(&mut self, name: &str, misses: u32, again: u32, outcome: Result<(), String>, now: u64) {
         let Some(one) = self.checks.get_mut(name) else { return };
         let failing = match outcome {
             Ok(()) => {
@@ -92,7 +96,7 @@ impl State {
                 one.passes = 0;
                 one.misses = one.misses.saturating_add(1);
                 one.why = Some(why);
-                if one.misses >= MISSES { Some(true) } else { one.failing }
+                if one.misses >= misses { Some(true) } else { one.failing }
             }
         };
         if failing != one.failing {
@@ -190,7 +194,7 @@ mod tests {
 
     fn miss(state: &mut State, name: &str, times: u32) {
         for _ in 0..times {
-            state.tried(name, 1, Err("cannot connect".into()), 1);
+            state.tried(name, MISSES, 1, Err("cannot connect".into()), 1);
         }
     }
 
@@ -210,14 +214,14 @@ mod tests {
         miss(&mut state, "db", 3);
         miss(&mut state, "mail", 3);
         assert_eq!(kinds(state.tell(&checks, 0)), ["check.failed mail"]);
-        state.tried("web", 1, Ok(()), 2);
+        state.tried("web", MISSES, 1, Ok(()), 2);
         assert!(state.tell(&checks, 0).is_empty(), "db still fails");
 
         // After a restart nothing is told again.
         let mut state: State = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         state.configure(&checks);
         assert!(state.tell(&checks, 0).is_empty());
-        state.tried("db", 1, Ok(()), 3);
+        state.tried("db", MISSES, 1, Ok(()), 3);
         assert_eq!(kinds(state.tell(&checks, 0)), ["check.recovered shop"]);
     }
 
@@ -230,7 +234,7 @@ mod tests {
         assert!(state.tell(&quiet, 9_999).is_empty());
         assert_eq!(state.report(&quiet).checks[0].state, Stands::Failing, "it still shows");
         assert_eq!(kinds(state.tell(&quiet, 10_000)), ["check.failed web"]);
-        state.tried("web", 1, Ok(()), 2);
+        state.tried("web", MISSES, 1, Ok(()), 2);
         assert!(state.tell(&quiet, 0).is_empty(), "silenced again, the recovery waits");
         assert_eq!(kinds(state.tell(&quiet, 10_000)), ["check.recovered web"]);
     }
@@ -243,13 +247,13 @@ mod tests {
         miss(&mut state, "cpu", 3);
         assert_eq!(state.tell(&checks, 0).len(), 1);
         for _ in 0..2 {
-            state.tried("cpu", MISSES, Ok(()), 2);
+            state.tried("cpu", MISSES, MISSES, Ok(()), 2);
         }
         miss(&mut state, "cpu", 1);
-        state.tried("cpu", MISSES, Ok(()), 2);
+        state.tried("cpu", MISSES, MISSES, Ok(()), 2);
         assert!(state.tell(&checks, 0).is_empty(), "the passes were not in a row");
         for _ in 0..2 {
-            state.tried("cpu", MISSES, Ok(()), 2);
+            state.tried("cpu", MISSES, MISSES, Ok(()), 2);
         }
         assert_eq!(kinds(state.tell(&checks, 0)), ["check.recovered cpu"]);
     }
@@ -260,12 +264,12 @@ mod tests {
         let mut state = State::default();
         state.configure(&checks);
         miss(&mut state, "web", 3);
-        state.tried("db", 1, Ok(()), 1);
+        state.tried("db", MISSES, 1, Ok(()), 1);
         assert_eq!(state.tell(&checks, 0).len(), 1);
         checks[0].check.target = "new.example:1".into();
         state.configure(&checks);
         assert!(state.tell(&checks, 0).is_empty(), "nothing is known of the new target");
-        state.tried("web", 1, Ok(()), 2);
+        state.tried("web", MISSES, 1, Ok(()), 2);
         assert_eq!(kinds(state.tell(&checks, 0)), ["check.recovered shop"]);
     }
 
@@ -278,7 +282,7 @@ mod tests {
         state.tell(&checks, 0);
         assert_eq!(kinds(state.due(0)), ["check.failed web"]);
         assert!(state.due(AGAIN - 1).is_empty(), "not so soon again");
-        state.tried("web", 1, Ok(()), 2);
+        state.tried("web", MISSES, 1, Ok(()), 2);
         state.tell(&checks, 2);
         assert_eq!(kinds(state.due(AGAIN)), ["check.failed web"], "the recovery waits behind it");
 

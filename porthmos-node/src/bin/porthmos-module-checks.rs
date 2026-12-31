@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 
 use porthmos_api::checks::MAX_CHECKS;
-use porthmos_module_checks::Node;
+use porthmos_module_checks::{Counted, Node};
 use porthmos_net::AUTHORITIES;
 use porthmos_node::{
     bus::{self, Told},
@@ -35,6 +35,7 @@ fn main() -> ExitCode {
     let done = module::run(Access::Outbound, async {
         let (config, configs) = mpsc::channel(1);
         let (figures, readings) = watch::channel(None);
+        let (counted, counts) = mpsc::channel(MAX_CHECKS);
         let (kept, kept_by_notify) = mpsc::channel(MAX_CHECKS);
         let mut told = bus::told();
         let listen = async move {
@@ -45,9 +46,13 @@ fn main() -> ExitCode {
                         // Not serde's words, which can repeat an address.
                         Err(_) => tracing::warn!("the checks cannot be read"),
                     },
-                    Told::Report(bytes) => match serde_json::from_slice(&bytes) {
-                        Ok(read) => drop(figures.send_replace(Some((Instant::now(), read)))),
-                        Err(_) => tracing::warn!("the server's figures cannot be read"),
+                    // A count has a name and a number, the figures have neither.
+                    Told::Report(bytes) => match serde_json::from_slice::<Counted>(&bytes) {
+                        Ok(count) => drop(counted.send(count).await),
+                        Err(_) => match serde_json::from_slice(&bytes) {
+                            Ok(read) => drop(figures.send_replace(Some((Instant::now(), read)))),
+                            Err(_) => tracing::warn!("the server's figures cannot be read"),
+                        },
                     },
                     // The supervisor stamps the source: no other module can say this for notify.
                     Told::Event(event) if event.source == "notify" => {
@@ -62,8 +67,15 @@ fn main() -> ExitCode {
             std::future::pending::<()>().await
         };
         // Its folder, where `run` has put us.
-        let checks =
-            porthmos_module_checks::run(configs, kept_by_notify, readings, ".".into(), AUTHORITIES.into(), Stdout);
+        let checks = porthmos_module_checks::run(
+            configs,
+            kept_by_notify,
+            readings,
+            counts,
+            ".".into(),
+            AUTHORITIES.into(),
+            Stdout,
+        );
         tokio::join!(listen, checks);
     });
     match done {

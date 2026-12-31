@@ -1,5 +1,5 @@
 #!/bin/bash
-# Checks under real systemd: HTTP, TCP, certificate, CPU, memory and disk checks run on schedule, a group is told of once when it
+# Checks under real systemd: HTTP, TCP, certificate, CPU, memory, disk and log checks run on schedule, a group is told of once when it
 # fails and once when it recovers, a silence holds the message back, and a restart tells nothing again. It adds
 # a certificate authority: only for a throwaway machine with the Node installed (see vm-check.sh).
 #   sudo scripts/checks-check.sh, from a member of the porthmos group
@@ -187,6 +187,44 @@ umount "$mounted"
 await 60 stands disk failing
 [ "$(why disk)" = "no disk is mounted there" ] || fail "unmounted: $(why disk)"
 for name in disk disks memory cpu; do node control "$db" remove check "$name" >/dev/null; done
+
+echo "== lines of the journal and of a listed file are counted, told of as a group, and can be silenced"
+mark=boom$RANDOM$RANDOM
+# What the matching lines also hold, which must go nowhere.
+rest=rest$RANDOM$RANDOM
+log=/var/log/checks-check.log
+: >"$log"
+chown root:adm "$log"
+chmod 640 "$log"
+node control "$db" set logs checked <<<"{\"path\":\"$log\"}" >/dev/null
+if echo '{"type":"log","target":"x","source":"file:none"}' | node control "$db" set check bad 2>/dev/null; then
+    fail "a log check of a file that is not listed was taken"
+fi
+check journal <<<"{\"type\":\"log\",\"target\":\"$mark-journal\",\"group\":\"lines\",\"interval\":10}"
+check file <<<"{\"type\":\"log\",\"target\":\"$mark-file\",\"source\":\"file:checked\",\"above\":2,\"group\":\"lines\",\"interval\":10}"
+check hushed <<<"{\"type\":\"log\",\"target\":\"$mark-journal\",\"interval\":10,\"silence_until\":\"2100-01-01T00:00:00Z\"}"
+for name in journal file hushed; do await 40 stands "$name" passing; done
+printf '%s\n' "$mark-file $rest" "$mark-file $rest" >>"$log"
+sleep 15
+stands file passing || fail "two lines are not above 2: $(why file)"
+said() { why "$1" | grep -qx "$2"; }
+printf '%s\n' "$mark-file $rest" "$mark-file $rest" "$mark-file $rest" >>"$log"
+await 30 said file '3 matching lines, above 2'
+logger -t checks-check "$mark-journal $rest"
+await 30 said journal '1 matching lines, above 0'
+await 30 stands hushed failing
+await 10 heard check.failed lines
+sleep 3
+[ "$(told check.failed lines)" = 1 ] || fail "the group was told $(told check.failed lines) times"
+[ "$(told check.failed hushed)" = 0 ] || fail "a silenced log check told"
+await 60 heard check.recovered lines
+grep -rq "$rest" "$got" /var/lib/porthmos-node /var/lib/porthmos-modules && fail "a matched line was kept"
+journalctl -u porthmos-node -u "$unit" -u porthmos-module-logs -u porthmos-module-notify --no-pager |
+    grep -q "$rest" && fail "a matched line is in our journal"
+report | grep -q "$rest" && fail "a matched line is in the report"
+for name in journal file hushed; do node control "$db" remove check "$name" >/dev/null; done
+node control "$db" remove logs checked >/dev/null
+rm "$log"
 
 echo "== the module listens on nothing, is confined and cannot dump its memory"
 pid=$(systemctl show -p MainPID --value "$unit")

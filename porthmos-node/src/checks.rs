@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use porthmos_api::discovery;
 use porthmos_error::Error;
-use porthmos_module_checks::{Check, Config, Figures, Named};
+use porthmos_module_checks::{Check, Config, Counted, Figures, Named};
 use rusqlite::Connection;
 use tokio::time::sleep;
 
@@ -20,7 +20,8 @@ pub async fn run(secrets: Arc<Secrets>, bus: Bus) {
         sleep(LOOK).await;
         let Some(connection) = bus.connection(CHECKS) else { continue };
         let db = secrets.database();
-        let config = config(&db.lock().expect("no holder of the lock panics"));
+        let config = entries(&db.lock().expect("no holder of the lock panics"))
+            .and_then(|checks| serde_json::to_vec(&Config { checks }).map_err(failed));
         let line = match config {
             Ok(line) => line,
             Err(error) => {
@@ -49,7 +50,16 @@ pub(crate) fn figures(bus: &Bus, report: &[u8]) {
     }
 }
 
-fn config(db: &Connection) -> Result<Vec<u8>, Error> {
+/// Passes on a count of the logs module: a name and a number, and nothing else it may have said.
+pub(crate) fn count(bus: &Bus, report: &[u8]) -> bool {
+    let Ok(porthmos_module_logs::Count { name, count }) = serde_json::from_slice(report) else {
+        tracing::warn!("module logs sent a count we cannot read");
+        return false;
+    };
+    serde_json::to_vec(&Counted { name, count }).is_ok_and(|line| bus.tell(CHECKS, bus::REPORT, &line))
+}
+
+pub(crate) fn entries(db: &Connection) -> Result<Vec<Named>, Error> {
     let mut query = db.prepare("SELECT name, body FROM item WHERE kind = 'check' ORDER BY name").map_err(failed)?;
     let rows = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(failed)?;
     let mut checks = Vec::new();
@@ -60,7 +70,7 @@ fn config(db: &Connection) -> Result<Vec<u8>, Error> {
             None => tracing::warn!("check {name} cannot be used"),
         }
     }
-    serde_json::to_vec(&Config { checks }).map_err(failed)
+    Ok(checks)
 }
 
 fn failed(error: impl std::fmt::Display) -> Error {

@@ -82,11 +82,19 @@ pub(crate) struct Page {
     contains: String,
     bytes: usize,
     pub(crate) lines: Vec<Line>,
+    /// Matching lines are only counted, and none is kept.
+    counting: bool,
+    pub(crate) counted: u32,
 }
 
 impl Page {
     pub(crate) fn new(from: u64, to: u64, contains: &str) -> Self {
-        Self { from, to, contains: contains.into(), bytes: 0, lines: Vec::new() }
+        Self { from, to, contains: contains.into(), bytes: 0, lines: Vec::new(), counting: false, counted: 0 }
+    }
+
+    /// One that counts the matching lines of any time, and is never full.
+    pub(crate) fn counting(contains: &str) -> Self {
+        Self { counting: true, ..Self::new(0, u64::MAX, contains) }
     }
 
     /// Takes the line if it matches. `false` when it matches and there is no room for it: ask for it again.
@@ -97,6 +105,10 @@ impl Page {
         }
         let text = clean(raw);
         if !text.contains(&self.contains) {
+            return true;
+        }
+        if self.counting {
+            self.counted = self.counted.saturating_add(1);
             return true;
         }
         let origin = cut(&clean(origin), porthmos_api::MAX_TEXT_BYTES).to_owned();

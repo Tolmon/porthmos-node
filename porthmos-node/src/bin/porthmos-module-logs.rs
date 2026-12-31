@@ -3,12 +3,12 @@
 use std::{process::ExitCode, time::Duration};
 
 use porthmos_api::logs::{decode, encode};
-use porthmos_module_logs::{Config, Containers, Places, answer, watch_certificates};
+use porthmos_module_logs::{Config, Containers, Places, answer, watch_certificates, watch_rules};
 use porthmos_node::{
     bus::{self, Told},
     helper, module,
 };
-use tokio::time::timeout;
+use tokio::{sync::watch, time::timeout};
 
 /// Longer than the helper gives Docker, and well within the Node's connection with what it takes to get here.
 const ANSWER: Duration = Duration::from_secs(6);
@@ -27,18 +27,30 @@ fn main() -> ExitCode {
             }
         });
         tokio::pin!(certificates);
+        let (configured, newest) = watch::channel(Config::default());
+        // Beside the questions, so that counting does not hold up a search.
+        let rules = watch_rules(&places, newest, |count| {
+            if let Err(error) = serde_json::to_vec(&count).map_err(Into::into).and_then(|count| bus::report(&count)) {
+                tracing::warn!("cannot report: {}", error.kind());
+            }
+        });
+        tokio::pin!(rules);
         loop {
             let told = tokio::select! {
                 told = told.recv() => told,
                 // As after a restart of the helper: start again now, not at the next search.
                 () = containers.closed() => return Err("the helper is lost"),
                 () = &mut certificates => continue,
+                () = &mut rules => continue,
             };
             let Some(told) = told else { break };
             match told {
                 Told::Config(bytes) => match serde_json::from_slice(&bytes) {
-                    Ok(read) => config = read,
-                    Err(_) => tracing::warn!("the log files listed cannot be read"),
+                    Ok(read) => {
+                        config = read;
+                        configured.send_replace(config.clone());
+                    }
+                    Err(_) => tracing::warn!("the log files and rules cannot be read"),
                 },
                 Told::Asked(id, question) => {
                     let page = match decode(&question) {

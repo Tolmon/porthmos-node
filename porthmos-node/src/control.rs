@@ -16,7 +16,7 @@ use porthmos_api::{
 };
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
-use porthmos_module_checks::Check;
+use porthmos_module_checks::{Check, Kind as CheckKind, MAX_LOG_CHECKS};
 use porthmos_module_logs::{Listed, MAX_FILES};
 use porthmos_module_notify::{Channel, MAX_CHANNELS};
 use porthmos_module_repo::{MAX_REPOS, Repo};
@@ -215,6 +215,21 @@ fn check(db: &Connection, name: &str, body: &str) -> Result<(), Error> {
     let others: i64 = db.query_row(others, [name], |row| row.get(0)).map_err(failed)?;
     if others >= MAX_CHECKS as i64 {
         return Err(invalid("a server has at most 100 checks"));
+    }
+    if check.kind == CheckKind::Log {
+        let others = "SELECT count(*) FROM item WHERE kind = 'check' AND name <> ?1 AND body ->> 'type' = 'log'";
+        let others: i64 = db.query_row(others, [name], |row| row.get(0)).map_err(failed)?;
+        if others >= MAX_LOG_CHECKS as i64 {
+            return Err(invalid("a server has at most 16 log checks"));
+        }
+        // A misspelt name would never alert, and say nothing.
+        if let Some(file) = check.file() {
+            let listed = "SELECT count(*) FROM item WHERE kind = 'logs' AND name = ?1";
+            let listed: i64 = db.query_row(listed, [file], |row| row.get(0)).map_err(failed)?;
+            if listed == 0 {
+                return Err(invalid("source names no listed log file"));
+            }
+        }
     }
     Ok(())
 }
@@ -486,5 +501,26 @@ mod tests {
             set("1", None).unwrap();
             set("one more", Some("{}")).unwrap();
         }
+    }
+
+    #[test]
+    fn log_checks_are_limited_and_name_only_listed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let mut db = store::open(&dir.path().join("node.db"), store::MIGRATIONS).unwrap();
+        let log = AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
+        let by = Subject::new(SubjectKind::System, "test");
+        let mut set = |kind, name: &str, body| change(&mut db, &log, &by, kind, name, Some(body));
+        let in_file = r#"{"type":"log","target":"error","source":"file:app"}"#;
+        assert_eq!(set(Kind::Check, "a", in_file).unwrap_err().code, "node.control_invalid");
+        set(Kind::Logs, "app", r#"{"path":"/var/log/app.log"}"#).unwrap();
+        set(Kind::Check, "0", in_file).unwrap();
+        for n in 1..MAX_LOG_CHECKS {
+            set(Kind::Check, &n.to_string(), r#"{"type":"log","target":"error"}"#).unwrap();
+        }
+        let one_more = set(Kind::Check, "one more", r#"{"type":"log","target":"error"}"#);
+        assert_eq!(one_more.unwrap_err().code, "node.control_invalid");
+        set(Kind::Check, "0", r#"{"type":"log","target":"panic"}"#).unwrap();
+        set(Kind::Check, "one more", r#"{"type":"cpu"}"#).unwrap();
     }
 }
