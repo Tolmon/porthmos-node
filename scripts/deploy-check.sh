@@ -27,7 +27,7 @@ cleanup() {
     node control "$db" remove repo blog >/dev/null 2>&1 || true
     node control "$db" remove desired blog/dev >/dev/null 2>&1 || true
     [ -z "$sshd_pid" ] || kill "$sshd_pid" || true
-    docker rm -f $web porthmos-blog.dev.hand >/dev/null 2>&1 || true
+    docker rm -f $web porthmos-blog.dev.hand porthmos-blog.dev.extra porthmos-check-holds >/dev/null 2>&1 || true
     pkill -KILL -u $user || true
     sleep 1
     userdel -r $user 2>/dev/null || true
@@ -93,6 +93,9 @@ refused 'GET /containers/json HTTP/1.0' bad_request
 refused "$(apply "{\"image\":\"$hub/redis:7-alpine\"}")" image_volumes
 refused "$(apply "{\"image\":\"$hub/nginx:no-such-tag\"}")" pull_failed
 [ -z "$(docker ps -aq --filter label=porthmos.app)" ] || fail "something was made"
+# `had <image>`
+had() { docker image inspect "$1" >/dev/null 2>&1; }
+! had $hub/redis:7-alpine || fail "the refused image was kept"
 grep -q '"deploy.caller_refused"' "$audit" || fail "not audited"
 [ "$(stat -c '%a %U' "$audit")" = "600 root" ] || fail "audit log: $(stat -c '%a %U' "$audit")"
 
@@ -175,6 +178,7 @@ node control "$db" approve "$(pending)" >/dev/null
 await 300 said '.approved.apps.web.state == "failed" and .approved.apps.web.error == "deploy.start_failed"'
 [ "$(docker inspect -f '{{.Id}} {{.State.Running}} {{.Name}}' $web)" = "$id true /$web" ] || fail "the old one is not back"
 [ "$(docker ps -aq --filter label=porthmos.app | wc -l)" = 1 ] || fail "something was left"
+! had $hub/alpine:3 || fail "the image of the failed try was kept"
 await 30 served
 
 echo "== restarted, the service still knows its containers; one removed by hand is noticed"
@@ -204,6 +208,57 @@ docker inspect $web >/dev/null || fail "removed without approval"
 node control "$db" approve "$(pending)" >/dev/null
 gone() { ! docker inspect $web; }
 await 60 gone
+
+echo "== the usual servers start with the few capabilities left, and their logs are capped"
+extra=porthmos-blog.dev.extra
+# `extra <image>`: applies it as an app of its own; `gone_extra` takes it away.
+extra() {
+    local answer
+    answer=$(ask porthmos "$(apply "{\"image\":\"$1\",\"ports\":[{\"host\":9403,\"container\":80}]}" | sed 's/"web"/"extra"/')")
+    [ "$answer" = '{"done":true}' ] || fail "$1: $answer $(docker logs $extra 2>&1 | tail -n 20)"
+}
+gone_extra() {
+    local answer
+    answer=$(ask porthmos '{"operation":"remove","project":"blog","environment":"dev","name":"extra"}')
+    [ "$answer" = '{"done":true}' ] || fail "remove: $answer"
+}
+for image in $hub/nginx:1.27 $hub/httpd:2.4 $hub/httpd:2.4-alpine $hub/caddy:2-alpine; do
+    extra "$image"
+    await 30 curl -fsS -m 5 http://127.0.0.1:9403/
+    [ "$(docker exec $extra sed -n 's/^CapBnd:\t//p' /proc/1/status)" = 00000000000004eb ] || fail "capabilities of $image"
+    docker inspect $extra | jq -e '.[0].HostConfig.LogConfig
+        == {Type: "json-file", Config: {"max-size": "10m", "max-file": "3"}}' >/dev/null || fail "log of $image"
+    # Its workers run as another user: it still stops by itself, not by force.
+    docker stop -t 30 $extra >/dev/null
+    [ "$(docker inspect -f '{{.State.ExitCode}}' $extra)" = 0 ] || fail "$image did not stop cleanly"
+    gone_extra
+    ! had "$image" || fail "$image was kept"
+done
+# Node and Python images run a server only with a command, which an app cannot give: the same settings by hand.
+caps=(--cap-drop ALL)
+for cap in CHOWN DAC_OVERRIDE FOWNER KILL NET_BIND_SERVICE SETGID SETUID; do caps+=(--cap-add "$cap"); done
+serves() {
+    docker run -d --name $extra --security-opt no-new-privileges "${caps[@]}" -p 127.0.0.1:9403:80 "$@" >/dev/null
+    await 30 curl -sS -m 5 http://127.0.0.1:9403/
+    docker rm -f $extra >/dev/null
+}
+serves $hub/node:22-alpine node -e 'require("http").createServer((q, a) => a.end("ok")).listen(80)'
+serves $hub/python:3-alpine python3 -m http.server 80
+
+echo "== only images the service pulled, and that nothing uses, are removed"
+docker pull -q $hub/busybox:1.36 >/dev/null
+docker pull -q $hub/httpd:2.4-alpine >/dev/null
+extra $hub/httpd:2.4-alpine
+gone_extra
+had $hub/httpd:2.4-alpine || fail "removed an image that was there before"
+extra $hub/nginx:1.27
+docker create --name porthmos-check-holds $hub/nginx:1.27 >/dev/null
+gone_extra
+had $hub/nginx:1.27 || fail "removed an image that a stopped container uses"
+docker rm porthmos-check-holds >/dev/null
+gone_extra
+! had $hub/nginx:1.27 || fail "not removed once unused"
+had $hub/busybox:1.36 || fail "removed somebody else's image"
 
 echo "== the service is root with no capability, no network and no program to run"
 pid=$(systemctl show -p MainPID --value porthmos-deploy)

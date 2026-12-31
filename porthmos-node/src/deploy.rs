@@ -4,7 +4,8 @@
 //! (`report`). An app is a name, an image, ports and plain environment variables, and there is no field for
 //! anything else: it builds every request to Docker itself. No mount, device, capability, host network,
 //! privileged mode or command can be asked for, and an image that declares a volume is refused. Ports are
-//! published on 127.0.0.1 only. It changes only the containers it made, by their name and label.
+//! published on 127.0.0.1 only. It changes only the containers it made, by their name and label, and removes only
+//! images that its own pulls brought and that no container uses.
 //!
 //! systemd holds its socket, open to the Node's user only, and the kernel's peer credentials are checked again
 //! here. Every change is written to its own audit log before it is made. No program or shell is ever run.
@@ -59,6 +60,12 @@ const MAX_ENV_BYTES: usize = 16 * 1024;
 /// Every container gets these. shortcut: one limit for all; per-app limits are a task of their own.
 const MEMORY_BYTES: u64 = 512 << 20;
 const PIDS: u64 = 512;
+/// What the usual web server images need to take their port, hand their files over and run as another user. The
+/// rest of Docker's defaults (raw sockets, device nodes, chroot, ...) are dropped.
+const CAPABILITIES: [&str; 7] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "NET_BIND_SERVICE", "SETGID", "SETUID"];
+/// Each container's log, where Docker keeps it in files of its own: 3 of 10 MiB.
+const LOG_FILE: &str = "10m";
+const LOG_FILES: &str = "3";
 
 const REQUEST_BYTES: usize = 64 * 1024;
 const ANSWER_BYTES: usize = 4 << 20;
@@ -290,6 +297,7 @@ impl Container {
 #[serde(rename_all = "PascalCase")]
 struct Image {
     id: String,
+    repo_tags: Option<Vec<String>>,
     repo_digests: Option<Vec<String>>,
     config: Option<ImageConfig>,
 }
@@ -308,10 +316,41 @@ struct Listed {
     names: Option<Vec<String>>,
 }
 
-/// Docker's socket, and how long a new container is watched.
+/// An image on the server, as Docker lists it.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Stored {
+    id: String,
+    repo_tags: Option<Vec<String>>,
+    repo_digests: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct Used {
+    #[serde(rename = "ImageID")]
+    image: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Info {
+    logging_driver: String,
+}
+
+/// The images that this service's own pulls brought: each id with the names those pulls gave it.
+type Pulled = BTreeMap<String, BTreeSet<String>>;
+
+/// The names Docker knows an image by.
+fn names(tags: Option<Vec<String>>, digests: Option<Vec<String>>) -> BTreeSet<String> {
+    let all = tags.into_iter().chain(digests).flatten();
+    all.filter(|name| !name.starts_with("<none>")).collect()
+}
+
+/// Docker's socket, how long a new container is watched, and where the pulled images are written down.
 pub struct Docker {
     pub socket: PathBuf,
     pub settle: Duration,
+    pub pulled: PathBuf,
 }
 
 /// Why a request to Docker did not do what it should have.
@@ -418,6 +457,77 @@ impl Docker {
         }
     }
 
+    async fn images(&self) -> Result<Vec<Stored>, &'static str> {
+        serde_json::from_slice(&self.must("GET", "/images/json?all=true", None).await?).map_err(unavailable)
+    }
+
+    /// What cannot be read counts as nothing, so that no image is removed on a guess.
+    fn pulled(&self) -> Pulled {
+        std::fs::read(&self.pulled).ok().and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default()
+    }
+
+    fn keep(&self, pulled: &Pulled) {
+        let new = self.pulled.with_extension("new");
+        let text = serde_json::to_vec(pulled).expect("text always serializes");
+        if let Err(why) = std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, &self.pulled)) {
+            tracing::warn!("cannot write down the pulled images, so they stay: {why}");
+        }
+    }
+
+    /// Writes `found` down if the pull brought it: it was not among the images `before`, or an earlier pull of
+    /// this service did. An image that somebody else had is never written down.
+    fn note(&self, before: Vec<Stored>, found: &Image) {
+        let mut pulled = self.pulled();
+        let before = before.into_iter().find(|one| one.id == found.id);
+        if before.is_some() && !pulled.contains_key(&found.id) {
+            return;
+        }
+        let had = before.map(|one| names(one.repo_tags, one.repo_digests)).unwrap_or_default();
+        let now = names(found.repo_tags.clone(), found.repo_digests.clone());
+        pulled.entry(found.id.clone()).or_default().extend(now.difference(&had).cloned());
+        self.keep(&pulled);
+    }
+
+    /// Removes the images written down that no container uses, whoever made it and running or not. One that has a
+    /// name no pull of this service gave it is somebody else's from then on. Nothing is forced.
+    // shortcut: a `docker pull` by hand of the very name this service pulled cannot be told apart, so such an
+    // image goes too once no container uses it.
+    async fn prune(&self) -> Result<(), &'static str> {
+        let mut pulled = self.pulled();
+        if pulled.is_empty() {
+            return Ok(());
+        }
+        let used = self.must("GET", "/containers/json?all=true", None).await?;
+        let used: Vec<Used> = serde_json::from_slice(&used).map_err(unavailable)?;
+        let mut images: BTreeMap<String, BTreeSet<String>> =
+            self.images().await?.into_iter().map(|one| (one.id, names(one.repo_tags, one.repo_digests))).collect();
+        for (id, ours) in std::mem::take(&mut pulled) {
+            let Some(has) = images.remove(&id) else { continue };
+            if !has.is_subset(&ours) {
+                continue;
+            }
+            if used.iter().any(|one| one.image == id) {
+                pulled.insert(id, ours);
+                continue;
+            }
+            // By each tag first: Docker does not delete by id what has several.
+            let mut gone = true;
+            for name in has.iter().filter(|name| !name.contains('@')).chain([&id]) {
+                let (status, _) = self.call("DELETE", &format!("/images/{name}"), None).await?;
+                gone = matches!(status, 200 | 404);
+                if !gone {
+                    tracing::warn!("Docker: {status} removing the image {name}");
+                    break;
+                }
+            }
+            if !gone {
+                pulled.insert(id, ours);
+            }
+        }
+        self.keep(&pulled);
+        Ok(())
+    }
+
     /// Deletes a container that was found to be this service's. No volume goes with it: `v` is never set.
     async fn delete(&self, container: &str) -> Result<(), &'static str> {
         self.must("POST", &format!("/containers/{container}/stop?t=10"), None).await?;
@@ -471,8 +581,10 @@ impl Docker {
             let outside = json!({ "HostIp": "127.0.0.1", "HostPort": port.host.to_string() });
             bindings.entry(inside).or_default().push(outside);
         }
+        let info = self.must("GET", "/info", None).await?;
+        let driver = serde_json::from_slice::<Info>(&info).map_err(unavailable)?.logging_driver;
         // All that is ever said of a container.
-        let body = json!({
+        let mut body = json!({
             "Image": image,
             "Env": env,
             "ExposedPorts": exposed,
@@ -481,12 +593,19 @@ impl Docker {
                 "NetworkMode": "bridge",
                 "PortBindings": bindings,
                 "SecurityOpt": ["no-new-privileges"],
+                "CapDrop": ["ALL"],
+                "CapAdd": CAPABILITIES,
                 "PidsLimit": PIDS,
                 "Memory": MEMORY_BYTES,
                 "MemorySwap": MEMORY_BYTES,
                 "RestartPolicy": { "Name": "no" },
             },
         });
+        // Other drivers refuse these options; where they send the log is the server owner's choice.
+        if matches!(driver.as_str(), "json-file" | "local") {
+            let options = json!({ "max-size": LOG_FILE, "max-file": LOG_FILES });
+            body["HostConfig"]["LogConfig"] = json!({ "Type": driver, "Config": options });
+        }
         let path = format!("/containers/create?name={}", id.container);
         match self.call("POST", &path, Some(&body)).await? {
             (201, _) => {}
@@ -527,9 +646,11 @@ impl Docker {
         }
         let at = if version.starts_with("sha256:") { '@' } else { ':' };
         let reference = format!("{repository}{at}{version}");
+        let before = self.images().await?;
         self.pull(repository, version).await?;
         let found = self.must("GET", &format!("/images/{reference}/json"), None).await?;
         let found: Image = serde_json::from_slice(&found).map_err(unavailable)?;
+        self.note(before, &found);
         if found.config.and_then(|config| config.volumes).is_some_and(|volumes| !volumes.is_empty()) {
             return Err("deploy.image_volumes");
         }
@@ -633,6 +754,10 @@ impl Service {
             Some(app) => self.docker.apply(&id, app).await,
             None => self.docker.remove(&id).await,
         };
+        // After a failure too: what was pulled for it is not needed. What stays behind is not the request's failure.
+        if let Err(code) = self.docker.prune().await {
+            tracing::warn!("cannot remove unused images: {code}");
+        }
         match done {
             Ok(()) => Reply::Done(true),
             Err(code) => {
@@ -722,7 +847,7 @@ pub async fn run(audit: &Path) -> io::Result<std::convert::Infallible> {
     listener.local_addr().map_err(|_| io::Error::other("what was passed is not a Unix socket"))?;
     listener.set_nonblocking(true)?;
     let log = AuditLog::open(audit, chrono::Utc::now).map_err(io::Error::other)?;
-    let docker = Docker { socket: DOCKER.into(), settle: SETTLE };
+    let docker = Docker { socket: DOCKER.into(), settle: SETTLE, pulled: audit.with_file_name("images.json") };
     if let Err(code) = docker.recover_all().await {
         tracing::warn!("cannot look for a change that was cut off: {code}");
     }
