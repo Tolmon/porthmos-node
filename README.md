@@ -80,7 +80,7 @@ Caddy asks for and renews the certificates over ACME by itself, and tries again 
 
 ## Notifications
 
-`porthmos-module-notify` tells ntfy, a webhook, email, Discord, Slack or Telegram when a module stops, when a certificate fails (`certificate.failed`, see [Routes](#routes)), and of every `check.*` and `reconcile.*` event (see [Checks](#checks) and [Reconcile](#reconcile)). A channel is an entry written on the server:
+`porthmos-module-notify` tells ntfy, a webhook, email, Discord, Slack or Telegram when a module stops, when a certificate fails (`certificate.failed`, see [Routes](#routes)), and of every `owner.*` (see [Owner recovery](#owner-recovery)), `check.*` and `reconcile.*` event (see [Checks](#checks) and [Reconcile](#reconcile)). A channel is an entry written on the server:
 
 ```sh
 db=/var/lib/porthmos-node/node.db
@@ -98,7 +98,7 @@ echo '{"type":"telegram","token":"secret://node/notify/telegram","chat_id":"-100
 - **Addresses:** `https`, or `http` to loopback. Email is SMTP submission with TLS required: from the start on port 465, by STARTTLS on any other, `AUTH PLAIN`. Certificates are checked against the server's authorities. Redirects are not followed. Link-local and multicast addresses are never reached, so no cloud metadata service at `169.254.169.254` is.
 - **Chat services:** Discord and Telegram messages are cut to their limits of 2000 and 4096 characters. A name in a message pings nobody on Discord or Slack. `api` in a Telegram entry names a self-hosted Bot API server instead of `https://api.telegram.org`.
 - **Test:** a new or changed channel sends a test message; raise its `test` number to send another. The result is a `notify.sent` or `notify.failed` event.
-- **Delivery:** each channel has its own queue of 32, so one that fails holds up no other. Three tries, then `notify.failed` (which is not itself sent) and a line in the journal. A `check.*` message is then kept in the module's folder and tried again every 5 minutes for a day, ahead of what came after it, so a channel that is down or a restart of the Node does not lose it; it may arrive twice. The rest is best effort: it is dropped after its tries, and lost when the Node or the module stops. At most 30 messages per channel an hour; further `check.*` messages wait for their turn, the rest are counted and told in one. `check.*` is only taken from the checks module, `certificate.failed` only from the logs module and `reconcile.*` only from the Node itself. A new channel, value or entry takes effect within seconds, without a restart. At most 16 channels.
+- **Delivery:** each channel has its own queue of 32, so one that fails holds up no other. Three tries, then `notify.failed` (which is not itself sent) and a line in the journal. A `check.*` or `owner.*` message is then kept in the module's folder and tried again every 5 minutes for a day, ahead of what came after it, so a channel that is down or a restart of the Node does not lose it; it may arrive twice. The rest is best effort: it is dropped after its tries, and lost when the Node or the module stops. At most 30 messages per channel an hour; further `check.*` and `owner.*` messages wait for their turn, the rest are counted and told in one. `check.*` is only taken from the checks module, `certificate.failed` only from the logs module and `reconcile.*` and `owner.*` only from the Node itself. A new channel, value or entry takes effect within seconds, without a restart. At most 16 channels.
 
 ## Checks
 
@@ -309,6 +309,25 @@ sudo gpasswd -d anna porthmos-operator   # takes it away
 - Owners set and delete secrets over the socket (capability `secret_write` in `hello`; `set_secret`, `delete_secret`) and list their names and newest versions (capability `secret_list`; `list_secrets`, a page of 128 per connection). Nothing reads a value back. A value is not empty, is UTF-8 and travels only in the message, never as an argument or environment variable. The Node wipes every buffer it frees, and never puts a value in an answer, a log or the audit log. The newest 10 versions of a secret are kept.
 - A user with sudo on the server is above all roles.
 - `sudo scripts/roles-check.sh` checks this on an installed test machine.
+
+### Owner recovery
+
+Keep a way back before you need it:
+
+- **A second owner:** `sudo usermod -aG porthmos,porthmos-owner bob`.
+- **The offline recovery key:** a server set to trust a CA has your recovery key in root's `authorized_keys`. Keep its private half offline.
+
+Whoever has root (with that key, the console or sudo) makes an account an owner with:
+
+```sh
+sudo porthmos-node recover-owner anna
+```
+
+It only adds the two groups, is audited (`node.owner_recover`) and is alerted on every notify channel (`owner.recovered`). It needs the Node to have started once, so that its audit log exists.
+
+The Node also looks at the owners once a minute and audits and alerts on every account that became one or stopped being one (`owner.added`, `owner.removed`), however that was done, also while it was stopped. The first look after an install or upgrade only records them. The alerts tell of a change; they do not prevent one: root can stop the Node, or edit what it keeps. A network account whose *main* group is `porthmos-owner` is not seen.
+
+`scripts/notify-check.sh` checks this, with the alerts.
 
 ## Reaching it from another machine
 

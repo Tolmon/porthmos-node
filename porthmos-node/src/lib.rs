@@ -13,6 +13,7 @@ pub mod helper;
 pub mod logs;
 pub mod module;
 pub mod notify;
+pub mod owners;
 pub mod reconcile;
 pub mod refusals;
 pub mod repo;
