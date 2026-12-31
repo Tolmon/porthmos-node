@@ -62,7 +62,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::Semaphore,
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 use zeroize::Zeroizing;
 
@@ -348,7 +348,15 @@ async fn converse(
     send(stream, &Message::Hello(hello)).await?;
     negotiate(&API_VERSIONS, &theirs)?;
 
-    while let Some(incoming) = read(stream).await? {
+    let mut accepted = false;
+    loop {
+        // An accepted request has no reply, so a refusal after it would read as its failure: a peer that then
+        // says nothing more is closed without one, before the connection's deadline.
+        if accepted {
+            let Ok(more) = timeout_at(answer_by, stream.fill_buf()).await else { break };
+            more.map_err(io_error)?;
+        }
+        let Some(incoming) = read(stream).await? else { break };
         if matches!(incoming, Incoming::Node(Message::Refused { .. })) {
             break;
         }
@@ -373,6 +381,7 @@ async fn converse(
                     handler::append(&gate.log, &by, "node.request", Outcome::Ok, payload)
                 })?;
                 *pending = None;
+                accepted = true;
             }
             // Each of these answers ends the connection: the client asks again on a new one.
             Incoming::Node(Message::Events { boot, after, .. }) => {

@@ -292,6 +292,23 @@ async fn a_silent_or_slow_peer_is_cut_off() {
     }
 }
 
+#[tokio::test]
+async fn an_accepted_request_is_not_refused_for_a_peer_that_stays_open() {
+    // A second message cut short is still a timeout: silence would say it was accepted.
+    for (more, code) in [(&b""[..], None), (b"{", Some("node.timeout"))] {
+        let (dir, db) = node_store();
+        let (mut peer, node) = UnixStream::pair().unwrap();
+        peer.write_all(&[hello(), request("a", 0), more.to_vec()].concat()).await.unwrap();
+        let end = porthmos_node::handle(node, Duration::from_millis(1500), &db, &audit(&dir), &bus::new()).await;
+        assert_eq!(end.err().map(|error| error.code.into_owned()).as_deref(), code);
+        let mut reply = Vec::new();
+        let _ = peer.read_to_end(&mut reply).await;
+        assert!(matches!(messages(&reply).first(), Some(Message::Hello(_))));
+        assert_eq!(messages(&reply).get(1), code.map(|code| refused(code, None)).as_ref());
+        assert_eq!(ask(&db, &[request("a", 0)]).await, Some(refused("node.operation_repeated", Some("a"))));
+    }
+}
+
 fn records(dir: &tempfile::TempDir) -> Vec<Record> {
     porthmos_audit::read(&dir.path().join("audit.jsonl"), 100).unwrap().0
 }
