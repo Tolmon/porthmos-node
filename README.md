@@ -126,6 +126,7 @@ sudo -u porthmos porthmos-node control $db remove check database
 - **State:** a client asks the Node `checks` for how each stands and why it last missed; the journal has each miss (`journalctl -u porthmos-module-checks`). It is kept, so a restart tells nothing again; a new target starts over. A `check.failed` or `check.recovered` is announced again every 5 minutes, and at a restart, until [notifications](#notifications) has queued it, for at most a day; so none is lost while the Node or notify is down. The event list and a channel may then show it twice, and its time is that of the announcement notify got.
 - **Addresses:** any but link-local and multicast ones, so private and loopback ones can be checked. A target is stored as written, so put no password or token in one.
 - **Over the socket:** an owner, and no other role, may set and remove a check (`set_item` and `remove_item` of kind `check`), judged as by `control`: whoever writes one can have the server probe private addresses. Reading the control plane does not list checks.
+- **Silence over the socket:** an owner may send `silence_check` with a check's name and `until`, at most 7 days ahead (capability `silence`). It changes only `silence_until`, also shortening a longer one, and is audited; a name that is no check is refused.
 - A server cannot report its own death: check it from a second one.
 
 ## Manifest repository
