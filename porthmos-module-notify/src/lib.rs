@@ -6,7 +6,7 @@
 //! folder, a log line or an event.
 //!
 //! Each channel has a task and a bounded queue of its own, so one that fails or hangs holds up no other.
-//! A `check.*` message is also kept in the module's folder until it is delivered or a day old. The rest is best
+//! A `check.*` or `owner.*` message is also kept in the module's folder until it is delivered or a day old. The rest is best
 //! effort: it is lost when the module stops.
 
 mod channel;
@@ -62,7 +62,7 @@ impl Message {
 
     /// Whether it must outlive the module.
     fn kept(&self) -> bool {
-        self.kind.starts_with("check.")
+        self.kind.starts_with("check.") || self.kind.starts_with("owner.")
     }
 
     /// Built from names and codes only.
@@ -193,7 +193,7 @@ impl Notifier {
         let told = match kind {
             "module.stopped" => true,
             "certificate.failed" => source == "logs",
-            _ if kind.starts_with("reconcile.") || kind.starts_with("deploy.") => source == "node",
+            _ if ["reconcile.", "deploy.", "owner."].iter().any(|own| kind.starts_with(own)) => source == "node",
             _ => kind.starts_with("check.") && source == "checks",
         };
         if !told {

@@ -132,6 +132,38 @@ systemctl restart porthmos-node
 sleep 8
 [ "$(count '.body // "" | contains("notify.test")')" = "$tests" ] || fail "tested again"
 
+echo "== recover-owner: only root, only an account that exists, only adding; audited and alerted"
+log=/var/lib/porthmos-node/audit.jsonl
+useradd --no-create-home --groups users ow-lost
+useradd --no-create-home --groups porthmos,porthmos-owner ow-owner
+trap 'kill $serving; ip link del check0; userdel ow-lost; userdel ow-owner 2>/dev/null || true' EXIT
+for user in ow-lost ow-owner porthmos; do
+    if runuser -u "$user" -- porthmos-node recover-owner ow-lost; then fail "$user recovered an owner"; fi
+done
+if porthmos-node recover-owner ow-nobody; then fail "an account that is not there was recovered"; fi
+if porthmos-node recovery-record "$db" ow-lost ok; then fail "root wrote into the Node's files"; fi
+if id -nG ow-lost | grep -qw porthmos-owner; then fail "a refusal added a group"; fi
+porthmos-node recover-owner ow-lost
+[ "$(id -nG ow-lost | tr ' ' '\n' | sort | xargs)" = "ow-lost porthmos porthmos-owner users" ] ||
+    fail "groups: $(id -nG ow-lost)"
+for outcome in requested ok; do
+    jq -e "select(.action == \"node.owner_recover\" and .outcome == \"$outcome\"
+        and .payload.resource == \"user:ow-lost\")" "$log" >/dev/null || fail "recovery not audited as $outcome"
+done
+owner() { has ".path == \"/topic\" and (.body // \"\" | contains(\"$1 from node: $2\"))"; }
+await 90 owner owner.recovered ow-lost
+await 90 owner owner.added ow-lost
+await 90 owner owner.added ow-owner
+grep -q node.owner_added "$log" || fail "the new owner is not audited"
+
+echo "== changed by hand, also while the Node is stopped, it is still told"
+gpasswd -d ow-lost porthmos-owner >/dev/null
+await 90 owner owner.removed ow-lost
+systemctl stop porthmos-node
+userdel ow-owner
+systemctl start porthmos-node
+await 90 owner owner.removed ow-owner
+
 echo "== link-local and multicast: refused by the module, and by the kernel whatever the program does"
 listen='import socket, sys
 s = socket.socket(socket.AF_INET6)

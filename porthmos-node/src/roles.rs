@@ -59,7 +59,7 @@ impl Default for Groups {
 impl Groups {
     /// The highest role of `user`, or `None`. Every role needs the viewer's group, so leaving it takes them all
     /// away. A group that does not exist gives nothing; a failed lookup is an error.
-    fn role(&self, user: &User) -> Result<Option<Role>, Error> {
+    pub(crate) fn role(&self, user: &User) -> Result<Option<Role>, Error> {
         let failed = |error: nix::Error| Error::new("node.role_unknown").cause(error);
         let name = CString::new(user.name.as_str()).map_err(|_| Error::new("node.role_unknown"))?;
         let member = getgrouplist(&name, user.gid).map_err(failed)?;

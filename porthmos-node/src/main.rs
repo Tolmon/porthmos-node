@@ -8,7 +8,7 @@ use std::{
 
 use porthmos_audit::AuditLog;
 use porthmos_node::{
-    CONNECTION_LIMIT, bridge, bus, checks, control, deploy, helper, logs, notify, reconcile, repo,
+    CONNECTION_LIMIT, bridge, bus, checks, control, deploy, helper, logs, notify, owners, reconcile, repo,
     roles::{Gate, Groups},
     routes,
     secrets::Secrets,
@@ -73,6 +73,27 @@ async fn main() -> ExitCode {
             }
         };
     }
+    if args.next_if(|arg| arg == "recover-owner").is_some() {
+        return match owners::recover(args.collect()) {
+            Ok(out) => {
+                println!("{out}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.next_if(|arg| arg == "recovery-record").is_some() {
+        return match owners::record(args.collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.next_if(|arg| arg == "secret").is_some() {
         return match notify::set_secret(args.collect()) {
             Ok(out) => {
@@ -107,7 +128,7 @@ async fn main() -> ExitCode {
         (args.next().map(PathBuf::from), args.next().map(PathBuf::from), args.next())
     else {
         eprintln!(
-            "usage: porthmos-node <socket path> <database path> | bridge [socket path] | control <database path> ... | secret set <database path> <reference> | helper <audit log path> | deploy <audit log path>"
+            "usage: porthmos-node <socket path> <database path> | bridge [socket path] | control <database path> ... | secret set <database path> <reference> | helper <audit log path> | deploy <audit log path> | recover-owner <account>"
         );
         return ExitCode::from(2);
     };
@@ -153,12 +174,9 @@ async fn main() -> ExitCode {
         tokio::spawn(supervise(name, socket, Limits::default(), bus.clone()));
     }
     tokio::spawn(routes::tell(secrets.database(), bus.clone()));
-    porthmos_node::serve(
-        listener,
-        CONNECTION_LIMIT,
-        secrets.database(),
-        Gate::new(log, Groups::default()).with_secrets(secrets.clone()),
-        bus,
-    )
-    .await
+    let gate = Gate::new(log, Groups::default()).with_secrets(secrets.clone());
+    // After the modules have subscribed, so that what it finds at start reaches notify.
+    let directory = database.parent().unwrap_or(&database).to_owned();
+    tokio::spawn(owners::run(gate.clone(), Groups::default(), directory, bus.clone()));
+    porthmos_node::serve(listener, CONNECTION_LIMIT, secrets.database(), gate, bus).await
 }
