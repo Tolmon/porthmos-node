@@ -9,6 +9,7 @@ pub mod checks;
 pub mod control;
 pub mod handler;
 pub mod helper;
+pub mod logs;
 pub mod module;
 pub mod notify;
 pub mod refusals;
@@ -21,7 +22,7 @@ pub mod supervisor;
 pub mod tasks;
 
 /// The modules the package ships, each with its units in `debian/`.
-pub const MODULES: [&str; 7] = [DISCOVERY, METRICS, PROXY, SCRAPE, NOTIFY, CHECKS, REPO];
+pub const MODULES: [&str; 8] = [DISCOVERY, METRICS, PROXY, SCRAPE, NOTIFY, CHECKS, REPO, LOGS];
 const DISCOVERY: &str = "discovery";
 const METRICS: &str = "metrics";
 const PROXY: &str = "proxy";
@@ -29,6 +30,7 @@ const SCRAPE: &str = "scrape";
 const NOTIFY: &str = "notify";
 const CHECKS: &str = "checks";
 const REPO: &str = "repo";
+const LOGS: &str = "logs";
 
 pub use module::check_kernel;
 
@@ -46,7 +48,7 @@ use nix::unistd::{Uid, User};
 use porthmos_api::{
     API_VERSIONS, EVENTS_CAPABILITY, Hello, MAX_MESSAGE_BYTES, Message, checks as checks_wire,
     control::{self as wire, ItemKind},
-    decode, discovery, encode, metrics, negotiate, secret as secret_wire, write,
+    decode, discovery, encode, logs as logs_wire, metrics, negotiate, secret as secret_wire, write,
 };
 use porthmos_audit::Outcome;
 use porthmos_error::Error;
@@ -265,6 +267,10 @@ fn permit(incoming: &Incoming) -> Option<(Role, Pending)> {
         Incoming::Checks(checks_wire::Message::Checks { subject }) => {
             asked(Viewer, "node.checks_read", subject, None, None)
         }
+        // Lines can hold what only some should see, and the patterns that remove secrets miss some.
+        Incoming::Logs(logs_wire::Message::Logs { subject, source, .. }) => {
+            asked(Operator, "node.logs_search", subject, None, Some(logs::resource(source)))
+        }
         Incoming::Metrics(metrics::Message::Metrics { subject, .. }) => {
             asked(Viewer, "node.metrics_read", subject, None, None)
         }
@@ -292,6 +298,7 @@ fn permit(incoming: &Incoming) -> Option<(Role, Pending)> {
         Incoming::Node(Message::Hello(_) | Message::Refused { .. } | Message::EventBatch { .. })
         | Incoming::Discovery(discovery::Message::DiscoveryReport { .. })
         | Incoming::Metrics(metrics::Message::MetricsPage { .. })
+        | Incoming::Logs(logs_wire::Message::LogsPage { .. })
         | Incoming::Checks(checks_wire::Message::ChecksReport { .. })
         | Incoming::Control(wire::Message::ControlPage { .. } | wire::Message::TaskPage { .. })
         | Incoming::Write(write::Message::Changed { .. } | write::Message::TaskQueued { .. })
@@ -327,6 +334,7 @@ async fn converse(
         write::CAPABILITY,
         metrics::CAPABILITY,
         checks_wire::CAPABILITY,
+        logs_wire::CAPABILITY,
     ];
     hello.capabilities.extend(capabilities.map(String::from));
     hello.capabilities.extend(gate.secrets().map(|_| secret_wire::CAPABILITY.into()));
@@ -384,6 +392,12 @@ async fn converse(
                 *pending = None;
                 let (tasks, next) = tasks::page(&database(), after.unwrap_or(0), PAGE_BYTES)?;
                 return send_control(stream, &wire::Message::TaskPage { tasks, next }).await;
+            }
+            Incoming::Logs(question) => {
+                // Still pending while it may be refused, so that one is audited.
+                let page = logs::search(bus, gate, &peer.subject(), uid, &question, answer_by).await?;
+                *pending = None;
+                return send_line(stream, logs_wire::encode(&page)?).await;
             }
             Incoming::Metrics(question) => {
                 *pending = None;
@@ -545,6 +559,7 @@ async fn read(stream: &mut BufReader<UnixStream>) -> Result<Option<Incoming>, Er
             .or_else(|_| secret_wire::decode(&line).map(Incoming::Secret))
             .or_else(|_| metrics::decode(&line).map(Incoming::Metrics))
             .or_else(|_| checks_wire::decode(&line).map(Incoming::Checks))
+            .or_else(|_| logs_wire::decode(&line).map(Incoming::Logs))
             .map(Some)
             .map_err(|_| error),
     }
@@ -559,6 +574,7 @@ enum Incoming {
     Secret(secret_wire::Message),
     Metrics(metrics::Message),
     Checks(checks_wire::Message),
+    Logs(logs_wire::Message),
 }
 
 fn io_error(error: io::Error) -> Error {

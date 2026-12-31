@@ -6,7 +6,7 @@ use std::{
 };
 
 use nix::unistd::{Gid, Group, Uid, User};
-use porthmos_api::{Hello, MAX_MESSAGE_BYTES, Message, decode, discovery, encode, metrics};
+use porthmos_api::{Hello, MAX_MESSAGE_BYTES, Message, decode, discovery, encode, logs, metrics};
 use porthmos_audit::{Actor, AuditLog, Entry, Outcome, Record, Rotation};
 use porthmos_error::Error;
 use porthmos_node::{
@@ -479,7 +479,10 @@ impl Served {
         peer.read_to_end(&mut reply).await.unwrap();
         match &messages(&reply)[..] {
             [Message::Hello(hello), Message::EventBatch { boot, next, lost, events }] => {
-                assert_eq!(hello.capabilities, ["events", "control", "discovery", "write", "metrics", "checks"]);
+                assert_eq!(
+                    hello.capabilities,
+                    ["events", "control", "discovery", "write", "metrics", "checks", "logs"]
+                );
                 Batch { boot: boot.clone(), next: *next, lost: *lost, events: events.clone() }
             }
             other => panic!("{other:?}"),
@@ -687,4 +690,57 @@ async fn metrics_gets_what_discovery_reads_and_answers_through_the_node() {
         let (got, ()) = tokio::join!(ask(&name), module);
         assert!(got.contains(expected), "{got}");
     }
+}
+
+#[tokio::test]
+async fn a_log_search_is_for_operators_and_audited_without_the_text_or_the_lines() {
+    let served = served();
+    let question = logs::Message::Logs {
+        subject: Subject::user(me()),
+        source: logs::Source::File { name: "app".into() },
+        from: 1,
+        to: 2,
+        contains: "needle-asked".into(),
+        cursor: None,
+    };
+    let mut lines = line(&Message::Hello(Hello::new("porthmos 0.1.0")));
+    lines.extend([logs::encode(&question).unwrap(), b"\n".to_vec()].concat());
+
+    // A viewer is refused.
+    let (data, db) = node_store();
+    let gate = Gate::new(open_audit(&data), groups(Some(Role::Viewer)));
+    let (reply, _) = exchange_with(&db, &gate, &lines).await;
+    assert!(String::from_utf8(reply).unwrap().contains("node.needs_operator"));
+    let refused = std::fs::read_to_string(data.path().join("audit.jsonl")).unwrap();
+    assert!(refused.contains("node.logs_search") && !refused.contains("needle"), "{refused}");
+
+    let ask = async || {
+        let mut peer = UnixStream::connect(served.dir.path().join("node.sock")).await.unwrap();
+        peer.write_all(&lines).await.unwrap();
+        let mut reply = Vec::new();
+        peer.read_to_end(&mut reply).await.unwrap();
+        String::from_utf8(reply).unwrap().lines().last().unwrap().to_owned()
+    };
+    assert!(ask().await.contains("node.logs_unavailable"));
+
+    let socket = served.dir.path().join("logs.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    tokio::spawn(supervise("logs", socket, Limits::default(), served.bus.clone()));
+    let mut module = BufReader::new(listener.accept().await.unwrap().0);
+    let page = r#"{"type":"logs_page","lines":[{"text":"needle-asked found-line"}]}"#;
+    let hostile = r#"{"type":"logs_page","lines":[{"text":"\u001b[2J"}]}"#;
+    for (answer, expected) in [(page, page), (hostile, "node.logs_unavailable")] {
+        let answering = async {
+            let mut told = String::new();
+            module.read_line(&mut told).await.unwrap();
+            let id = told.strip_prefix("ask ").and_then(|rest| rest.split(' ').next()).unwrap();
+            module.write_all(format!("answer {id} {answer}\n").as_bytes()).await.unwrap();
+        };
+        let (got, ()) = tokio::join!(ask(), answering);
+        assert!(got.contains(expected), "{got}");
+    }
+    let audit = std::fs::read_to_string(served.data.path().join("audit.jsonl")).unwrap();
+    // Three searches, and the two that got no page are also written as refused.
+    assert_eq!(audit.matches("file/app").count(), 5, "{audit}");
+    assert!(!audit.contains("needle") && !audit.contains("found-line"), "{audit}");
 }

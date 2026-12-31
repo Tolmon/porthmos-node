@@ -11,7 +11,7 @@ use std::{
 use nix::unistd::{Group, User, getgrouplist};
 use porthmos_audit::AuditLog;
 use porthmos_error::Error;
-use tokio::time::Instant;
+use tokio::{sync::Semaphore, time::Instant};
 
 use crate::{refusals::Refusals, secrets::Secrets};
 
@@ -83,6 +83,24 @@ impl Groups {
 /// The most writes of one user in `WINDOW`, so that one account cannot rotate older entries out of the audit log.
 pub const MAX_WRITES: usize = 60;
 const WINDOW: Duration = Duration::from_secs(60 * 60);
+/// The most log searches of one user in `WINDOW`, a page each, counted apart from writes: every one is audited.
+pub const MAX_SEARCHES: usize = 300;
+
+type Taken = HashMap<u32, VecDeque<Instant>>;
+
+/// Takes one of the `most` that `uid` has in `WINDOW`.
+fn take(taken: &Mutex<Taken>, uid: u32, most: usize, code: &'static str) -> Result<(), Error> {
+    let mut all = taken.lock().expect("no holder of the lock panics");
+    let taken = all.entry(uid).or_default();
+    while taken.front().is_some_and(|at| at.elapsed() >= WINDOW) {
+        taken.pop_front();
+    }
+    if taken.len() >= most {
+        return Err(Error::new(code));
+    }
+    taken.push_back(Instant::now());
+    Ok(())
+}
 
 /// What the socket needs to judge a peer. Clones share the allowances.
 ///
@@ -92,13 +110,17 @@ pub struct Gate {
     groups: Groups,
     pub(crate) log: AuditLog,
     pub(crate) refusals: Refusals,
-    writes: Arc<Mutex<HashMap<u32, VecDeque<Instant>>>>,
+    writes: Arc<Mutex<Taken>>,
+    searches: Arc<Mutex<Taken>>,
+    /// One search at a time, for all: the module works on one.
+    pub(crate) searching: Arc<Semaphore>,
     secrets: Option<Arc<Secrets>>,
 }
 
 impl Gate {
     pub fn new(log: AuditLog, groups: Groups) -> Self {
-        Self { groups, refusals: Refusals::new(log.clone()), log, writes: Arc::default(), secrets: None }
+        let (writes, searches, searching) = (Arc::default(), Arc::default(), Arc::new(Semaphore::new(1)));
+        Self { groups, refusals: Refusals::new(log.clone()), log, writes, searches, searching, secrets: None }
     }
 
     /// Lets owners change `secrets`, which must hold the database the socket is served from.
@@ -116,15 +138,11 @@ impl Gate {
 
     /// Takes one of `uid`'s writes, or refuses when the last hour used them all.
     pub(crate) fn take_write(&self, uid: u32) -> Result<(), Error> {
-        let mut writes = self.writes.lock().expect("no holder of the lock panics");
-        let taken = writes.entry(uid).or_default();
-        while taken.front().is_some_and(|at| at.elapsed() >= WINDOW) {
-            taken.pop_front();
-        }
-        if taken.len() >= MAX_WRITES {
-            return Err(Error::new("node.write_limit"));
-        }
-        taken.push_back(Instant::now());
-        Ok(())
+        take(&self.writes, uid, MAX_WRITES, "node.write_limit")
+    }
+
+    /// As `take_write`, for a log search.
+    pub(crate) fn take_search(&self, uid: u32) -> Result<(), Error> {
+        take(&self.searches, uid, MAX_SEARCHES, "node.search_limit")
     }
 }

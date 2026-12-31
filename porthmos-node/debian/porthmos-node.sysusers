@@ -4,6 +4,8 @@ g porthmos-operator -
 g porthmos-owner -
 # Who may open Caddy's admin socket (the `caddy` blueprint); the proxy module's unit adds the group to it.
 g porthmos-caddy -
+# Who may connect to the privileged helper besides the discovery module; the logs module's unit adds the group.
+g porthmos-helper -
 u porthmos-module-discovery - "Porthmos module discovery"
 u porthmos-module-metrics - "Porthmos module metrics"
 u porthmos-module-proxy - "Porthmos module proxy"
@@ -11,3 +13,4 @@ u porthmos-module-scrape - "Porthmos module scrape"
 u porthmos-module-notify - "Porthmos module notify"
 u porthmos-module-checks - "Porthmos module checks"
 u porthmos-module-repo - "Porthmos module repo"
+u porthmos-module-logs - "Porthmos module logs"

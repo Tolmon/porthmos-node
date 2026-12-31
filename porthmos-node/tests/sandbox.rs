@@ -123,6 +123,11 @@ fn a_module_not_started_by_systemd_does_not_run() {
 }
 
 #[test]
+fn a_logs_module_runs_journalctl_and_of_proc_reads_only_the_boot_id() {
+    outbound("logs", &["read the boot id", "run journalctl"]);
+}
+
+#[test]
 fn a_module_with_outbound_access_connects_out_and_takes_no_port() {
     outbound("outbound", &["connect over TCP", "resolve a name"]);
 }

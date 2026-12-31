@@ -10,7 +10,7 @@ use std::{
 use nix::unistd::Uid;
 use porthmos_audit::AuditLog;
 use porthmos_node::{
-    helper::{self, Address, Client, Container, Port, Services, Sources, Unit, UnitFile, Usage},
+    helper::{self, Address, Callers, Client, Container, Port, Services, Sources, Unit, UnitFile, Usage},
     refusals::Refusals,
 };
 use serde_json::{Value, json};
@@ -34,6 +34,11 @@ impl Helper {
 
     /// As `start`, with another answer to whoever asks what a container uses.
     fn start_with(caller: u32, answer: Option<Vec<u8>>, stats: Option<Vec<u8>>) -> Self {
+        Self::serving(Callers { discovery: caller, logs: None }, answer, stats)
+    }
+
+    /// `stats` is the answer to a request about one container: what it uses, or its log.
+    fn serving(callers: Callers, answer: Option<Vec<u8>>, stats: Option<Vec<u8>>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let docker = UnixListener::bind(dir.path().join("docker.sock")).unwrap();
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -45,7 +50,7 @@ impl Helper {
                 let mut request = [0; 1024];
                 let length = stream.read(&mut request).await.unwrap();
                 let request = String::from_utf8_lossy(&request[..length]).into_owned();
-                let answer = if request.contains("/stats") { &stats } else { &answer };
+                let answer = if request.contains("/stats") || request.contains("/logs") { &stats } else { &answer };
                 seen.lock().unwrap().push(request);
                 match answer {
                     Some(answer) => drop(stream.write_all(answer).await),
@@ -56,7 +61,7 @@ impl Helper {
         let listener = UnixListener::bind(dir.path().join("helper.sock")).unwrap();
         let log = AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
         let sources = Sources { docker: dir.path().join("docker.sock"), bus: "/nonexistent".into(), routes: None };
-        tokio::spawn(helper::serve::<()>(listener, caller, sources, Refusals::new(log)));
+        tokio::spawn(helper::serve::<()>(listener, callers, sources, Refusals::new(log)));
         Self { dir, asked }
     }
 
@@ -170,7 +175,7 @@ async fn usage_is_asked_only_of_running_containers_with_an_id_fit_for_a_request(
 #[tokio::test]
 async fn anything_but_the_one_request_is_refused_and_audited_and_docker_is_not_asked() {
     let helper = Helper::start(me(), http("200 OK", "[]"));
-    let long = format!("{{\"operation\":\"containers.list\"{}}}\n", " ".repeat(300));
+    let long = format!("{{\"operation\":\"containers.list\"{}}}\n", " ".repeat(600));
     let refused: [(&[u8], &str); 11] = [
         (b"{\"operation\":\"services.list\",\"args\":[\"ssh\"]}\n", "helper.bad_request"),
         (b"{\"operation\":\"interfaces.list\",\"name\":\"eth0\"}\n", "helper.bad_request"),
@@ -243,7 +248,12 @@ async fn without_docker_it_says_so_and_without_a_helper_the_client_is_done_for()
     let log = AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
     let nowhere = PathBuf::from("/nonexistent/docker.sock");
     let sources = Sources { docker: nowhere.clone(), bus: nowhere, routes: None };
-    let serving = tokio::spawn(helper::serve::<()>(listener, me(), sources, Refusals::new(log)));
+    let serving = tokio::spawn(helper::serve::<()>(
+        listener,
+        Callers { discovery: me(), logs: None },
+        sources,
+        Refusals::new(log),
+    ));
     let stream = UnixStream::connect(dir.path().join("helper.sock")).await.unwrap();
     let mut client = Client::new(stream);
     assert_eq!(client.containers().await.unwrap_err().code, "helper.docker_unavailable");
@@ -339,7 +349,7 @@ async fn services_are_listed_with_two_fixed_calls() {
     let listener = UnixListener::bind(dir.path().join("helper.sock")).unwrap();
     let log = AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
     let sources = Sources { docker: "/nonexistent".into(), bus: dir.path().join("bus.sock"), routes: None };
-    tokio::spawn(helper::serve::<()>(listener, me(), sources, Refusals::new(log)));
+    tokio::spawn(helper::serve::<()>(listener, Callers { discovery: me(), logs: None }, sources, Refusals::new(log)));
 
     let mut client = Client::new(UnixStream::connect(dir.path().join("helper.sock")).await.unwrap());
     let want = Services {
@@ -395,7 +405,7 @@ async fn addresses_come_from_one_fixed_dump() {
     let listener = UnixListener::bind(dir.path().join("helper.sock")).unwrap();
     let log = AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
     let sources = Sources { docker: "/nonexistent".into(), bus: "/nonexistent".into(), routes: Some(near) };
-    tokio::spawn(helper::serve::<()>(listener, me(), sources, Refusals::new(log)));
+    tokio::spawn(helper::serve::<()>(listener, Callers { discovery: me(), logs: None }, sources, Refusals::new(log)));
 
     let mut client = Client::new(UnixStream::connect(dir.path().join("helper.sock")).await.unwrap());
     let want = [
@@ -406,4 +416,93 @@ async fn addresses_come_from_one_fixed_dump() {
     let request = asked.join().unwrap();
     // RTM_GETADDR, a dump, and nothing chosen.
     assert_eq!((request.len(), &request[4..6], &request[12..]), (24, &22u16.to_ne_bytes()[..], &[0; 12][..]));
+}
+
+/// An answer of Docker's to a request for a log, of the given kind.
+fn log_answer(kind: &str, body: &[u8]) -> Option<Vec<u8>> {
+    let head = format!("HTTP/1.0 200 OK\r\nContent-Type: application/vnd.docker.{kind}\r\n\r\n");
+    Some([head.as_bytes(), body].concat())
+}
+
+fn logs_only() -> Callers {
+    Callers { discovery: me().wrapping_add(1), logs: Some(me()) }
+}
+
+#[tokio::test]
+async fn a_containers_newest_lines_are_read_in_frames_or_plain_and_only_by_their_id() {
+    let frame = |stream: u8, text: &str| {
+        let head = [[stream, 0, 0, 0], u32::try_from(text.len()).unwrap().to_be_bytes()].concat();
+        [head, text.into()].concat()
+    };
+    let long = format!("t4 {}\n", "x".repeat(100_000));
+    let framed =
+        [frame(1, "t1 one\n"), frame(2, "t2 two\n"), frame(1, "t3 split "), frame(1, "line\n"), frame(1, &long)];
+    for (kind, body) in [
+        ("multiplexed-stream", framed.concat()),
+        ("raw-stream", format!("t1 one\nt2 two\nt3 split line\n{long}").into_bytes()),
+    ] {
+        let helper = Helper::serving(logs_only(), http("200 OK", &listed()), log_answer(kind, &body));
+        let mut client = Client::new(helper.connect().await);
+        let lines = client.logs("web-1", 1_500_000_000, 2_000_000_007, 3).await.unwrap();
+        assert_eq!(lines[..2], ["t2 two", "t3 split line"], "{kind}");
+        assert_eq!((lines.len(), lines[2].len()), (3, 2048));
+        // Up to now or later, Docker may take the newest itself.
+        client.logs("web-1", 0, u64::MAX, 3).await.unwrap();
+        let asked = helper.asked.lock().unwrap().clone();
+        assert!(asked[3].contains("&since=0.000000000&tail=3 "), "{asked:?}");
+        assert!(
+            asked[1].starts_with(
+                "GET /containers/abc123/logs?stdout=1&stderr=1&timestamps=1&since=1.500000000&until=2.000000007&tail=all "
+            ),
+            "{asked:?}"
+        );
+        assert_eq!(client.logs("web", 0, 1, 1).await.unwrap_err().code, "helper.no_container");
+        // The connection is still good after that.
+        assert_eq!(client.logs("web-1", 0, 1, 1).await.unwrap().len(), 1);
+        assert!(helper.audit().contains("helper.log_read") && helper.audit().contains("web-1"));
+    }
+    for answer in [http("404 Not Found", "{}"), http("200 OK", "no kind named")] {
+        let helper = Helper::serving(logs_only(), http("200 OK", &listed()), answer);
+        let mut client = Client::new(helper.connect().await);
+        assert_eq!(client.logs("web-1", 0, 1, 1).await.unwrap_err().code, "helper.logs_unavailable");
+    }
+}
+
+#[tokio::test]
+async fn an_idle_client_learns_that_the_helper_is_gone() {
+    let (near, far) = UnixStream::pair().unwrap();
+    let client = Client::new(near);
+    assert!(timeout(Duration::from_millis(100), client.closed()).await.is_err());
+    drop(far);
+    timeout(Duration::from_secs(5), client.closed()).await.expect("it is told");
+}
+
+#[tokio::test]
+async fn each_caller_may_ask_only_its_own_and_only_with_arguments_that_hold() {
+    let ask = |container: &str, since: u64, until: u64, lines: u32| {
+        let request = json!({
+            "operation": "containers.logs", "container": container, "since_ns": since, "until_ns": until,
+            "lines": lines,
+        });
+        format!("{request}\n")
+    };
+    let logs = Helper::serving(logs_only(), http("200 OK", &listed()), None);
+    let discovery = Helper::start(me(), http("200 OK", &listed()));
+    let refused = [
+        (&discovery, ask("web-1", 0, 1, 1), "helper.not_allowed"),
+        (&logs, "{\"operation\":\"containers.list\"}\n".into(), "helper.not_allowed"),
+        (&logs, "{\"operation\":\"services.list\"}\n".into(), "helper.not_allowed"),
+        (&logs, "{\"operation\":\"containers.logs\"}\n".into(), "helper.bad_request"),
+        (&logs, "{\"operation\":\"containers.logs\",\"container\":\"web-1\"}\n".into(), "helper.bad_request"),
+        (&logs, ask("web-1/../x", 0, 1, 1), "helper.bad_request"),
+        (&logs, ask("web-1?tail=all", 0, 1, 1), "helper.bad_request"),
+        (&logs, ask("web 1\r\n", 0, 1, 1), "helper.bad_request"),
+        (&logs, ask("web-1", 2, 1, 1), "helper.bad_request"),
+        (&logs, ask("web-1", 0, 1, 0), "helper.bad_request"),
+        (&logs, ask("web-1", 0, 1, 501), "helper.bad_request"),
+    ];
+    for (helper, request, code) in refused {
+        assert_eq!(helper.said(request.as_bytes()).await, format!("{{\"error\":\"{code}\"}}\n"), "{request}");
+    }
+    assert!(logs.asked.lock().unwrap().is_empty() && discovery.asked.lock().unwrap().is_empty());
 }
