@@ -188,7 +188,7 @@ impl Service {
 
     async fn apply(&self, app: App) -> Reply {
         let (project, environment, name) = ("shop".into(), "prod".into(), "web".into());
-        self.ask(Request::Apply { project, environment, name, app }).await
+        self.ask(Request::Apply { project, environment, name, app, secrets: Default::default() }).await
     }
 
     async fn remove(&self) -> Reply {
@@ -241,7 +241,7 @@ async fn an_app_is_created_replaced_and_removed_in_one_shape() {
         json!({
             "Image": "nginx:1", "Env": ["TOKEN=hunter2"], "ExposedPorts": { "80/tcp": {} },
             "Labels": {
-                "porthmos.app": "shop/prod/web", "porthmos.spec": deploy::spec(&app("nginx:1")),
+                "porthmos.app": "shop/prod/web", "porthmos.spec": deploy::spec(&app("nginx:1"), &Default::default()),
                 "porthmos.image": "nginx:1", "porthmos.digest": "sha256:2",
             },
             "HostConfig": {

@@ -167,7 +167,7 @@ async fn main() -> ExitCode {
     tokio::spawn(checks::run(secrets.clone(), bus.clone()));
     tokio::spawn(repo::run(secrets.clone(), bus.clone()));
     tokio::spawn(reconcile::run(secrets.database(), bus.clone()));
-    tokio::spawn(reconcile::run_apps(secrets.database(), log.clone(), bus.clone(), deploy::SOCKET.into()));
+    tokio::spawn(reconcile::run_apps(secrets.clone(), log.clone(), bus.clone(), deploy::SOCKET.into()));
     tokio::spawn(logs::run(secrets.database(), bus.clone()));
     for name in porthmos_node::MODULES {
         let socket = PathBuf::from(format!("/run/porthmos-modules/{name}.sock"));

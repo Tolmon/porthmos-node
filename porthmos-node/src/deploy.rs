@@ -1,8 +1,8 @@
 //! `porthmos-deploy`: it runs as root and changes Docker for exactly one user, the Node's.
 //!
 //! It is asked three things, one line each: run this app (`apply`), take it away (`remove`), and say what runs
-//! (`report`). An app is a name, an image, ports and plain environment variables, and there is no field for
-//! anything else: it builds every request to Docker itself. No mount, device, capability, host network,
+//! (`report`). An app is a name, an image, ports and environment variables, with the values of those that are
+//! secret references beside it, and there is no field for anything else: it builds every request to Docker itself. No mount, device, capability, host network,
 //! privileged mode or command can be asked for, and an image that declares a volume is refused. Ports are
 //! published on 127.0.0.1 only. It changes only the containers it made, by their name and label, and removes only
 //! images that its own pulls brought and that no container uses.
@@ -81,8 +81,20 @@ const ASK_TIME: Duration = Duration::from_secs(15 * 60);
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Request {
-    Apply { project: String, environment: String, name: String, app: App },
-    Remove { project: String, environment: String, name: String },
+    Apply {
+        project: String,
+        environment: String,
+        name: String,
+        app: App,
+        /// For each variable of `app` that is a secret reference. Never logged, audited or put in an answer.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        secrets: Values,
+    },
+    Remove {
+        project: String,
+        environment: String,
+        name: String,
+    },
     Report {},
 }
 
@@ -108,9 +120,22 @@ pub struct Running {
     pub digest: String,
 }
 
-/// What tells one app description from another.
-pub fn spec(app: &App) -> String {
-    let text = serde_json::to_vec(app).expect("text and numbers always serialize");
+/// A secret's value and which version of it. No `Debug`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Secret {
+    pub version: u64,
+    pub value: String,
+}
+
+/// By the variable's name.
+pub type Values = BTreeMap<String, Secret>;
+
+/// What tells one app description from another: of a secret its reference and version, never its value.
+pub fn spec(app: &App, versions: &BTreeMap<String, u64>) -> String {
+    // Without secrets as it always was, so that what runs is still known.
+    let text = if versions.is_empty() { serde_json::to_vec(app) } else { serde_json::to_vec(&(app, versions)) };
+    let text = text.expect("text and numbers always serialize");
     Sha256::digest(text).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -179,6 +204,22 @@ fn image(text: &str) -> Option<(&str, &str)> {
     }
     // Without either, Docker would pull every tag.
     Some((repository, digest.or(tag).unwrap_or("latest")))
+}
+
+/// `app` with each reference that has a value replaced by it. A value without a reference is refused; a
+/// reference left without one is refused by `refused`.
+pub fn filled(app: &App, secrets: &Values) -> Result<App, &'static str> {
+    let mut filled = app.clone();
+    let mut used = 0;
+    for (key, value) in &mut filled.env {
+        if value.starts_with("secret://")
+            && let Some(secret) = secrets.get(key)
+        {
+            value.clone_from(&secret.value);
+            used += 1;
+        }
+    }
+    (used == secrets.len()).then_some(filled).ok_or("deploy.env_refused")
 }
 
 /// Why an app is not taken, as a code. The Node asks too, so that a plan says it beforehand.
@@ -572,7 +613,7 @@ impl Docker {
     }
 
     /// Creates and starts `app` under `id`'s name, which is free, and watches it.
-    async fn start(&self, id: &Id, app: &App, image: &str, digest: &str) -> Result<(), &'static str> {
+    async fn start(&self, id: &Id, app: &App, spec: &str, image: &str, digest: &str) -> Result<(), &'static str> {
         let env: Vec<String> = app.env.iter().map(|(key, value)| format!("{key}={value}")).collect();
         let (mut exposed, mut bindings) = (serde_json::Map::new(), BTreeMap::<String, Vec<Value>>::new());
         for port in &app.ports {
@@ -588,7 +629,7 @@ impl Docker {
             "Image": image,
             "Env": env,
             "ExposedPorts": exposed,
-            "Labels": { APP: id.app, SPEC: spec(app), IMAGE: app.image, DIGEST: digest },
+            "Labels": { APP: id.app, SPEC: spec, IMAGE: app.image, DIGEST: digest },
             "HostConfig": {
                 "NetworkMode": "bridge",
                 "PortBindings": bindings,
@@ -631,13 +672,13 @@ impl Docker {
     }
 
     /// Pulls, then replaces what runs; if the new one does not keep running, the old one is back.
-    async fn apply(&self, id: &Id, app: &App) -> Result<(), &'static str> {
+    async fn apply(&self, id: &Id, app: &App, spec: &str) -> Result<(), &'static str> {
         let (repository, version) = image(&app.image).ok_or("deploy.image_refused")?;
         self.recover(id).await?;
         let current = self.inspect(&id.container).await?;
         match &current {
             Some(current) if !current.ours(id) => return Err("deploy.name_taken"),
-            Some(current) if current.label(SPEC) == Some(&spec(app)) && current.accepted() && current.running() => {
+            Some(current) if current.label(SPEC) == Some(spec) && current.accepted() && current.running() => {
                 return Ok(());
             }
             Some(_) => {}
@@ -664,7 +705,7 @@ impl Docker {
                 self.rename(&id.container, &format!("{}{OLD}", id.container)).await?;
                 self.must("POST", &format!("/containers/{}{OLD}/stop?t=10", id.container), None).await?;
             }
-            self.start(id, app, &reference, &digest).await
+            self.start(id, app, spec, &reference, &digest).await
         }
         .await;
         match made {
@@ -718,16 +759,21 @@ impl Service {
     async fn answer(&self, uid: u32, request: Request) -> Reply {
         let (operation, parts, app) = match &request {
             Request::Report {} => return self.docker.apps().await.map_or_else(error, Reply::Apps),
-            Request::Apply { project, environment, name, app } => ("apply", [project, environment, name], Some(app)),
+            Request::Apply { project, environment, name, app, secrets } => {
+                ("apply", [project, environment, name], Some((app, secrets)))
+            }
             Request::Remove { project, environment, name } => ("remove", [project, environment, name], None),
         };
         let [project, environment, name] = parts;
-        let checked = match app {
-            Some(app) => refused(project, environment, name, app),
-            None => Ok(()),
-        };
-        let id = match checked.and_then(|()| Id::new(project, environment, name)) {
-            Ok(id) => id,
+        // With the values in place, and what it is known by without them.
+        let checked = app.map(|(app, secrets)| {
+            let versions = secrets.iter().map(|(key, secret)| (key.clone(), secret.version)).collect();
+            let full = filled(app, secrets)?;
+            refused(project, environment, name, &full).map(|()| (full, spec(app, &versions)))
+        });
+        let checked = checked.transpose().and_then(|app| Ok((Id::new(project, environment, name)?, app)));
+        let (id, app) = match checked {
+            Ok(checked) => checked,
             Err(code) => {
                 refuse(&self.refusals, Some(uid), code);
                 return error(code);
@@ -735,7 +781,7 @@ impl Service {
         };
         // What is changed and to what; of the environment only the names.
         let mut payload = json!({ "uid": uid, "operation": operation, "app": id.app });
-        if let Some(app) = app {
+        if let Some((app, _)) = &app {
             payload["image"] = json!(app.image);
             payload["ports"] = json!(app.ports);
             payload["env"] = json!(app.env.keys().collect::<Vec<_>>());
@@ -751,7 +797,7 @@ impl Service {
             return error("deploy.audit_failed");
         }
         let done = match app {
-            Some(app) => self.docker.apply(&id, app).await,
+            Some((app, spec)) => self.docker.apply(&id, &app, &spec).await,
             None => self.docker.remove(&id).await,
         };
         // After a failure too: what was pulled for it is not needed. What stays behind is not the request's failure.
@@ -919,6 +965,21 @@ mod tests {
         ] {
             assert_eq!(image(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn a_secret_value_takes_the_place_of_its_reference_only() {
+        let env = [("TOKEN".into(), "secret://s/p/token".into()), ("MODE".into(), "x".into())].into();
+        let app = App { image: "nginx".into(), ports: Vec::new(), env };
+        let value = |key: &str| Values::from([(key.into(), Secret { version: 1, value: "hunter2".into() })]);
+        assert_eq!(filled(&app, &value("TOKEN")).unwrap().env["TOKEN"], "hunter2");
+        for key in ["MODE", "OTHER"] {
+            assert_eq!(filled(&app, &value(key)), Err("deploy.env_refused"), "{key}");
+        }
+        let unfilled = filled(&app, &Values::new()).unwrap();
+        assert_eq!(refused("s", "p", "w", &unfilled), Err("deploy.env_refused"));
+        let version = |version| spec(&app, &[("TOKEN".into(), version)].into());
+        assert_ne!(version(1), version(2));
     }
 
     #[test]

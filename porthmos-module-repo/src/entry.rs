@@ -71,7 +71,7 @@ pub struct App {
     pub image: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<Port>,
-    /// Plain values only.
+    /// Plain text, or a `secret://` reference; never a secret's value.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
 }

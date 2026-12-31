@@ -15,7 +15,7 @@ use std::{
 
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
-use porthmos_manifest::Tls as ProxyTls;
+use porthmos_manifest::{SecretRef, Tls as ProxyTls};
 use porthmos_module_repo::{App, Polled, Port, Repo, Route, Tls, project_name};
 use porthmos_ops::Subject;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -28,7 +28,7 @@ use crate::{
     PROXY,
     bus::{Bus, Event},
     control::{self, Kind},
-    deploy, handler,
+    deploy, handler, secrets,
 };
 use apps::{Deployed, Step, Waiting};
 
@@ -169,6 +169,25 @@ fn believable(polled: &Polled) -> bool {
         && polled.apps.keys().all(|name| plain(name, b"-"))
 }
 
+/// The secrets an app names, as variable to newest version, if the app can be taken. A project names only its
+/// own environment's: the name in a repository's manifest is the repository's word, `project` is the server's.
+fn checked(
+    db: &Connection, project: &str, environment: &str, name: &str, app: &App,
+) -> Result<BTreeMap<String, u64>, &'static str> {
+    let (mut versions, mut blank) = (BTreeMap::new(), deploy::Values::new());
+    for (key, value) in app.env.iter().filter(|(_, value)| value.starts_with("secret://")) {
+        let own = SecretRef::parse(value).is_some_and(|one| one.project == project && one.environment == environment);
+        if !own {
+            return Err("deploy.secret_refused");
+        }
+        let version = secrets::newest(db, value).map_err(|_| "node.store_failed")?.ok_or("deploy.secret_missing")?;
+        versions.insert(key.clone(), version);
+        blank.insert(key.clone(), deploy::Secret { version, value: String::new() });
+    }
+    deploy::refused(project, environment, name, &deploy::filled(app, &blank)?)?;
+    Ok(versions)
+}
+
 /// The plan to get from the desired entry and the approved apps to what was read, and what makes it so; `None`
 /// when there is nothing to do or nothing usable was read. An error is why it cannot be applied.
 fn plan(
@@ -204,24 +223,26 @@ fn plan(
     let mut not_applied = polled.not_applied.clone();
     for (app_name, offered) in &polled.apps {
         let one = had_here.and_then(|had| had.get(app_name));
-        let taken = offered.as_ref().filter(|app| match deploy::refused(project, environment, app_name, app) {
-            Ok(()) => true,
+        let taken = offered.as_ref().and_then(|app| match checked(db, project, environment, app_name, app) {
+            Ok(versions) => Some((app, versions)),
             Err(code) => {
                 not_applied.push(format!("app/{app_name} {code}"));
-                false
+                None
             }
         });
         match (taken, one) {
             // Left as it is, whatever the repository now asks: never partly run, and not taken away.
             (None, Some(one)) => drop(apps.insert(app_name.clone(), one.clone())),
             (None, None) => {}
-            (Some(app), Some(one)) if one.app == *app && one.state != Step::Failed => {
+            (Some((app, versions)), Some(one))
+                if one.app == *app && one.secrets == versions && one.state != Step::Failed =>
+            {
                 apps.insert(app_name.clone(), one.clone());
             }
-            (Some(app), one) => {
+            (Some((app, versions)), one) => {
                 let shown = if one.is_some() { &mut apps_changed } else { &mut apps_added };
                 shown.insert(app_name.clone(), Shown::from(app));
-                apps.insert(app_name.clone(), Deployed::new(app.clone()));
+                apps.insert(app_name.clone(), Deployed::new(app.clone(), versions));
             }
         }
     }
@@ -262,16 +283,27 @@ fn plan(
         return Err("reconcile.too_large".into());
     }
     let changes: Vec<&String> = apps_added.keys().chain(apps_changed.keys()).chain(&apps_removed).collect();
-    // All that an approval stands for.
-    let bound = json!([name, repo.url, repo.branch, host, commit, before, after, not_applied, changes]);
+    // All that an approval stands for: of secrets the versions, never the values.
+    let versions: BTreeMap<&String, &BTreeMap<String, u64>> =
+        apps.iter().flatten().map(|(name, one)| (name, &one.secrets)).collect();
+    let bound = json!([name, repo.url, repo.branch, host, commit, before, after, not_applied, changes, versions]);
     let new = |(host, _): &(&String, &Route)| !current.contains_key(*host);
     let owned = |(host, route): (&String, &Route)| (host.clone(), route.clone());
-    let warnings = apps_added
+    let mut warnings: Vec<String> = apps_added
         .iter()
         .chain(&apps_changed)
         .filter(|(_, app)| !app.image.contains('@'))
         .map(|(name, _)| format!("{name}: no digest, so a tag that moves in the registry is not noticed"))
         .collect();
+    for name in apps_added.keys().chain(apps_changed.keys()) {
+        let Some(one) = apps.as_ref().and_then(|apps| apps.get(name)) else { continue };
+        for (key, version) in &one.secrets {
+            let reference = &one.app.env[key];
+            warnings.push(format!(
+                "{name}: {key} is {reference} version {version}; Docker keeps a variable on disk in clear and shows it"
+            ));
+        }
+    }
     let plan = Plan {
         id: digest(bound.to_string().as_bytes()),
         commit: commit.clone(),
@@ -567,6 +599,8 @@ pub fn status(db: &Connection) -> Result<Map<String, Value>, Error> {
         if let Some(approved) = approved.as_object_mut() {
             approved.remove("waiting");
         }
+        let apps = approved.get_mut("apps").and_then(Value::as_object_mut);
+        apps.into_iter().flat_map(|apps| apps.values_mut()).for_each(|one| control::env_names(one.get_mut("app")));
         let one = json!({
             "environment": state.environment, "last_poll": state.polled_at, "commit": commit,
             "pending": state.pending, "approved": approved, "error": state.error, "drifted": drifted,
@@ -618,7 +652,7 @@ mod tests {
     use porthmos_module_repo::{Route, Tls};
 
     use super::*;
-    use crate::store;
+    use crate::{secrets::Secrets, store};
 
     struct Node {
         dir: tempfile::TempDir,
@@ -630,7 +664,10 @@ mod tests {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
-            let db = store::open(&dir.path().join("node.db"), store::MIGRATIONS).unwrap();
+            // Of its own, as the secret store puts its key in a folder beside the database's.
+            std::fs::create_dir(dir.path().join("data")).unwrap();
+            std::fs::set_permissions(dir.path().join("data"), PermissionsExt::from_mode(0o700)).unwrap();
+            let db = store::open(&dir.path().join("data/node.db"), store::MIGRATIONS).unwrap();
             let log = AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
             let mut node = Self { dir, db, log };
             node.watch("shop");
@@ -639,6 +676,10 @@ mod tests {
 
         fn set(&mut self, kind: Kind, name: &str, body: Option<&str>) {
             control::change(&mut self.db, &self.log, &Subject::user("root"), kind, name, body).unwrap();
+        }
+
+        fn secrets(&self) -> Arc<Secrets> {
+            Arc::new(Secrets::open(&self.dir.path().join("data/node.db"), self.log.clone()).unwrap())
         }
 
         fn watch(&mut self, project: &str) {
@@ -866,7 +907,13 @@ mod tests {
                 let image = request["app"]["image"].as_str().unwrap_or_default();
                 let name = request["name"].as_str().unwrap_or_default();
                 let operation = request["operation"].as_str().unwrap();
-                kept.lock().unwrap().push(format!("{operation} {name} {image}").trim_end().to_owned());
+                let secrets: String = request["secrets"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, one)| format!(" {key}={}@{}", one["value"].as_str().unwrap(), one["version"]))
+                    .collect();
+                kept.lock().unwrap().push(format!("{operation} {name} {image}{secrets}").trim_end().to_owned());
                 let reply =
                     if image.contains("bad") { r#"{"error":"deploy.start_failed"}"# } else { r#"{"done":true}"# };
                 stream.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
@@ -891,13 +938,12 @@ mod tests {
 
     /// Carries out all that is approved, and gives the events.
     async fn drive(node: Node, socket: &std::path::Path) -> (Node, Vec<String>) {
-        let Node { dir, db, log } = node;
-        let database = Mutex::new(db);
+        let secrets = node.secrets();
         let events = Mutex::new(Vec::new());
         let send = |event: Event| events.lock().unwrap().push(format!("{} {}", event.kind, event.about));
         let mut driver = apps::Driver::default();
-        while driver.turn(&database, &log, socket, &send).await.ok().expect("the service answers") {}
-        (Node { dir, db: database.into_inner().unwrap(), log }, events.into_inner().unwrap())
+        while driver.turn(&secrets, &node.log, socket, &send).await.ok().expect("the service answers") {}
+        (node, events.into_inner().unwrap())
     }
 
     #[tokio::test]
@@ -933,6 +979,7 @@ mod tests {
         assert_eq!((&status["approved"]["state"], &status["drifted"]), (&json!("applied"), &json!(false)));
         assert_eq!(status["pending"], Value::Null);
         assert_eq!(status["approved"]["apps"]["web"]["state"], "applied");
+        assert!(!status.to_string().contains("hunter2"), "names only");
 
         // A new image that does not start: the old route stays, the new one is not written, and it is planned again.
         let two = with_apps(
@@ -961,6 +1008,77 @@ mod tests {
         let (node, _) = drive(node, &socket).await;
         assert_eq!(*asked.lock().unwrap(), ["remove web", "apply site nginx:3", "remove api"]);
         assert!(!node.desired().unwrap().contains("routes"));
+    }
+
+    #[tokio::test]
+    async fn a_secret_reaches_the_service_and_nothing_else() {
+        let mut node = Node::new();
+        let (socket, asked) = service(node.dir.path());
+        let secrets = node.secrets();
+        let owner = Subject::user("root");
+        let token = "secret://shop/prod/token";
+        secrets.set(token, b"s3cr3t-one", &owner).unwrap();
+        secrets.set("secret://blog/prod/token", b"not-yours", &owner).unwrap();
+
+        let app = |reference: &str, host: u16| {
+            let port = Port { host: host.try_into().unwrap(), container: 80.try_into().unwrap() };
+            let env = [("TOKEN".into(), reference.into())].into();
+            Some(App { image: "nginx:1".into(), ports: vec![port], env })
+        };
+        let mut polled = polled("shop", 'a', &[]);
+        polled.apps = [
+            ("web".to_owned(), app(token, 8080)),
+            ("other".to_owned(), app("secret://blog/prod/token", 8081)),
+            ("dev".to_owned(), app("secret://shop/dev/token", 8082)),
+            ("unset".to_owned(), app("secret://shop/prod/unset", 8083)),
+        ]
+        .into();
+        node.step(std::slice::from_ref(&polled), None);
+        let pending = node.status("shop")["pending"].clone();
+        assert_eq!(pending["apps_added"].as_object().unwrap().keys().collect::<Vec<_>>(), ["web"]);
+        let refused = ["app/dev deploy.secret_refused", "app/other deploy.secret_refused"];
+        assert_eq!(
+            pending["not_applied"],
+            json!(["app/web", refused[0], refused[1], "app/unset deploy.secret_missing"])
+        );
+        assert!(pending["warnings"].to_string().contains("TOKEN is secret://shop/prod/token version "));
+
+        // A new value is a new plan: the one that was shown approves nothing.
+        let first = node.plan("shop");
+        secrets.set(token, b"s3cr3t-two", &owner).unwrap();
+        assert_eq!(node.approve(&first).unwrap_err().code, "node.reconcile_stale");
+        node.step(&[], None);
+        node.approve(&node.plan("shop")).unwrap();
+        // Set again after the approval: the value nobody approved is not deployed.
+        secrets.set(token, b"s3cr3t-three", &owner).unwrap();
+        let (mut node, events) = drive(node, &socket).await;
+        assert_eq!(events[0], "deploy.failed shop web deploy.secret_changed");
+        assert!(asked.lock().unwrap().is_empty());
+
+        node.step(&[], None);
+        node.approve(&node.plan("shop")).unwrap();
+        let (mut node, events) = drive(node, &socket).await;
+        assert_eq!(events, ["deploy.applied shop web"]);
+        let sent = asked.lock().unwrap().join("\n");
+        assert!(sent.starts_with("apply web nginx:1 TOKEN=s3cr3t-three@"), "{sent}");
+        node.step(&[], None);
+        assert_eq!(node.status("shop")["pending"], Value::Null);
+
+        // Rotated: planned again, once.
+        secrets.set(token, b"s3cr3t-four", &owner).unwrap();
+        node.step(&[], None);
+        assert!(node.status("shop")["pending"]["apps_changed"]["web"].is_object());
+
+        let status = control::status(&mut node.db).unwrap();
+        assert_eq!(status["desired"]["shop/prod"]["body"]["apps"]["web"]["env"], json!(["TOKEN"]));
+        assert_eq!(status["reconcile"]["shop"]["approved"]["apps"]["web"]["app"]["env"], json!(["TOKEN"]));
+        drop((secrets, node.db));
+        for file in ["data/node.db", "audit.jsonl"] {
+            let kept = std::fs::read(node.dir.path().join(file)).unwrap();
+            let kept = String::from_utf8_lossy(&kept);
+            assert!(!kept.contains("s3cr3t") && !kept.contains("not-yours"), "{file}");
+        }
+        assert!(!format!("{status}{events:?}").contains("s3cr3t"));
     }
 
     #[tokio::test]

@@ -128,7 +128,7 @@ echo "== a commit becomes a plan, and nothing is applied, whatever the repositor
 await 60 pending
 first=$(pending)
 said '.pending.added["a.reconcile.test"].port == '$app_port
-said '.pending.not_applied == ["app/web secrets"]'
+said '.pending.not_applied == ["app/web secret files"]'
 sleep 8
 [ "$(pending)" = "$first" ] || fail "another poll gave another plan"
 node control "$db" status | jq -e '.desired["blog/dev"] == null' >/dev/null || fail "applied without approval"
