@@ -143,7 +143,8 @@ check cpu <<<'{"type":"cpu","above":50,"group":"load","interval":10}'
 for name in disk disks memory cpu; do await 40 stands "$name" passing; done
 await 40 heard check.failed load
 why low | grep -q 'memory at [0-9]*%, above 1%' || fail "low: $(why low)"
-dd if=/dev/zero of="$mounted/full" bs=1M count=55 status=none
+# Until there is no room left, which dd reports as a failure.
+dd if=/dev/zero of="$mounted/full" bs=1M status=none 2>/dev/null || true
 busy=()
 for _ in $(seq "$(nproc)"); do
     sh -c 'while :; do :; done' &
