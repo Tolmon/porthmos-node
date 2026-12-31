@@ -152,11 +152,23 @@ async fn usage_is_asked_only_of_running_containers_with_an_id_fit_for_a_request(
     let stats = json!({
         "cpu_stats": {"cpu_usage": {"total_usage": 5}, "system_cpu_usage": 50, "online_cpus": 2},
         "memory_stats": {"usage": 900, "stats": {"inactive_file": 100}},
+        "networks": {
+            "eth0": {"rx_bytes": 7, "tx_bytes": 3, "rx_packets": 1},
+            "eth1": {"rx_bytes": 1, "tx_bytes": 1},
+        },
         "name": "/hunter2"
     });
     let helper = Helper::start_with(me(), http("200 OK", &listed.to_string()), http("200 OK", &stats.to_string()));
     let mut client = Client::new(helper.connect().await);
-    let used = Usage { id: "abc123".into(), cpu_ns: 5, system_ns: 50, cpus: 2, memory_bytes: 800 };
+    let used = Usage {
+        id: "abc123".into(),
+        cpu_ns: 5,
+        system_ns: 50,
+        cpus: 2,
+        memory_bytes: 800,
+        rx_bytes: Some(8),
+        tx_bytes: Some(4),
+    };
     assert_eq!(client.usage().await.unwrap(), [used]);
     let asked = helper.asked.lock().unwrap().clone();
     assert_eq!(

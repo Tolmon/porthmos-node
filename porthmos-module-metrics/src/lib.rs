@@ -55,7 +55,15 @@ struct Open {
     cpu: Mean,
     interfaces: Vec<(String, Mean, Mean)>,
     /// By name, for the containers of the last one.
-    container_cpu: HashMap<String, Mean>,
+    containers: HashMap<String, ContainerMeans>,
+}
+
+/// What of a container is averaged; the rest is as last read.
+#[derive(Default)]
+struct ContainerMeans {
+    cpu: Mean,
+    rx: Mean,
+    tx: Mean,
 }
 
 #[derive(Default)]
@@ -80,7 +88,7 @@ impl Mean {
 impl Open {
     fn new(at: u64) -> Self {
         let sample = Sample { at, ..Sample::default() };
-        Self { sample, cpu: Mean::default(), interfaces: Vec::new(), container_cpu: HashMap::new() }
+        Self { sample, cpu: Mean::default(), interfaces: Vec::new(), containers: HashMap::new() }
     }
 
     fn add(&mut self, mut next: Sample) {
@@ -94,8 +102,10 @@ impl Open {
         for container in next.containers.iter().flatten() {
             // shortcut: names that have gone are kept until the stretch ends, so a long one under churn holds
             // many; bound it if that shows.
-            let mean = self.container_cpu.entry(container.name.clone()).or_default();
-            mean.add(container.cpu_millicores.map(f64::from));
+            let means = self.containers.entry(container.name.clone()).or_default();
+            means.cpu.add(container.cpu_millicores.map(f64::from));
+            means.rx.add(container.rx_per_second.map(|rate| rate as f64));
+            means.tx.add(container.tx_per_second.map(|rate| rate as f64));
         }
         for interface in std::mem::take(&mut next.interfaces) {
             let found = self.interfaces.iter().position(|(name, ..)| *name == interface.name);
@@ -125,8 +135,11 @@ impl Open {
         });
         let mut sample = self.sample;
         for container in sample.containers.iter_mut().flatten() {
-            let mean = self.container_cpu.get(&container.name).and_then(Mean::get);
-            container.cpu_millicores = mean.map(|millicores| millicores.round() as u32);
+            let means = self.containers.get(&container.name);
+            let cpu = means.and_then(|means| means.cpu.get());
+            container.cpu_millicores = cpu.map(|millicores| millicores.round() as u32);
+            container.rx_per_second = means.and_then(|means| means.rx.get()).map(|rate| rate as u64);
+            container.tx_per_second = means.and_then(|means| means.tx.get()).map(|rate| rate as u64);
         }
         Sample { cpu_percent: self.cpu.get().map(|cpu| cpu as f32), interfaces: interfaces.collect(), ..sample }
     }
@@ -358,6 +371,8 @@ fn reading(at: u64, report: &Report) -> Sample {
             state: c.state.clone(),
             cpu_millicores: c.cpu_millicores,
             memory_bytes: c.memory_bytes,
+            rx_per_second: c.rx_per_second,
+            tx_per_second: c.tx_per_second,
         };
         let mut all: Vec<ContainerState> = all.iter().map(state).collect();
         // The running ones are the ones to keep.
@@ -478,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn a_containers_cpu_is_averaged_and_its_memory_is_the_last() {
+    fn a_containers_rates_are_averaged_and_its_memory_is_the_last() {
         let folder = tempfile::tempdir().unwrap();
         let mut recorder = Recorder::new(folder.path().into());
         for (second, cpu, memory) in [(1, None, 10), (5, Some(1000), 20), (10, Some(2000), 30), (70, Some(0), 40)] {
@@ -487,6 +502,8 @@ mod tests {
                 state: "running".into(),
                 cpu_millicores: cpu,
                 memory_bytes: Some(memory),
+                rx_per_second: cpu.map(u64::from),
+                tx_per_second: cpu.map(|cpu| u64::from(cpu) * 2),
                 ..Container::default()
             };
             let report = Report { containers: Some(vec![web]), ..Report::default() };
@@ -495,6 +512,7 @@ mod tests {
         let (samples, _) = read(&recorder, 0, u64::MAX);
         let web = &samples[0].containers.as_ref().unwrap()[0];
         assert_eq!((web.cpu_millicores, web.memory_bytes), (Some(1500), Some(30)));
+        assert_eq!((web.rx_per_second, web.tx_per_second), (Some(1500), Some(3000)));
     }
 
     #[test]

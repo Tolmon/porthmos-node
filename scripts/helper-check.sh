@@ -67,7 +67,7 @@ echo "$use"
 python3 -c '
 import json, sys
 got = json.loads(sys.argv[1])["usage"]
-assert len(got) == 1 and set(got[0]) == {"id", "cpu_ns", "system_ns", "cpus", "memory_bytes"}, got
+assert len(got) == 1 and set(got[0]) == {"id", "cpu_ns", "system_ns", "cpus", "memory_bytes", "rx_bytes", "tx_bytes"}, got
 assert got[0]["memory_bytes"] > 0 and got[0]["system_ns"] > got[0]["cpu_ns"] and got[0]["cpus"] > 0, got
 ' "$use" || fail "the usage"
 
