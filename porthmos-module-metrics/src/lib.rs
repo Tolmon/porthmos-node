@@ -1,11 +1,13 @@
-//! A server's figures over time, one sample a minute, kept for a week in the module's own folder.
+//! A server's figures over time, kept in the module's own folder: one sample a minute for a week, then one an
+//! hour for a year.
 //!
 //! It reads nothing from the server: it records the reports the discovery module made, which the Node passes on.
 //!
-//! One file a day, `<days since the Unix epoch>.jsonl`, one sample a line. Only this crate reads them.
+//! One file a day, `<days since the Unix epoch>.jsonl`, one sample a line. Before it is removed, the day is
+//! averaged into `<day>.hours.jsonl`. Only this crate reads them.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -22,10 +24,17 @@ use porthmos_api::{
 
 /// The stretch one sample covers.
 pub const RESOLUTION_MS: u64 = 60_000;
-/// The days kept before today.
+/// The days of minutes kept before today.
 pub const KEPT_DAYS: u64 = 7;
-/// The most the files take; past it the oldest day goes, though it is not a week old.
+/// The days of hours kept before today.
+pub const KEPT_HOURLY_DAYS: u64 = 365;
+/// The most the files take; past it the oldest day of minutes goes, though it is not a week old.
 pub const MAX_BYTES: u64 = 64 << 20;
+/// Of `MAX_BYTES`, the part the hours may take is one in this many; past it the oldest of them go.
+const HOURS_SHARE: u64 = 8;
+const HOUR_MS: u64 = 3_600_000;
+const MINUTES: &str = ".jsonl";
+const HOURS: &str = ".hours.jsonl";
 const DAY_MS: u64 = 86_400_000;
 /// Room for the samples of a page, and so the longest one, leaving the rest of the message for its frame.
 const PAGE_BYTES: usize = MAX_MESSAGE_BYTES - 1024;
@@ -150,7 +159,7 @@ impl Recorder {
         let mut line = fit(&mut sample)?;
         line.push(b'\n');
         let today = sample.at / DAY_MS;
-        let mut file = OpenOptions::new().create(true).append(true).read(true).open(self.file(today))?;
+        let mut file = OpenOptions::new().create(true).append(true).read(true).open(self.file(today, MINUTES))?;
         // A write cut short by a crash must not swallow this one.
         if file.seek(SeekFrom::End(0))? > 0 {
             let mut last = [0];
@@ -166,37 +175,97 @@ impl Recorder {
 
     /// shortcut: a clock set far ahead by mistake removes the history; needs a second opinion on the time.
     fn prune(&self, today: u64) -> io::Result<()> {
-        let mut days = self.days()?;
-        let mut total: u64 = days.iter().map(|(_, size)| size).sum();
-        days.retain(|(day, size)| {
-            let old = *day < today.saturating_sub(KEPT_DAYS);
-            if old {
-                total -= size;
-                let _ = fs::remove_file(self.file(*day));
+        let mut failed = Ok(());
+        let mut minutes = Vec::new();
+        for (day, size) in self.days(MINUTES)? {
+            if day >= today.saturating_sub(KEPT_DAYS) {
+                minutes.push((day, size));
+            } else if let Err(error) = self.roll_up(day) {
+                // Kept to be tried again; the size cap below still holds.
+                minutes.push((day, size));
+                failed = Err(error);
+            } else {
+                fs::remove_file(self.file(day, MINUTES))?;
             }
-            !old
-        });
-        for (day, size) in days {
-            if total <= self.max_bytes || day == today {
+        }
+        let share = self.max_bytes / HOURS_SHARE;
+        let mut hours = self.prune_hours(today)?;
+        let mut total: u64 = minutes.iter().map(|(_, size)| size).sum();
+        for (day, size) in minutes {
+            // What the hours hold over their share is removed below.
+            if total + hours.min(share) <= self.max_bytes || day == today {
                 break;
             }
-            fs::remove_file(self.file(day))?;
+            // Here the bound matters more than the day's hours.
+            if let Err(error) = self.roll_up(day) {
+                failed = Err(error);
+            }
+            fs::remove_file(self.file(day, MINUTES))?;
+            total -= size;
+            hours = self.days(HOURS)?.iter().map(|(_, size)| size).sum();
+        }
+        self.prune_hours(today)?;
+        failed
+    }
+
+    /// Removes the hours too old or past their share, and gives the bytes of the rest.
+    fn prune_hours(&self, today: u64) -> io::Result<u64> {
+        let days = self.days(HOURS)?;
+        let mut total: u64 = days.iter().map(|(_, size)| size).sum();
+        for (day, size) in days {
+            if day >= today.saturating_sub(KEPT_HOURLY_DAYS) && total <= self.max_bytes / HOURS_SHARE {
+                break;
+            }
+            fs::remove_file(self.file(day, HOURS))?;
             total -= size;
         }
-        Ok(())
+        Ok(total)
     }
 
-    fn file(&self, day: u64) -> PathBuf {
-        self.folder.join(format!("{day}.jsonl"))
+    /// Writes the hours of a day whose minutes are about to go, whole or not at all. Hours already there are
+    /// left: after a crash they are whole, and minutes written since the clock was set back hold less.
+    fn roll_up(&self, day: u64) -> io::Result<()> {
+        let hours = self.file(day, HOURS);
+        if hours.try_exists()? {
+            return Ok(());
+        }
+        let new = self.folder.join("hours.tmp");
+        let mut file = File::create(&new)?;
+        let mut keep = |open: Open| -> io::Result<()> {
+            let mut line = fit(&mut open.finish())?;
+            line.push(b'\n');
+            file.write_all(&line)
+        };
+        let (mut open, mut last): (Option<Open>, Option<u64>) = (None, None);
+        for sample in samples(&self.file(day, MINUTES))? {
+            let sample = sample?;
+            if last.is_some_and(|last| sample.at <= last) {
+                continue;
+            }
+            last = Some(sample.at);
+            let at = sample.at - sample.at % HOUR_MS;
+            if let Some(done) = open.take_if(|open| open.sample.at != at) {
+                keep(done)?;
+            }
+            open.get_or_insert_with(|| Open::new(at)).add(sample);
+        }
+        open.map(keep).transpose()?;
+        file.sync_all()?;
+        fs::rename(&new, hours)?;
+        File::open(&self.folder)?.sync_all()
     }
 
-    /// The days kept and their sizes, oldest first. Other files are not ours to touch.
-    fn days(&self) -> io::Result<Vec<(u64, u64)>> {
+    fn file(&self, day: u64, kind: &str) -> PathBuf {
+        self.folder.join(format!("{day}{kind}"))
+    }
+
+    /// The days that have a file of this kind and its size, oldest first. Other files are not ours to touch.
+    fn days(&self, kind: &str) -> io::Result<Vec<(u64, u64)>> {
         let mut days = Vec::new();
         for entry in fs::read_dir(&self.folder)? {
             let entry = entry?;
             let name = entry.file_name();
-            let day = name.to_str().and_then(|name| name.strip_suffix(".jsonl")).and_then(|day| day.parse().ok());
+            let day = name.to_str().and_then(|name| name.strip_suffix(kind)).and_then(|day| day.parse().ok());
             if let Some(day) = day {
                 days.push((day, entry.metadata()?.len()));
             }
@@ -206,19 +275,22 @@ impl Recorder {
     }
 
     /// The `metrics_page` of the samples from `from` to `to`, averaged over stretches of `step` milliseconds if
-    /// one is asked for, rounded up to whole minutes. Samples written after the clock was set back are left out
-    /// until it has passed the ones before them.
+    /// one is asked for, rounded up to whole minutes. A day whose minutes are gone gives its hours. Samples
+    /// written after the clock was set back are left out until it has passed the ones before them.
+    ///
+    /// shortcut: a stretch over a day that holds both weighs an hour as one minute; weigh them if a chart shows it.
     pub fn page(&self, from: u64, to: u64, step: Option<u64>) -> io::Result<Message> {
         // As narrow as this, every sample is a stretch of its own.
         let width = step.map_or(1, |step| step.div_ceil(RESOLUTION_MS).max(1).saturating_mul(RESOLUTION_MS));
         let mut page = Page { samples: Vec::new(), bytes: 0 };
         let (mut open, mut last): (Option<Open>, Option<u64>) = (None, None);
-        for (day, _) in self.days()? {
-            if day < from / DAY_MS || day > to / DAY_MS {
-                continue;
-            }
-            for line in lines(&self.file(day))? {
-                let Ok(sample) = serde_json::from_slice::<Sample>(&line?) else { continue };
+        let days: BTreeSet<u64> =
+            [self.days(HOURS)?, self.days(MINUTES)?].into_iter().flatten().map(|(day, _)| day).collect();
+        for day in days.range(from / DAY_MS..=to / DAY_MS) {
+            let minutes = self.file(*day, MINUTES);
+            let file = if minutes.try_exists()? { minutes } else { self.file(*day, HOURS) };
+            for sample in samples(&file)? {
+                let sample = sample?;
                 if sample.at < from || sample.at > to || last.is_some_and(|last| sample.at <= last) {
                     continue;
                 }
@@ -269,8 +341,10 @@ fn fit(sample: &mut Sample) -> io::Result<Vec<u8>> {
     Ok(line)
 }
 
-fn lines(file: &Path) -> io::Result<io::Split<BufReader<File>>> {
-    Ok(BufReader::new(File::open(file)?).split(b'\n'))
+/// The samples of a file, but for lines that are not one, as a crash leaves.
+fn samples(file: &Path) -> io::Result<impl Iterator<Item = io::Result<Sample>>> {
+    let lines = BufReader::new(File::open(file)?).split(b'\n');
+    Ok(lines.filter_map(|line| line.map(|line| serde_json::from_slice(&line).ok()).transpose()))
 }
 
 /// A report as a sample of its own.
@@ -385,7 +459,7 @@ mod tests {
             recorder.record(start + minute * RESOLUTION_MS, &report(1.0, 1)).unwrap();
         }
         // A line cut short by a crash is skipped, and the next one is whole.
-        let last = recorder.file((start + 1_399 * RESOLUTION_MS) / DAY_MS);
+        let last = recorder.file((start + 1_399 * RESOLUTION_MS) / DAY_MS, MINUTES);
         OpenOptions::new().append(true).open(last).unwrap().write_all(b"{\"at\":").unwrap();
         let mut recorder = Recorder::new(folder.path().into());
         recorder.record(start + 1_401 * RESOLUTION_MS, &report(1.0, 1)).unwrap();
@@ -468,23 +542,102 @@ mod tests {
         assert_eq!((all.len(), all[0].cpu_percent, next), (1, Some(5.0), None));
     }
 
+    /// The days kept as files of this kind, counted from `NOW`'s.
+    fn kept(recorder: &Recorder, kind: &str) -> Vec<u64> {
+        recorder.days(kind).unwrap().iter().map(|d| d.0 - 20_000).collect()
+    }
+
+    /// Minute files as they were before there were hours.
+    fn write_day(folder: &Path, day: u64, minutes: &[(u64, f32)]) {
+        let line = |(minute, cpu): &(u64, f32)| {
+            let at = NOW + day * DAY_MS + minute * RESOLUTION_MS;
+            serde_json::to_string(&Sample { at, cpu_percent: Some(*cpu), ..Sample::default() }).unwrap() + "\n"
+        };
+        let text: String = minutes.iter().map(line).collect();
+        fs::write(folder.join(format!("{}.jsonl", 20_000 + day)), text).unwrap();
+    }
+
+    fn cpu_by_minute(samples: &[Sample]) -> Vec<(u64, f32)> {
+        samples.iter().map(|s| ((s.at - NOW) / RESOLUTION_MS, s.cpu_percent.unwrap())).collect()
+    }
+
     #[test]
-    fn old_days_go_and_so_do_the_oldest_past_the_size_cap() {
+    fn a_day_past_the_week_is_read_by_the_hour() {
         let folder = tempfile::tempdir().unwrap();
         let other = folder.path().join("notes");
         fs::write(&other, "").unwrap();
+        write_day(folder.path(), 0, &[(0, 10.0), (59, 30.0), (60, 50.0)]);
+        write_day(folder.path(), 1, &[(0, 1.0), (1, 3.0)]);
         let mut recorder = Recorder::new(folder.path().into());
-        for day in 0..=9 {
-            recorder.record(NOW + day * DAY_MS, &report(1.0, 1)).unwrap();
-        }
-        let kept = |recorder: &Recorder| recorder.days().unwrap().iter().map(|d| d.0 - 20_000).collect::<Vec<_>>();
-        // Day 9 is still open; day 8 is the newest written.
-        assert_eq!(kept(&recorder), (1..=8).collect::<Vec<_>>());
+        // Day 8 is the first to be more than a week after day 0.
+        recorder.record(NOW + 8 * DAY_MS, &report(5.0, 1)).unwrap();
+        recorder.record(NOW + 8 * DAY_MS + RESOLUTION_MS, &report(5.0, 1)).unwrap();
 
-        recorder.max_bytes = recorder.days().unwrap()[0].1 * 3;
-        recorder.record(NOW + 10 * DAY_MS, &report(1.0, 1)).unwrap();
-        assert_eq!(kept(&recorder), [7, 8, 9]);
+        assert_eq!((kept(&recorder, MINUTES), kept(&recorder, HOURS)), (vec![1, 8], vec![0]));
+        let day = DAY_MS / RESOLUTION_MS;
+        let (samples, next) = read(&recorder, 0, u64::MAX);
+        let expected = [(0, 20.0), (60, 50.0), (day, 1.0), (day + 1, 3.0), (8 * day, 5.0)];
+        assert_eq!((cpu_by_minute(&samples), next), (expected.to_vec(), None));
+        let (by_day, _) = read_by(&recorder, 0, u64::MAX, Some(DAY_MS));
+        assert_eq!(cpu_by_minute(&by_day)[..2], [(0, 35.0), (day, 2.0)]);
         assert!(other.exists());
+    }
+
+    #[test]
+    fn hours_once_written_are_kept_and_go_after_a_year() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut recorder = Recorder::new(folder.path().into());
+        write_day(folder.path(), 0, &[(0, 10.0)]);
+        recorder.roll_up(20_000).unwrap();
+        // As after a crash between the two, or the clock set back.
+        write_day(folder.path(), 0, &[(0, 90.0)]);
+        recorder.record(NOW + 20 * DAY_MS, &report(1.0, 1)).unwrap();
+        recorder.record(NOW + 20 * DAY_MS + RESOLUTION_MS, &report(1.0, 1)).unwrap();
+        assert_eq!(cpu_by_minute(&read(&recorder, 0, NOW).0), [(0, 10.0)]);
+
+        recorder.record(NOW + (KEPT_HOURLY_DAYS + 1) * DAY_MS, &report(1.0, 1)).unwrap();
+        recorder.record(NOW + (KEPT_HOURLY_DAYS + 2) * DAY_MS, &report(1.0, 1)).unwrap();
+        assert_eq!(kept(&recorder, HOURS), [20]);
+    }
+
+    #[test]
+    fn past_the_size_cap_the_oldest_minutes_become_hours_and_the_oldest_hours_go() {
+        let folder = tempfile::tempdir().unwrap();
+        let hour: Vec<(u64, f32)> = (0..60).map(|minute| (minute, 1.0)).collect();
+        for day in 0..6 {
+            write_day(folder.path(), day, &hour);
+        }
+        let mut recorder = Recorder::new(folder.path().into());
+        let one = recorder.days(MINUTES).unwrap()[0].1;
+        // Three days of minutes and a little, of which the hours may take an eighth.
+        recorder.max_bytes = one * 7 / 2;
+        recorder.record(NOW + 6 * DAY_MS, &report(1.0, 1)).unwrap();
+        recorder.record(NOW + 6 * DAY_MS + RESOLUTION_MS, &report(1.0, 1)).unwrap();
+
+        assert_eq!(kept(&recorder, MINUTES), [3, 4, 5, 6]);
+        assert_eq!(kept(&recorder, HOURS), [0, 1, 2]);
+        let total = |recorder: &Recorder| -> u64 {
+            [MINUTES, HOURS].iter().flat_map(|kind| recorder.days(kind).unwrap()).map(|d| d.1).sum()
+        };
+        assert!(total(&recorder) <= recorder.max_bytes);
+
+        recorder.max_bytes = one;
+        recorder.record(NOW + 6 * DAY_MS + 2 * RESOLUTION_MS, &report(1.0, 1)).unwrap();
+        assert_eq!(kept(&recorder, MINUTES), [6]);
+        let hours: u64 = recorder.days(HOURS).unwrap().iter().map(|d| d.1).sum();
+        assert!(total(&recorder) <= recorder.max_bytes && hours <= recorder.max_bytes / HOURS_SHARE);
+    }
+
+    #[test]
+    fn minutes_are_not_removed_for_age_until_their_hours_are_written() {
+        let folder = tempfile::tempdir().unwrap();
+        write_day(folder.path(), 0, &[(0, 10.0)]);
+        // Nothing can be written where the hours are made.
+        fs::create_dir(folder.path().join("hours.tmp")).unwrap();
+        let mut recorder = Recorder::new(folder.path().into());
+        recorder.record(NOW + 8 * DAY_MS, &report(1.0, 1)).unwrap();
+        recorder.record(NOW + 8 * DAY_MS + RESOLUTION_MS, &report(1.0, 1)).unwrap_err();
+        assert_eq!((kept(&recorder, MINUTES), kept(&recorder, HOURS)), (vec![0, 8], vec![]));
     }
 
     #[test]

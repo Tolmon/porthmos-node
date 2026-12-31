@@ -116,6 +116,13 @@ if [ "$expect" = supported ]; then
     [ "$(recorded)" = "$first" ]
     [ "$(guest "sudo stat -c '%a %U' /var/lib/porthmos-modules/metrics")" = "700 porthmos-module-metrics" ]
     guest 'systemctl show -p User -p MemoryPeak porthmos-module-metrics'
+    echo "== a day older than a week is kept by the hour, which the module's sandbox lets it write"
+    old=$(($(date +%s) / 86400 - 10))
+    kept=/var/lib/porthmos-modules/metrics/$old
+    guest "echo '{\"at\":$((old * 86400000)),\"cpu_percent\":7}' | sudo -u porthmos-module-metrics tee $kept.jsonl >/dev/null"
+    # It goes when the next minute is written.
+    guest "for _ in \$(seq 90); do sudo test -e $kept.jsonl || break; sleep 2; done; sudo grep -q '\"cpu_percent\":7' $kept.hours.jsonl" ||
+        { guest 'sudo journalctl -u porthmos-module-metrics --no-pager | tail -n 40'; exit 1; }
     echo "== Prometheus endpoints on loopback are read, and nothing else is reached"
     guest 'sudo ./scrape-check.sh'
     guest 'systemctl show -p User -p MemoryPeak porthmos-module-scrape'
