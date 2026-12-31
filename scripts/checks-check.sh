@@ -104,6 +104,29 @@ systemctl restart porthmos-node
 sleep 25
 [ "$(told check.failed shop)" = 1 ] && [ "$(told check.failed soon)" = 1 ] || fail "told again"
 
+echo "== a channel that is down gets the message after a restart"
+late=$tmp/late
+node control "$db" set channel late <<<'{"type":"webhook","url":"http://127.0.0.1:9310/"}' >/dev/null
+check lost <<<'{"type":"tcp","target":"localhost:9","interval":10}'
+await 45 heard check.failed lost
+# Past its three tries: the next is five minutes away.
+sleep 80
+python3 -c 'import http.server, sys
+class Keep(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        with open(sys.argv[1], "ab") as out: out.write(body + b"\n")
+        self.send_response(200); self.end_headers()
+http.server.HTTPServer(("127.0.0.1", 9310), Keep).serve_forever()' "$late" 2>/dev/null &
+pids+=($!)
+sleep 3
+[ ! -s "$late" ] || fail "tried again early: $(cat "$late")"
+systemctl restart porthmos-node
+arrived() { jq -se 'any(.kind == "check.failed" and .about == "lost")' "$late"; }
+await 30 arrived
+node control "$db" remove channel late >/dev/null
+node control "$db" remove check lost >/dev/null
+
 echo "== one member back is not a recovery, both are"
 listen 9301
 pids+=($!)
