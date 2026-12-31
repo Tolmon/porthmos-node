@@ -51,7 +51,7 @@ use nix::unistd::{Uid, User};
 use porthmos_api::{
     API_VERSIONS, EVENTS_CAPABILITY, Hello, MAX_MESSAGE_BYTES, Message, checks as checks_wire,
     control::{self as wire, ItemKind},
-    decode, discovery, encode, logs as logs_wire, metrics, negotiate, secret as secret_wire, write,
+    decode, discovery, encode, logs as logs_wire, metrics, negotiate, secret as secret_wire, silence, write,
 };
 use porthmos_audit::Outcome;
 use porthmos_error::Error;
@@ -292,6 +292,9 @@ fn permit(incoming: &Incoming) -> Option<(Role, Pending)> {
         Incoming::Write(write::Message::QueueTask { subject, operation_id, operation, .. }) => {
             asked(Operator, "node.task_queue", subject, Some(operation_id), Some(operation.clone()))
         }
+        Incoming::Silence(silence::Message::SilenceCheck { subject, operation_id, name, .. }) => {
+            asked(Owner, "node.check_silence", subject, Some(operation_id), Some(format!("check/{name}")))
+        }
         Incoming::Secret(secret_wire::Message::SetSecret { subject, operation_id, reference, .. }) => {
             asked(Owner, secrets::SET, subject, Some(operation_id), secret(reference))
         }
@@ -308,6 +311,7 @@ fn permit(incoming: &Incoming) -> Option<(Role, Pending)> {
         | Incoming::Checks(checks_wire::Message::ChecksReport { .. })
         | Incoming::Control(wire::Message::ControlPage { .. } | wire::Message::TaskPage { .. })
         | Incoming::Write(write::Message::Changed { .. } | write::Message::TaskQueued { .. })
+        | Incoming::Silence(silence::Message::CheckSilenced { .. })
         | Incoming::Secret(
             secret_wire::Message::SecretSet { .. }
             | secret_wire::Message::SecretDeleted { .. }
@@ -344,6 +348,7 @@ async fn converse(
         metrics::CAPABILITY,
         checks_wire::CAPABILITY,
         logs_wire::CAPABILITY,
+        silence::CAPABILITY,
     ];
     hello.capabilities.extend(capabilities.map(String::from));
     let secret_capabilities = [secret_wire::CAPABILITY, secret_wire::LIST_CAPABILITY];
@@ -430,6 +435,17 @@ async fn converse(
                 *pending = None;
                 return send_line(stream, write::encode(&answer)?).await;
             }
+            Incoming::Silence(silence::Message::SilenceCheck { operation_id, epoch, name, until, .. }) => {
+                // Still pending while it runs, as a `Write`.
+                gate.take_write(uid)?;
+                let by = peer.subject();
+                let revision = once(&mut database(), &by, &operation_id, epoch, |entry| {
+                    control::silence_in(entry, &gate.log, &by, &name, &until)
+                })?;
+                *pending = None;
+                let answer = silence::Message::CheckSilenced { operation_id, revision };
+                return send_line(stream, silence::encode(&answer)?).await;
+            }
             Incoming::Secret(secret_wire::Message::ListSecrets { after, .. }) => {
                 let secrets = gate.secrets().ok_or_else(|| Error::new("node.unexpected_message"))?;
                 let answer = secrets.list(after.as_deref())?;
@@ -443,7 +459,9 @@ async fn converse(
                 return send_line(stream, secret_wire::encode(&answer)?).await;
             }
             // `permit` let none of the others through.
-            Incoming::Node(_) | Incoming::Control(_) => return Err(Error::new("node.unexpected_message")),
+            Incoming::Node(_) | Incoming::Control(_) | Incoming::Silence(_) => {
+                return Err(Error::new("node.unexpected_message"));
+            }
         }
     }
     Ok(())
@@ -589,6 +607,7 @@ async fn read(stream: &mut BufReader<UnixStream>) -> Result<Option<Incoming>, Er
             .or_else(|_| metrics::decode(&line).map(Incoming::Metrics))
             .or_else(|_| checks_wire::decode(&line).map(Incoming::Checks))
             .or_else(|_| logs_wire::decode(&line).map(Incoming::Logs))
+            .or_else(|_| silence::decode(&line).map(Incoming::Silence))
             .map(Some)
             .map_err(|_| error),
     }
@@ -604,6 +623,7 @@ enum Incoming {
     Metrics(metrics::Message),
     Checks(checks_wire::Message),
     Logs(logs_wire::Message),
+    Silence(silence::Message),
 }
 
 fn io_error(error: io::Error) -> Error {

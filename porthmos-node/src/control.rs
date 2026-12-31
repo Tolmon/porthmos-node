@@ -92,6 +92,29 @@ pub fn change(
     Ok(revision)
 }
 
+/// The furthest ahead a `silence_check` may reach.
+const MAX_SILENCE: chrono::TimeDelta = chrono::TimeDelta::days(7);
+
+/// Sets `silence_until` of the check `name` and nothing else of it, as part of the caller's transaction. It is
+/// judged, recorded and audited as any change of the check is, so it too is the owner's.
+pub(crate) fn silence_in(
+    entry: &Transaction, log: &AuditLog, by: &Subject, name: &str, until: &str,
+) -> Result<u64, Error> {
+    let time = chrono::DateTime::parse_from_rfc3339(until).map_err(|_| invalid("until is not a time"))?;
+    let ahead = time.signed_duration_since(chrono::Utc::now());
+    if ahead <= chrono::TimeDelta::zero() || ahead > MAX_SILENCE {
+        return Err(invalid("until is ahead by at most 7 days"));
+    }
+    let body: Option<String> = entry
+        .query_row("SELECT body FROM item WHERE kind = 'check' AND name = ?1", [name], |row| row.get(0))
+        .optional()
+        .map_err(failed)?;
+    let body = body.ok_or_else(|| Error::new("node.control_not_found"))?;
+    let mut body: Map<String, Value> = serde_json::from_str(&body).map_err(failed)?;
+    body.insert("silence_until".into(), until.into());
+    change_in(entry, log, by, Kind::Check, name, Some(&Value::Object(body).to_string()))
+}
+
 /// `change` as part of the caller's transaction, which has to be committed.
 pub(crate) fn change_in(
     entry: &Transaction, log: &AuditLog, by: &Subject, kind: Kind, name: &str, body: Option<&str>,

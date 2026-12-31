@@ -6,7 +6,7 @@ use std::{
 };
 
 use nix::unistd::{Gid, Group, Uid, User};
-use porthmos_api::{Hello, MAX_MESSAGE_BYTES, Message, decode, discovery, encode, logs, metrics};
+use porthmos_api::{Hello, MAX_MESSAGE_BYTES, Message, decode, discovery, encode, logs, metrics, silence, write};
 use porthmos_audit::{Actor, AuditLog, Entry, Outcome, Record, Rotation};
 use porthmos_error::Error;
 use porthmos_node::{
@@ -363,6 +363,75 @@ async fn an_operator_or_owner_outside_the_viewers_has_no_role() {
     assert_eq!(messages(&reply), [refused("node.no_role", None)]);
 }
 
+fn set_check(body: &str) -> Vec<u8> {
+    let message = write::Message::SetItem {
+        subject: Subject::user(me()),
+        operation_id: "set".into(),
+        epoch: 0,
+        kind: porthmos_api::control::ItemKind::Check,
+        name: "web".into(),
+        body: serde_json::from_str(body).unwrap(),
+    };
+    [hello(), write::encode(&message).unwrap(), b"\n".to_vec()].concat()
+}
+
+fn silence_of(name: &str, operation_id: &str, ahead: chrono::TimeDelta) -> (Vec<u8>, String) {
+    let until = (chrono::Utc::now() + ahead).to_rfc3339();
+    let message = silence::Message::SilenceCheck {
+        subject: Subject::user(me()),
+        operation_id: operation_id.into(),
+        epoch: 0,
+        name: name.into(),
+        until: until.clone(),
+    };
+    ([hello(), silence::encode(&message).unwrap(), b"\n".to_vec()].concat(), until)
+}
+
+fn stored(db: &Arc<Mutex<Connection>>) -> serde_json::Value {
+    let query = "SELECT body FROM item WHERE kind = 'check' AND name = 'web'";
+    let body: String = db.lock().unwrap().query_row(query, [], |row| row.get(0)).unwrap();
+    serde_json::from_str(&body).unwrap()
+}
+
+#[tokio::test]
+async fn an_owner_silences_a_check_for_at_most_seven_days_and_changes_nothing_else() {
+    let (dir, db) = node_store();
+    let owner = audit(&dir);
+    exchange_with(&db, &owner, &set_check(r#"{"type":"tcp","target":"db.example:5432","group":"shop"}"#))
+        .await
+        .1
+        .unwrap();
+    let before = stored(&db);
+    let day = chrono::TimeDelta::days(1);
+
+    let operator = Gate::new(open_audit(&dir), groups(Some(Role::Operator)));
+    let refused_as = |end: Result<(), Error>| end.unwrap_err().code.into_owned();
+    let (bytes, _) = silence_of("web", "a", day);
+    assert_eq!(refused_as(exchange_with(&db, &operator, &bytes).await.1), "node.needs_owner");
+    for (name, ahead, code) in [
+        ("web", day * 8, "node.control_invalid"),
+        ("web", -day, "node.control_invalid"),
+        ("gone", day, "node.control_not_found"),
+    ] {
+        let (bytes, _) = silence_of(name, "b", ahead);
+        assert_eq!(refused_as(exchange_with(&db, &owner, &bytes).await.1), code, "{name} {ahead}");
+    }
+    assert_eq!(stored(&db), before);
+
+    let (bytes, until) = silence_of("web", "c", day * 7);
+    let (reply, end) = exchange_with(&db, &owner, &bytes).await;
+    end.unwrap();
+    let answer = reply.split(|byte| *byte == b'\n').nth(1).unwrap();
+    assert!(matches!(silence::decode(answer), Ok(silence::Message::CheckSilenced { .. })));
+    let mut wanted = before;
+    wanted["silence_until"] = until.into();
+    assert_eq!(stored(&db), wanted);
+    let audited = records(&dir);
+    assert!(audited.iter().any(|record| record.action == "node.check_silence" && record.outcome == Outcome::Denied));
+    let done = |record: &&Record| record.action == "node.control_set" && record.payload["resource"] == "check/web";
+    assert_eq!(audited.iter().filter(done).count(), 2, "the set and the silence");
+}
+
 fn private_dir(mode: u32) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
@@ -498,7 +567,7 @@ impl Served {
             [Message::Hello(hello), Message::EventBatch { boot, next, lost, events }] => {
                 assert_eq!(
                     hello.capabilities,
-                    ["events", "control", "discovery", "write", "metrics", "checks", "logs"]
+                    ["events", "control", "discovery", "write", "metrics", "checks", "logs", "silence"]
                 );
                 Batch { boot: boot.clone(), next: *next, lost: *lost, events: events.clone() }
             }
