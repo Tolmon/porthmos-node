@@ -96,9 +96,12 @@ impl Channel {
             );
         }
         match self {
-            Self::Ntfy { url, .. } | Self::Webhook { url, .. } => {
+            Self::Ntfy { url, token, .. } | Self::Webhook { url, token, .. } => {
                 if !url.starts_with("secret://") {
                     self::url(url)?;
+                } else if token.is_some() {
+                    // Who can set the url's secret would choose where the token is sent.
+                    return Err("a channel with a token has a plain url, not a secret one");
                 }
             }
             Self::Discord { .. } | Self::Slack { .. } => {}
@@ -197,6 +200,8 @@ mod tests {
             r#"{"type":"webhook","url":"secret://node/notify/a/b"}"#,
             r#"{"type":"webhook","url":"http://example.com/"}"#,
             r#"{"type":"webhook","url":"https://example.com/","token":"abc"}"#,
+            r#"{"type":"webhook","url":"secret://node/notify/hook","token":"secret://node/notify/t"}"#,
+            r#"{"type":"ntfy","url":"secret://node/notify/topic","token":"secret://node/notify/t"}"#,
             r#"{"type":"webhook","url":"https://example.com/","extra":1}"#,
             r#"{"type":"email","server":"mail.example","from":"a@x.example","to":"b@x.example"}"#,
             r#"{"type":"email","server":"mail.example:587","from":"a@x.example\r\nRCPT","to":"b@x.example"}"#,
