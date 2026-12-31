@@ -78,7 +78,7 @@ echo '{"routes":{"shop.example.com":{"app":"web","port":8080}}}' |
 
 ## Notifications
 
-`porthmos-module-notify` tells ntfy, a webhook or email when a module stops, and of every `check.*` event (see [Checks](#checks)). A channel is an entry written on the server:
+`porthmos-module-notify` tells ntfy, a webhook, email, Discord, Slack or Telegram when a module stops, and of every `check.*` event (see [Checks](#checks)). A channel is an entry written on the server:
 
 ```sh
 db=/var/lib/porthmos-node/node.db
@@ -86,10 +86,15 @@ read -rs token; printf %s "$token" | sudo -u porthmos porthmos-node secret set $
 echo '{"type":"ntfy","url":"https://ntfy.sh/my-topic","token":"secret://node/notify/ntfy-token"}' | sudo -u porthmos porthmos-node control $db set channel phone
 echo '{"type":"webhook","url":"secret://node/notify/hook"}' | sudo -u porthmos porthmos-node control $db set channel hook
 echo '{"type":"email","server":"smtp.example.com:587","from":"porthmos@example.com","to":"you@example.com","user":"porthmos","password":"secret://node/notify/smtp"}' | sudo -u porthmos porthmos-node control $db set channel mail
+# Discord and Slack: the address of an incoming webhook, stored as a secret. Telegram: the bot's token, stored as one.
+echo '{"type":"discord","url":"secret://node/notify/discord"}' | sudo -u porthmos porthmos-node control $db set channel discord
+echo '{"type":"slack","url":"secret://node/notify/slack"}' | sudo -u porthmos porthmos-node control $db set channel slack
+echo '{"type":"telegram","token":"secret://node/notify/telegram","chat_id":"-1001234567890"}' | sudo -u porthmos porthmos-node control $db set channel telegram
 ```
 
-- **Secrets:** `secret set` reads the value from stdin (one line break at its end is dropped), never from an argument. A channel may name only `secret://node/notify/<name>`; tokens and passwords must be secrets, and an address that is itself the credential can be one. The Node passes the values to this module only, which keeps them in memory: they are in none of its files, log lines or events. Reads are audited. Anyone who can write a channel decides where its secrets are sent, so channels are written with `control` on the server only, not over the socket.
+- **Secrets:** `secret set` reads the value from stdin (one line break at its end is dropped), never from an argument. A channel may name only `secret://node/notify/<name>`; tokens, passwords and Discord and Slack webhook addresses must be secrets, and an address that is itself the credential can be one. The Node passes the values to this module only, which keeps them in memory: they are in none of its files, log lines or events. Reads are audited. Anyone who can write a channel decides where its secrets are sent, so channels are written with `control` on the server only, not over the socket.
 - **Addresses:** `https`, or `http` to loopback. Email is SMTP submission with TLS required: from the start on port 465, by STARTTLS on any other, `AUTH PLAIN`. Certificates are checked against the server's authorities. Redirects are not followed. Link-local and multicast addresses are never reached, so no cloud metadata service at `169.254.169.254` is.
+- **Chat services:** Discord and Telegram messages are cut to their limits of 2000 and 4096 characters. A name in a message pings nobody on Discord or Slack. `api` in a Telegram entry names a self-hosted Bot API server instead of `https://api.telegram.org`.
 - **Test:** a new or changed channel sends a test message; raise its `test` number to send another. The result is a `notify.sent` or `notify.failed` event.
 - **Delivery:** each channel has its own queue of 32, so one that fails holds up no other. Three tries, then `notify.failed` (which is not itself sent) and a line in the journal. A `check.*` message is then kept in the module's folder and tried again every 5 minutes for a day, ahead of what came after it, so a channel that is down or a restart of the Node does not lose it; it may arrive twice. The rest is best effort: it is dropped after its tries, and lost when the Node or the module stops. At most 30 messages per channel an hour; the rest are counted and told in one. A new channel, value or entry takes effect within seconds, without a restart. At most 16 channels.
 

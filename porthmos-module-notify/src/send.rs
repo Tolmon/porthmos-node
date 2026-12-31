@@ -26,6 +26,30 @@ pub(crate) async fn deliver(to: &Named, message: &Message, server: &str, authori
             });
             post(value(url)?, token, "application/json", &body.to_string(), authorities).await
         }
+        Channel::Discord { url, .. } => {
+            // Discord refuses over 2000 characters; no name in a message may ping anybody.
+            let text = cut(message.text(server), 2000);
+            let body = serde_json::json!({ "content": text, "allowed_mentions": { "parse": [] } });
+            post(value(url)?, None, "application/json", &body.to_string(), authorities).await
+        }
+        Channel::Slack { url, .. } => {
+            // Slack reads these three as markup, `<!channel>` included. It cuts a long text itself.
+            let text = message.text(server).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            let body = serde_json::json!({ "text": text });
+            post(value(url)?, None, "application/json", &body.to_string(), authorities).await
+        }
+        Channel::Telegram { token, chat_id, api, .. } => {
+            let token = value(token)?;
+            // It is part of the path: nothing in it may lead elsewhere.
+            if !token.bytes().all(|byte| byte.is_ascii_alphanumeric() || b":_-".contains(&byte)) {
+                return Err("the token is not a bot token".into());
+            }
+            let api = api.as_deref().unwrap_or("https://api.telegram.org").trim_end_matches('/');
+            // Without `parse_mode` the text is plain; 4096 characters are the most it takes.
+            let body = serde_json::json!({ "chat_id": chat_id, "text": cut(message.text(server), 4096) });
+            post(&format!("{api}/bot{token}/sendMessage"), None, "application/json", &body.to_string(), authorities)
+                .await
+        }
         Channel::Email { server: submission, from, to: recipient, user, password, .. } => {
             let password = password.as_deref().map(value).transpose()?;
             let login = user.as_deref().zip(password);
@@ -34,6 +58,14 @@ pub(crate) async fn deliver(to: &Named, message: &Message, server: &str, authori
             submit(&host, port, login, (from, recipient), &mail, authorities).await
         }
     }
+}
+
+/// The first `most` characters.
+fn cut(mut text: String, most: usize) -> String {
+    if let Some((end, _)) = text.char_indices().nth(most) {
+        text.truncate(end);
+    }
+    text
 }
 
 async fn post(to: &str, token: Option<&str>, kind: &str, body: &str, authorities: &Path) -> Result<(), Failed> {
@@ -167,6 +199,12 @@ fn base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_text_is_cut_between_characters() {
+        assert_eq!(cut("éé€".into(), 2), "éé");
+        assert_eq!(cut("éé".into(), 2), "éé");
+    }
 
     #[test]
     fn base64_pads() {

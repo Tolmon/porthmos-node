@@ -1,4 +1,5 @@
-//! Sends the server's notifications to the channels its owner configured: ntfy, email and webhooks.
+//! Sends the server's notifications to the channels its owner configured: ntfy, email, webhooks, Discord, Slack and
+//! Telegram.
 //!
 //! The Node passes it the channel entries and the values of the secrets they name (`Config`), and the other
 //! modules' events. It connects only to what a channel names. The values stay in memory: none goes into its
@@ -358,31 +359,28 @@ mod tests {
         assert_eq!(sent.free_at(start), start + Duration::from_secs(3600));
     }
 
-    /// Answers every request with `status` and returns their bodies.
+    /// Answers every request with `status` and returns them.
     async fn webhook(status: &'static str) -> (String, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/hook", listener.local_addr().unwrap());
-        let (got, bodies) = mpsc::channel(8);
+        let (got, requests) = mpsc::channel(8);
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut request = Vec::new();
                 let mut chunk = [0; 1024];
-                let body = loop {
+                let whole = loop {
                     let read = stream.read(&mut chunk).await.unwrap();
                     request.extend_from_slice(&chunk[..read]);
                     let text = String::from_utf8_lossy(&request);
-                    if let Some((head, body)) = text.split_once("\r\n\r\n")
-                        && body.ends_with('}')
-                    {
-                        assert!(head.starts_with("POST /hook HTTP/1.1"), "{head}");
-                        break body.to_owned();
+                    if text.contains("\r\n\r\n") && text.ends_with('}') {
+                        break text.into_owned();
                     }
                 };
                 let _ = stream.write_all(format!("HTTP/1.1 {status}\r\nLocation: /elsewhere\r\n\r\n").as_bytes()).await;
-                let _ = got.send(body).await;
+                let _ = got.send(whole).await;
             }
         });
-        (url, bodies)
+        (url, requests)
     }
 
     fn named(name: &str, url: &str, secrets: &[(&str, &str)]) -> Named {
@@ -409,9 +407,64 @@ mod tests {
         (Notifier::new(folder.into(), AUTHORITIES.into(), publish), told)
     }
 
-    async fn next(bodies: &mut mpsc::Receiver<String>) -> serde_json::Value {
-        let body = timeout(Duration::from_secs(10), bodies.recv()).await.expect("a message").unwrap();
-        serde_json::from_str(&body).unwrap()
+    /// The next request's line and body.
+    async fn request(requests: &mut mpsc::Receiver<String>) -> (String, serde_json::Value) {
+        let request = timeout(Duration::from_secs(10), requests.recv()).await.expect("a message").unwrap();
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        (head.lines().next().unwrap().to_owned(), serde_json::from_str(body).unwrap())
+    }
+
+    async fn next(requests: &mut mpsc::Receiver<String>) -> serde_json::Value {
+        request(requests).await.1
+    }
+
+    /// Each alone: its test message arrives in the form its service takes.
+    #[tokio::test]
+    async fn discord_slack_and_telegram_each_get_their_test() {
+        let secret = "secret://node/notify/it";
+        for kind in ["discord", "slack", "telegram"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (url, mut got) = webhook("204 No Content").await;
+            let base = url.trim_end_matches("/hook");
+            let (entry, value) = match kind {
+                "telegram" => (
+                    serde_json::json!({"type": kind, "token": secret, "chat_id": "-100", "api": base}),
+                    "123:Ab_c-d".to_owned(),
+                ),
+                _ => (serde_json::json!({"type": kind, "url": secret}), url.clone()),
+            };
+            let channel: Channel = serde_json::from_value(entry).unwrap();
+            assert_eq!(channel.check(), Ok(()));
+            let secrets = BTreeMap::from([(secret.to_owned(), value)]);
+            let (mut notifier, told) = notifier(dir.path());
+            notifier.configure(Config {
+                server: "<!channel>&co".into(),
+                channels: vec![Named { name: kind.into(), channel, secrets }],
+            });
+            let (line, body) = request(&mut got).await;
+            let (path, text) = match kind {
+                "discord" => ("/hook", &body["content"]),
+                "slack" => ("/hook", &body["text"]),
+                _ => ("/bot123:Ab_c-d/sendMessage", &body["text"]),
+            };
+            assert_eq!(line, format!("POST {path} HTTP/1.1"));
+            let server = if kind == "slack" { "&lt;!channel&gt;&amp;co" } else { "<!channel>&co" };
+            let start = format!("{server}: notify.test from notify: {kind} (");
+            assert!(text.as_str().unwrap().starts_with(&start), "{body}");
+            match kind {
+                "discord" => assert_eq!(body["allowed_mentions"], serde_json::json!({"parse": []})),
+                "telegram" => assert_eq!(body["chat_id"], "-100"),
+                _ => {}
+            }
+            timeout(Duration::from_secs(10), async {
+                while told.lock().unwrap().is_empty() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("told");
+            assert_eq!(*told.lock().unwrap(), [format!("notify.sent {kind}")]);
+        }
     }
 
     #[tokio::test]

@@ -31,6 +31,29 @@ pub enum Channel {
         #[serde(default)]
         test: u64,
     },
+    Discord {
+        /// The secret holding the incoming webhook's address: whoever has it can post.
+        url: String,
+        #[serde(default)]
+        test: u64,
+    },
+    Slack {
+        /// As for Discord.
+        url: String,
+        #[serde(default)]
+        test: u64,
+    },
+    Telegram {
+        /// The secret holding the bot's token.
+        token: String,
+        /// A chat's number, or `@name` of a public one.
+        chat_id: String,
+        /// The Bot API server, if not Telegram's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api: Option<String>,
+        #[serde(default)]
+        test: u64,
+    },
     Email {
         /// `host:port` of the submission server. Port 465 is TLS from the start, any other uses STARTTLS.
         server: String,
@@ -53,6 +76,9 @@ impl Channel {
             Self::Ntfy { url, token, .. } | Self::Webhook { url, token, .. } => {
                 [url.starts_with("secret://").then_some(url.as_str()), token.as_deref()]
             }
+            // Named as they are: one that is not a secret is refused by `check`.
+            Self::Discord { url, .. } | Self::Slack { url, .. } => [Some(url.as_str()), None],
+            Self::Telegram { token, .. } => [Some(token.as_str()), None],
             Self::Email { password, .. } => [password.as_deref(), None],
         };
         named.into_iter().flatten()
@@ -66,13 +92,27 @@ impl Channel {
         };
         if !self.secrets().all(ours) {
             return Err(
-                "a channel's secrets are named secret://node/notify/<name>, and tokens and passwords are only secrets",
+                "a channel's secrets are named secret://node/notify/<name>; tokens, passwords and Discord and Slack urls are only secrets",
             );
         }
         match self {
             Self::Ntfy { url, .. } | Self::Webhook { url, .. } => {
                 if !url.starts_with("secret://") {
                     self::url(url)?;
+                }
+            }
+            Self::Discord { .. } | Self::Slack { .. } => {}
+            Self::Telegram { chat_id, api, .. } => {
+                let (digits, name) = match chat_id.strip_prefix('@') {
+                    Some(name) => ("", name),
+                    None => (chat_id.strip_prefix('-').unwrap_or(chat_id), ""),
+                };
+                let number = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+                if !number && (name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
+                    return Err("chat_id is a chat's number or @name");
+                }
+                if let Some(api) = api {
+                    self::url(api)?;
                 }
             }
             Self::Email { server, from, to, user, password, .. } => {
@@ -145,6 +185,10 @@ mod tests {
             r#"{"type":"webhook","url":"secret://node/notify/hook"}"#,
             r#"{"type":"webhook","url":"http://127.0.0.1:8080/x"}"#,
             r#"{"type":"email","server":"mail.example:587","from":"a@x.example","to":"b@x.example","user":"a","password":"secret://node/notify/p"}"#,
+            r#"{"type":"discord","url":"secret://node/notify/d"}"#,
+            r#"{"type":"slack","url":"secret://node/notify/s","test":1}"#,
+            r#"{"type":"telegram","token":"secret://node/notify/bot","chat_id":"-1001234"}"#,
+            r#"{"type":"telegram","token":"secret://node/notify/bot","chat_id":"@my_channel","api":"http://127.0.0.1:8081"}"#,
         ] {
             assert_eq!(checked(good), Ok(()), "{good}");
         }
@@ -157,6 +201,13 @@ mod tests {
             r#"{"type":"email","server":"mail.example","from":"a@x.example","to":"b@x.example"}"#,
             r#"{"type":"email","server":"mail.example:587","from":"a@x.example\r\nRCPT","to":"b@x.example"}"#,
             r#"{"type":"email","server":"mail.example:587","from":"a@x.example","to":"b@x.example","password":"secret://node/notify/p"}"#,
+            r#"{"type":"discord","url":"https://discord.com/api/webhooks/1/x"}"#,
+            r#"{"type":"slack","url":"https://hooks.slack.com/services/T/B/x"}"#,
+            r#"{"type":"slack","url":"secret://shop/production/db"}"#,
+            r#"{"type":"telegram","token":"123:abc","chat_id":"1"}"#,
+            r#"{"type":"telegram","token":"secret://node/notify/bot","chat_id":"-"}"#,
+            r#"{"type":"telegram","token":"secret://node/notify/bot","chat_id":"@a b"}"#,
+            r#"{"type":"telegram","token":"secret://node/notify/bot","chat_id":"1","api":"http://example.com"}"#,
         ] {
             assert!(checked(bad).is_err(), "{bad}");
         }
