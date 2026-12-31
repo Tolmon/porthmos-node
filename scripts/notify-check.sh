@@ -1,6 +1,6 @@
 #!/bin/bash
-# Notifications under real systemd: a test message and an event reach ntfy, a webhook, email, Discord, Slack and Telegram; a failing
-# channel holds up none of them; link-local and multicast addresses are out of the module's reach; no secret is
+# Notifications under real systemd: a test message and an event reach ntfy, a webhook, email, Discord, Slack and
+# Telegram; a failing channel holds up none of them; link-local and multicast addresses are out of the module's reach; no secret is
 # written down. It changes the server's resolver and certificate authorities: only for a throwaway machine with
 # the Node installed (see vm-check.sh).
 #   sudo scripts/notify-check.sh, from a member of the porthmos group

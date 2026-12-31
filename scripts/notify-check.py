@@ -1,4 +1,5 @@
-"""Stand-ins for ntfy, a webhook receiver (also Discord, Slack and Telegram), two mail servers and a name server, and questions to the Node.
+"""Stand-ins for ntfy, a webhook receiver (also Discord, Slack and Telegram), two mail servers and a name
+server, and questions to the Node.
 
   notify-check.py serve <cert> <key> <got>   serves until killed, writing what arrives to <got>, a JSON line each
   notify-check.py events                     prints the Node's events, one "kind about" a line
