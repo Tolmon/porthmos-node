@@ -21,6 +21,7 @@ use chacha20poly1305::{
 };
 use hmac::{Hmac, KeyInit, Mac};
 use nix::unistd::Uid;
+use porthmos_api::secret::{Listed, MAX_LISTED, Message};
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
 use porthmos_manifest::SecretRef;
@@ -202,6 +203,24 @@ impl Secrets {
             .decrypt(&nonce, Payload { msg: &sealed, aad: &bound_to(reference, version) })
             .map(|value| SecretValue(Zeroizing::new(value)))
             .map_err(|_| tampered())
+    }
+
+    /// The `secret_list` of the names after `after`, with each one's newest version; no value is read.
+    /// Not audited, as no other read of names is.
+    pub(crate) fn list(&self, after: Option<&str>) -> Result<Message, Error> {
+        let db = self.lock();
+        let query = "SELECT path, MAX(version) FROM secret WHERE path > ?1 GROUP BY path ORDER BY path LIMIT ?2";
+        let mut statement = db.prepare(query).map_err(failed)?;
+        let rows = statement
+            .query_map(params![after.unwrap_or_default(), MAX_LISTED as i64 + 1], |row| {
+                Ok(Listed { reference: row.get(0)?, version: row.get::<_, i64>(1)? as u64 })
+            })
+            .map_err(failed)?;
+        let mut secrets = rows.collect::<Result<Vec<_>, _>>().map_err(failed)?;
+        let more = secrets.len() > MAX_LISTED;
+        secrets.truncate(MAX_LISTED);
+        let next = secrets.last().filter(|_| more).map(|last| last.reference.clone());
+        Ok(Message::SecretList { secrets, next })
     }
 
     /// Removes every version of the secret.

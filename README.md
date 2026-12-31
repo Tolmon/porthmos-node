@@ -233,7 +233,7 @@ One Linux account per person. Its role is the groups root puts it in; SSH keys a
 | --- | --- | --- |
 | viewer | `porthmos` | read what the socket offers |
 | operator | `porthmos`, `porthmos-operator` | also set and remove desired state (but not [routes](#routes)) and server entries, queue tasks, and [search logs](#log-search) |
-| owner | `porthmos`, `porthmos-owner` | all of that; also set and remove [checks](#checks), set and delete secrets, and send `request` |
+| owner | `porthmos`, `porthmos-owner` | all of that; also set and remove [checks](#checks), list, set and delete secrets, and send `request` |
 
 ```sh
 sudo usermod -aG porthmos,porthmos-operator anna
@@ -244,7 +244,7 @@ sudo gpasswd -d anna porthmos-operator   # takes it away
 - What a role does not allow is refused, as is an account in none of these groups (`node.no_role`, `node.needs_operator`, `node.needs_owner`).
 - Every change and every refusal is in `audit.jsonl` with the user, the role and the object (successful reads are not); a refusal is `denied` when it is for want of permission or over the write limit, else `failed`. A user gets 60 changes an hour (`node.write_limit`; a restart starts the count again) and 64 open connections.
 - A change over the socket has `epoch` 0, as there is no control plane yet, and an `operation_id` that is never run twice for one user.
-- Owners set and delete secrets over the socket (capability `secret_write` in `hello`; `set_secret`, `delete_secret`). Nothing reads one back. A value is not empty, is UTF-8 and travels only in the message, never as an argument or environment variable. The Node wipes every buffer it frees, and never puts a value in an answer, a log or the audit log. The newest 10 versions of a secret are kept.
+- Owners set and delete secrets over the socket (capability `secret_write` in `hello`; `set_secret`, `delete_secret`) and list their names and newest versions (capability `secret_list`; `list_secrets`, a page of 128 per connection). Nothing reads a value back. A value is not empty, is UTF-8 and travels only in the message, never as an argument or environment variable. The Node wipes every buffer it frees, and never puts a value in an answer, a log or the audit log. The newest 10 versions of a secret are kept.
 - A user with sudo on the server is above all roles.
 - `sudo scripts/roles-check.sh` checks this on an installed test machine.
 
