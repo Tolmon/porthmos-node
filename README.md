@@ -295,6 +295,17 @@ porthmos-release verify --in SHA256SUMS --sig SHA256SUMS.sig
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
+### Building a release again
+
+Every release run builds each target twice and stops if the two differ. To check a release yourself, on Ubuntu 22.04 with `rustup`, `git` and `cargo-deb` 3.8.0, from a clone at the tag:
+
+```sh
+scripts/release-build.sh x86_64-unknown-linux-gnu porthmos-node_amd64.deb
+sha256sum porthmos-node_amd64.deb  # compare with SHA256SUMS
+```
+
+The script pins Rust, the paths in the binaries and the dates in the package. The C compiler and linker are Ubuntu's and are not pinned, so an update of them can change the bytes. `latest.json` records when it was made, so it differs between runs. v0.1.0 was built before this and cannot be reproduced.
+
 The annotated tag's message becomes the release notes. A run started by hand signs with a throwaway key and publishes nothing. A manifest expires 365 days after its release.
 
 ### Signing key

@@ -5,7 +5,7 @@ on:
     tags: ["v[0-9]*"]
   # Dry runs: a throwaway signing key, nothing published.
   pull_request:
-    paths: [.github/workflows/release.yml]
+    paths: [.github/workflows/release.yml, scripts/release-build.sh]
   workflow_dispatch:
 
 permissions:
@@ -20,10 +20,13 @@ jobs:
   build:
     strategy:
       matrix:
+        # each target is built twice, on two machines; the package job refuses any difference
+        copy: [binary, rebuild]
+        arch: [amd64, arm64]
         include:
           # the oldest runners, so the binaries need no newer glibc than 2.35
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, arch: amd64 }
-          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, arch: arm64 }
+          - { arch: amd64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { arch: arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,13 +35,16 @@ jobs:
       - run: rustup default stable
       - run: cargo install --locked cargo-deb --version 3.8.0
       # builds every binary of the package; the file name carries no version, so latest/download links stay put
-      - run: cargo deb --locked -p porthmos-node --target ${{ matrix.target }} --output out/porthmos-node_${{ matrix.arch }}.deb
+      - run: scripts/release-build.sh ${{ matrix.target }} out/porthmos-node_${{ matrix.arch }}.deb
+        env:
+          # the rebuild keeps its crates elsewhere: no path of the machine may reach the binaries
+          CARGO_HOME: ${{ matrix.copy == 'rebuild' && format('{0}/cargo', runner.temp) || '' }}
       # each target on its own hardware. Installing is ci.yml's part: the runners are older than any supported system.
       - run: target/${{ matrix.target }}/release/porthmos-node --version
       - run: cp target/${{ matrix.target }}/release/porthmos-node out/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: binary-${{ matrix.target }}
+          name: ${{ matrix.copy }}-${{ matrix.target }}
           path: out
           if-no-files-found: error
 
@@ -57,6 +63,16 @@ jobs:
         with:
           path: binaries
           pattern: binary-*
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: rebuilds
+          pattern: rebuild-*
+      - name: Both builds gave the same bytes
+        run: |
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            (cd "binaries/binary-$target" && sha256sum -- *)
+            diff -r "binaries/binary-$target" "rebuilds/rebuild-$target"
+          done
       - name: Version, and for a tag that it may be released
         id: plan
         env:
