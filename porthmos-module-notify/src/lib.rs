@@ -193,7 +193,7 @@ impl Notifier {
         let told = match kind {
             "module.stopped" => true,
             "certificate.failed" => source == "logs",
-            _ if kind.starts_with("reconcile.") => source == "node",
+            _ if kind.starts_with("reconcile.") || kind.starts_with("deploy.") => source == "node",
             _ => kind.starts_with("check.") && source == "checks",
         };
         if !told {

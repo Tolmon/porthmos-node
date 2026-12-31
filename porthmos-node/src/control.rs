@@ -438,7 +438,7 @@ fn object(body: &str) -> Result<String, Error> {
 }
 
 /// The newest revision handed out; 0 before the first.
-fn revision(db: &Connection) -> Result<u64, Error> {
+pub(crate) fn revision(db: &Connection) -> Result<u64, Error> {
     db.query_row("SELECT COALESCE(MAX(revision), 0) FROM change", [], |row| row.get::<_, i64>(0))
         .map(|revision| revision as u64)
         .map_err(failed)

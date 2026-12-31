@@ -1,0 +1,13 @@
+[Unit]
+Description=Porthmos deploy socket
+
+[Socket]
+ListenStream=/run/porthmos-deploy.sock
+# The Node, and nobody else: no group. The service checks the caller again.
+SocketUser=porthmos
+SocketGroup=porthmos
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

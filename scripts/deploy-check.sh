@@ -1,0 +1,214 @@
+#!/bin/bash
+# porthmos-deploy under real systemd with a real Docker, and a manifest repository's app through to it: who it
+# answers, what it refuses, and that an app runs only once approved. Pulls public images, adds a user and an sshd
+# of its own: only for a throwaway machine with the Node, docker.io and jq installed, after reconcile-check.sh
+# (see vm-check.sh).
+#   sudo scripts/deploy-check.sh, from a member of the porthmos group
+set -euo pipefail
+
+db=/var/lib/porthmos-node/node.db
+sock=/run/porthmos-deploy.sock
+audit=/var/lib/porthmos-deploy/audit.jsonl
+port=2225
+# A mirror of Docker Hub's own images, without its limit on pulls.
+hub=mirror.gcr.io/library
+web=porthmos-blog.dev.web
+tmp=$(mktemp -d)
+user=pm-dep
+sshd_pid=
+fail() {
+    echo "FAILED: $*" >&2
+    node control "$db" status >&2 || true
+    docker ps -a >&2 || true
+    journalctl -u porthmos-deploy -u porthmos-node -u porthmos-module-repo --no-pager | tail -n 40 >&2
+    exit 1
+}
+cleanup() {
+    node control "$db" remove repo blog >/dev/null 2>&1 || true
+    node control "$db" remove desired blog/dev >/dev/null 2>&1 || true
+    [ -z "$sshd_pid" ] || kill "$sshd_pid" || true
+    docker rm -f $web porthmos-blog.dev.hand >/dev/null 2>&1 || true
+    pkill -KILL -u $user || true
+    sleep 1
+    userdel -r $user 2>/dev/null || true
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+node() { runuser -u porthmos -- porthmos-node "$@"; }
+await() {
+    local left=$1
+    shift
+    until "$@" >/dev/null 2>&1; do
+        sleep 1
+        left=$((left - 1))
+        [ "$left" -gt 0 ] || fail "never: $*"
+    done
+}
+said() { node control "$db" status | jq -e ".reconcile.blog | $1"; }
+pending() { node control "$db" status | jq -er '.reconcile.blog.pending.id // empty'; }
+
+echo "== the socket is the Node's alone"
+[ "$(stat -c '%a %U' "$sock")" = "600 porthmos" ] || fail "socket: $(stat -c '%a %U' "$sock")"
+systemd-analyze verify /usr/lib/systemd/system/porthmos-deploy.{service,socket}
+connect='import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])'
+for who in porthmos-module-repo nobody "$SUDO_USER"; do
+    if out=$(runuser -u "$who" -- python3 -c "$connect" "$sock" 2>&1); then fail "$who reached it"; fi
+    grep -q PermissionError <<<"$out" || fail "$who: $out"
+done
+# `ask <user> <line>`: what comes back.
+ask() {
+    python3 - "$1" "$sock" "$2" <<'END'
+import os, pwd, socket, sys
+who = pwd.getpwnam(sys.argv[1])
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(700)
+# Root passes the file mode, so that the check of the caller itself is met.
+if who.pw_uid:
+    os.setgroups([])
+    os.setgid(who.pw_gid)
+    os.setuid(who.pw_uid)
+s.connect(sys.argv[2])
+try:
+    s.sendall(sys.argv[3].encode() + b"\n")
+    print(s.makefile().readline(), end="")
+except (BrokenPipeError, ConnectionResetError):
+    pass
+END
+}
+[ -z "$(ask root '{"operation":"report"}')" ] || fail "answered root"
+
+echo "== anything but an app description is refused, and nothing is made"
+apply() { echo "{\"operation\":\"apply\",\"project\":\"blog\",\"environment\":\"dev\",\"name\":\"web\",\"app\":$1}"; }
+refused() {
+    local answer
+    answer=$(ask porthmos "$1")
+    [ "$answer" = "{\"error\":\"deploy.$2\"}" ] || fail "$1: $answer"
+}
+refused "$(apply '{"image":"nginx","privileged":true}')" bad_request
+refused "$(apply '{"image":"nginx","Binds":["/:/host"]}')" bad_request
+refused "$(apply '{"image":"nginx","command":["sh"]}')" bad_request
+refused "$(apply '{"image":"localhost:5000/a"}')" image_refused
+refused "$(apply '{"image":"nginx","ports":[{"host":80,"container":80}]}')" port_refused
+refused 'GET /containers/json HTTP/1.0' bad_request
+refused "$(apply "{\"image\":\"$hub/redis:7-alpine\"}")" image_volumes
+refused "$(apply "{\"image\":\"$hub/nginx:no-such-tag\"}")" pull_failed
+[ -z "$(docker ps -aq --filter label=porthmos.app)" ] || fail "something was made"
+grep -q '"deploy.caller_refused"' "$audit" || fail "not audited"
+[ "$(stat -c '%a %U' "$audit")" = "600 root" ] || fail "audit log: $(stat -c '%a %U' "$audit")"
+
+echo "== a commit with an app becomes a plan, and nothing runs until it is approved"
+useradd --create-home --password '*' --shell /bin/sh $user
+chmod 755 "$tmp"
+for key in host deploy; do ssh-keygen -q -t ed25519 -N '' -C '' -f "$tmp/$key"; done
+cp "$tmp/deploy.pub" "$tmp/authorized_keys"
+chmod 644 "$tmp/authorized_keys"
+cat >"$tmp/sshd_config" <<END
+ListenAddress 127.0.0.1:$port
+HostKey $tmp/host
+AuthorizedKeysFile $tmp/authorized_keys
+PasswordAuthentication no
+PerSourcePenalties no
+StrictModes no
+PidFile $tmp/sshd.pid
+END
+mkdir -p /run/sshd
+/usr/sbin/sshd -D -f "$tmp/sshd_config" -E "$tmp/sshd.log" &
+sshd_pid=$!
+as() { runuser -u $user -- env HOME=/home/$user "$@"; }
+git=(git -C /home/$user/work -c user.name=check -c user.email=check@localhost)
+as git init -q --bare -b main /home/$user/blog.git
+as git init -q -b main /home/$user/work
+commit() {
+    as mkdir -p "$(dirname "/home/$user/work/$1")"
+    printf '%b' "$2" | as tee "/home/$user/work/$1" >/dev/null
+    as "${git[@]}" add -A
+    as "${git[@]}" commit -qm change
+    as "${git[@]}" push -qf /home/$user/blog.git HEAD:main
+}
+# `app <image> <greeting>`
+app() {
+    commit env/dev.toml "[apps.web]\nimage = \"$1\"\nhosts = [\"web1\"]\nports = [\"9402:80\"]\n[apps.web.env]\nGREETING = \"$2\"\n"
+}
+# The plan for the last commit: an older one may still be pending, such as the retry of an app that failed.
+planned() { await 60 said ".pending.commit == \"$(as "${git[@]}" rev-parse HEAD)\""; }
+commit project.toml 'format = 1\nname = "blog"\nhosts = ["web1"]\n\n[environments.dev]\n'
+app $hub/nginx:1.27-alpine one
+for _ in $(seq 50); do ssh-keyscan -p $port 127.0.0.1 2>/dev/null | grep -q . && break; sleep 0.2; done
+node secret set "$db" secret://node/repo/blog <"$tmp/deploy" >/dev/null
+jq -n --arg url "ssh://$user@127.0.0.1:$port/home/$user/blog.git" --arg host "$(cut -d' ' -f1,2 "$tmp/host.pub")" \
+    '{url: $url, branch: "main", host_key: $host, key: "secret://node/repo/blog",
+      environment: "dev", host: "web1", every: 5}' | node control "$db" set repo blog >/dev/null
+planned
+said '.pending.apps_added.web.env == ["GREETING"]'
+# What an operator may write starts nothing.
+echo "{\"apps\":{\"evil\":{\"image\":\"$hub/nginx:1.27-alpine\"}}}" | node control "$db" set desired blog/dev >/dev/null
+sleep 8
+[ -z "$(docker ps -aq --filter label=porthmos.app)" ] || fail "ran without approval"
+await 30 pending
+
+echo "== approved, it runs, shut in as said, and is served on loopback only"
+node control "$db" approve "$(pending)" >/dev/null
+await 300 said '.approved.state == "applied" and .approved.apps.web.state == "applied"'
+served() { curl -fsS -m 5 http://127.0.0.1:9402/ | grep -q nginx; }
+await 30 served
+docker inspect $web | jq -e '.[0] | .HostConfig as $h
+    | $h.Privileged == false and $h.NetworkMode == "bridge" and $h.Binds == null and .Mounts == []
+    and $h.SecurityOpt == ["no-new-privileges"] and $h.PidsLimit == 512 and $h.Memory == 536870912
+    and $h.RestartPolicy.Name == "unless-stopped" and $h.PortBindings["80/tcp"] == [{"HostIp":"127.0.0.1","HostPort":"9402"}]' \
+    >/dev/null || fail "not the shape: $(docker inspect $web)"
+await 30 said '.approved.apps.web.running == "running" and (.approved.apps.web.digest | startswith("sha256:"))'
+greeting() { docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $web | grep -qx "GREETING=$1"; }
+greeting one || fail "no environment"
+
+echo "== a changed value replaces it; an image that does not stay up brings the old one back"
+app $hub/nginx:1.27-alpine two
+planned
+node control "$db" approve "$(pending)" >/dev/null
+await 300 said '.approved.state == "applied"'
+greeting two || fail "not replaced"
+await 30 served
+id=$(docker inspect -f '{{.Id}}' $web)
+# Its command is a shell with no terminal, which ends at once.
+app $hub/alpine:3 three
+planned
+node control "$db" approve "$(pending)" >/dev/null
+await 300 said '.approved.apps.web.state == "failed" and .approved.apps.web.error == "deploy.start_failed"'
+[ "$(docker inspect -f '{{.Id}} {{.State.Running}} {{.Name}}' $web)" = "$id true /$web" ] || fail "the old one is not back"
+[ "$(docker ps -aq --filter label=porthmos.app | wc -l)" = 1 ] || fail "something was left"
+await 30 served
+
+echo "== restarted, the service still knows its containers; one removed by hand is noticed"
+systemctl restart porthmos-deploy
+grep -q '"app":"blog/dev/web","state":"running"' <<<"$(ask porthmos '{"operation":"report"}')" || fail "report"
+app $hub/nginx:1.27-alpine two
+planned
+said '.pending.apps_changed.web != null'
+node control "$db" approve "$(pending)" >/dev/null
+await 300 said '.approved.apps.web.state == "applied"'
+docker rm -f $web >/dev/null
+await 60 said '.approved.apps.web.error == "deploy.missing"'
+
+echo "== a container made by hand is left alone"
+docker run -d --name porthmos-blog.dev.hand $hub/nginx:1.27-alpine >/dev/null
+refused "$(apply "{\"image\":\"$hub/nginx:1.27-alpine\"}" | sed 's/"web"/"hand"/')" name_taken
+[ "$(docker inspect -f '{{.State.Running}}' porthmos-blog.dev.hand)" = true ] || fail "touched"
+
+echo "== gone from the manifest, it is removed once approved"
+await 60 pending
+node control "$db" approve "$(pending)" >/dev/null
+await 300 said '.approved.apps.web.state == "applied"'
+commit env/dev.toml ''
+planned
+said '.pending.apps_removed == ["web"]'
+docker inspect $web >/dev/null || fail "removed without approval"
+node control "$db" approve "$(pending)" >/dev/null
+gone() { ! docker inspect $web; }
+await 60 gone
+
+echo "== the service is root with no capability, no network and no program to run"
+pid=$(systemctl show -p MainPID --value porthmos-deploy)
+grep -q '^CapEff:[[:space:]]*0*$' "/proc/$pid/status" || fail "has capabilities"
+grep -q '^Seccomp:[[:space:]]*2' "/proc/$pid/status" || fail "no seccomp"
+[ "$(readlink "/proc/$pid/ns/net")" != "$(readlink /proc/1/ns/net)" ] || fail "shares the network"
+nsenter -t "$pid" -m -- /usr/bin/true 2>/dev/null && fail "could run another program"
+echo "all deploy checks passed"

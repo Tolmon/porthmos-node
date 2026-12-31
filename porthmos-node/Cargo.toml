@@ -63,6 +63,7 @@ systemd-units = [
     { unit-name = "porthmos-module-logs", enable = true },
     # Socket-activated: it serves on the socket systemd holds.
     { unit-name = "porthmos-helper", enable = true },
+    { unit-name = "porthmos-deploy", enable = true },
 ]
 assets = [
     ["target/release/porthmos-node", "usr/bin/", "755"],

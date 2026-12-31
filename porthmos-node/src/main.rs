@@ -8,7 +8,7 @@ use std::{
 
 use porthmos_audit::AuditLog;
 use porthmos_node::{
-    CONNECTION_LIMIT, bridge, bus, checks, control, helper, logs, notify, reconcile, repo,
+    CONNECTION_LIMIT, bridge, bus, checks, control, deploy, helper, logs, notify, reconcile, repo,
     roles::{Gate, Groups},
     routes,
     secrets::Secrets,
@@ -94,11 +94,20 @@ async fn main() -> ExitCode {
         tracing::error!("the helper cannot serve: {error}");
         return ExitCode::FAILURE;
     }
+    if args.next_if(|arg| arg == "deploy").is_some() {
+        let (Some(audit), None) = (args.next().map(PathBuf::from), args.next()) else {
+            eprintln!("usage: porthmos-node deploy <audit log path>");
+            return ExitCode::from(2);
+        };
+        let Err(error) = deploy::run(&audit).await;
+        tracing::error!("porthmos-deploy cannot serve: {error}");
+        return ExitCode::FAILURE;
+    }
     let (Some(path), Some(database), None) =
         (args.next().map(PathBuf::from), args.next().map(PathBuf::from), args.next())
     else {
         eprintln!(
-            "usage: porthmos-node <socket path> <database path> | bridge [socket path] | control <database path> ... | secret set <database path> <reference> | helper <audit log path>"
+            "usage: porthmos-node <socket path> <database path> | bridge [socket path] | control <database path> ... | secret set <database path> <reference> | helper <audit log path> | deploy <audit log path>"
         );
         return ExitCode::from(2);
     };
@@ -137,6 +146,7 @@ async fn main() -> ExitCode {
     tokio::spawn(checks::run(secrets.clone(), bus.clone()));
     tokio::spawn(repo::run(secrets.clone(), bus.clone()));
     tokio::spawn(reconcile::run(secrets.database(), bus.clone()));
+    tokio::spawn(reconcile::run_apps(secrets.database(), log.clone(), bus.clone(), deploy::SOCKET.into()));
     tokio::spawn(logs::run(secrets.database(), bus.clone()));
     for name in porthmos_node::MODULES {
         let socket = PathBuf::from(format!("/run/porthmos-modules/{name}.sock"));
