@@ -24,6 +24,8 @@ pub use file::{Listed, MAX_FILES, ROOT};
 const TIME: Duration = Duration::from_secs(5);
 /// The most lines asked of Docker at once.
 pub const CONTAINER_LINES: u16 = 500;
+/// The most bytes of one line that come from Docker; the rest is cut before it gets here.
+pub const CONTAINER_LINE_BYTES: usize = 2048;
 
 /// Where `journalctl` and the log files are.
 #[derive(Clone, Debug)]
@@ -102,9 +104,16 @@ async fn container(
     let more = lines.len() >= usize::from(CONTAINER_LINES);
     let mut oldest = None;
     for line in lines.iter().rev() {
+        // A line that was cut may end in a piece of a token, too short for the patterns to know it: that
+        // goes. The cut can fall a little short of the bound, between two characters.
+        let line = if line.len() + 4 > CONTAINER_LINE_BYTES {
+            line.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || "+/=_-.\u{fffd}".contains(c))
+        } else {
+            line.as_str()
+        };
         let (at, text) = match line::timed(line) {
             Some((at, rest)) => (Some(at), rest),
-            None => (None, line.as_str()),
+            None => (None, line),
         };
         if at.is_some_and(|at| at > until || at < since) {
             continue;

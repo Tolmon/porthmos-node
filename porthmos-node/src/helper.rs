@@ -58,7 +58,7 @@ const INTERFACES: &str = "interfaces.list";
 const LOGS: &str = "containers.logs";
 /// The most lines of a log in one answer, and the most kept of one.
 pub const MAX_LOG_LINES: u16 = 500;
-const MAX_LOG_LINE_BYTES: usize = 2048;
+const MAX_LOG_LINE_BYTES: usize = porthmos_module_logs::CONTAINER_LINE_BYTES;
 /// The first descriptor systemd passes.
 const PASSED: RawFd = 3;
 /// HTTP/1.0, so the answer is not chunked and ends with the connection. No API version: a Docker release

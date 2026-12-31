@@ -269,3 +269,16 @@ async fn a_containers_cursor_does_not_reach_past_the_time_asked_about() {
     let Message::LogsPage { lines, .. } = page else { panic!() };
     assert_eq!(lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(), ["inside"]);
 }
+
+#[tokio::test]
+async fn a_token_cut_in_two_by_the_length_of_a_line_is_not_shown() {
+    let start = "2026-12-31T10:00:00Z ";
+    let token = "ghp_0123456789abcdef";
+    let filler = "x ".repeat((CONTAINER_LINE_BYTES - start.len() - token.len()) / 2);
+    let line = format!("{start}{filler:>width$}{token}", width = CONTAINER_LINE_BYTES - start.len() - token.len());
+    assert_eq!(line.len(), CONTAINER_LINE_BYTES);
+    let mut docker = Docker { lines: vec![line], asked: Vec::new() };
+    let web = Source::Container { name: "web".into() };
+    let (found, _) = all(web, "", &Config::default(), &Places::default(), &mut docker).await;
+    assert!(found.len() == 1 && !found[0].text.contains("ghp_"), "{:?}", found[0].text);
+}
