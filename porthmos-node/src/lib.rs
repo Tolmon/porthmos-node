@@ -295,6 +295,9 @@ fn permit(incoming: &Incoming) -> Option<(Role, Pending)> {
         Incoming::Secret(secret_wire::Message::DeleteSecret { subject, operation_id, reference, .. }) => {
             asked(Owner, secrets::DELETE, subject, Some(operation_id), secret(reference))
         }
+        Incoming::Secret(secret_wire::Message::ListSecrets { subject, .. }) => {
+            asked(Owner, "node.secret_list", subject, None, None)
+        }
         Incoming::Node(Message::Hello(_) | Message::Refused { .. } | Message::EventBatch { .. })
         | Incoming::Discovery(discovery::Message::DiscoveryReport { .. })
         | Incoming::Metrics(metrics::Message::MetricsPage { .. })
@@ -302,7 +305,11 @@ fn permit(incoming: &Incoming) -> Option<(Role, Pending)> {
         | Incoming::Checks(checks_wire::Message::ChecksReport { .. })
         | Incoming::Control(wire::Message::ControlPage { .. } | wire::Message::TaskPage { .. })
         | Incoming::Write(write::Message::Changed { .. } | write::Message::TaskQueued { .. })
-        | Incoming::Secret(secret_wire::Message::SecretSet { .. } | secret_wire::Message::SecretDeleted { .. }) => None,
+        | Incoming::Secret(
+            secret_wire::Message::SecretSet { .. }
+            | secret_wire::Message::SecretDeleted { .. }
+            | secret_wire::Message::SecretList { .. },
+        ) => None,
     }
 }
 
@@ -337,7 +344,8 @@ async fn converse(
         logs_wire::CAPABILITY,
     ];
     hello.capabilities.extend(capabilities.map(String::from));
-    hello.capabilities.extend(gate.secrets().map(|_| secret_wire::CAPABILITY.into()));
+    let secret_capabilities = [secret_wire::CAPABILITY, secret_wire::LIST_CAPABILITY];
+    hello.capabilities.extend(gate.secrets().iter().flat_map(|_| secret_capabilities).map(String::from));
     send(stream, &Message::Hello(hello)).await?;
     negotiate(&API_VERSIONS, &theirs)?;
 
@@ -411,6 +419,12 @@ async fn converse(
                 *pending = None;
                 return send_line(stream, write::encode(&answer)?).await;
             }
+            Incoming::Secret(secret_wire::Message::ListSecrets { after, .. }) => {
+                let secrets = gate.secrets().ok_or_else(|| Error::new("node.unexpected_message"))?;
+                let answer = secrets.list(after.as_deref())?;
+                *pending = None;
+                return send_line(stream, secret_wire::encode(&answer)?).await;
+            }
             Incoming::Secret(message) => {
                 gate.take_write(uid)?;
                 let answer = apply_secret(&mut database(), gate, &peer.subject(), message)?;
@@ -482,7 +496,11 @@ fn apply_secret(
             secrets.audit_done(by, secrets::DELETE, &reference, Some(&operation_id), None);
             Ok(secret_wire::Message::SecretDeleted { operation_id })
         }
-        secret_wire::Message::SecretSet { .. } | secret_wire::Message::SecretDeleted { .. } => {
+        secret_wire::Message::SecretSet { .. }
+        | secret_wire::Message::SecretDeleted { .. }
+        // `converse` answers this one itself, as it changes nothing.
+        | secret_wire::Message::ListSecrets { .. }
+        | secret_wire::Message::SecretList { .. } => {
             Err(Error::new("node.unexpected_message"))
         }
     }

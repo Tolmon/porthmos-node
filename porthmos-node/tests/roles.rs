@@ -422,3 +422,39 @@ async fn secret_writes_are_counted_and_old_versions_are_dropped() {
     assert_eq!(kept, MAX_VERSIONS);
     assert_eq!(granted_read(&node), Ok(format!("value-{}", MAX_WRITES - 1).into_bytes()));
 }
+
+#[tokio::test]
+async fn only_an_owner_lists_secret_names_and_never_a_value() {
+    let node = Node::new();
+    let by = Subject::user(me());
+    let names: Vec<String> = (0..=secret::MAX_LISTED).map(|n| format!("secret://shop/prod/s{n:03}")).collect();
+    for name in &names {
+        node.secrets.set(name, b"the-value", &by).unwrap();
+    }
+    let newest = node.secrets.set(&names[0], b"the-value", &by).unwrap();
+    let list = |after: Option<&str>| {
+        let after = after.map(String::from);
+        secret_bytes(&secret::Message::ListSecrets { subject: by.clone(), after })
+    };
+
+    for role in [Role::Viewer, Role::Operator] {
+        assert_eq!(node.refused(&node.gate(Some(role)), list(None)).await, "node.needs_owner");
+    }
+    let record = &node.records()[0];
+    assert_eq!((record.action.as_str(), record.outcome), ("node.secret_list", Outcome::Denied));
+
+    let gate = node.gate(Some(Role::Owner));
+    let (mut after, mut seen) = (None, Vec::new());
+    loop {
+        let reply = node.ask(&gate, list(after.as_deref())).await;
+        assert!(!String::from_utf8_lossy(&reply).contains("the-value"));
+        let secret::Message::SecretList { secrets, next } = secret::decode(&reply).unwrap() else { panic!() };
+        seen.extend(secrets);
+        after = next;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen.iter().map(|secret| &secret.reference).collect::<Vec<_>>(), names.iter().collect::<Vec<_>>());
+    assert_eq!(seen[0].version, newest);
+}

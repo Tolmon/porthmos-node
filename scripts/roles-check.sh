@@ -69,7 +69,7 @@ sleep 3
 ask pr-viewer '{"type":"tasks","subject":SUBJECT}' | grep -q '"queued_by":"user:pr-operator","queued_at":[0-9]*,"state":"done"' ||
     fail "the queued task did not run"
 
-echo "== only an owner sets and deletes a secret, and the value shows nowhere"
+echo "== only an owner sets, lists and deletes secrets, and the value shows nowhere"
 since=$(date '+%Y-%m-%d %H:%M:%S')
 value=roles-check-value-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
 ref=secret://roles-check/test/password
@@ -87,6 +87,9 @@ expect pr-operator node.needs_owner "$(secret set "$run-s2" "" "$value")"
 expect pr-operator node.needs_owner "$(secret delete "$run-s3")"
 expect pr-keeper '"type":"secret_set"' "$(secret set "$run-s4" "" "$value")"
 expect pr-keeper node.operation_repeated "$(secret set "$run-s4" "" "$value")"
+list='{"type":"list_secrets","subject":SUBJECT}'
+expect pr-operator node.needs_owner "$list"
+expect pr-keeper "\"type\":\"secret_list\".*\"reference\":\"$ref\"" "$list"
 expect pr-keeper node.secret_ref "$(secret set "$run-s5" "$value" "$value")"
 expect pr-keeper api.invalid_message "$(secret set "$run-s6" "" "$value" | sed 's/"epoch":0/"epoch":"x"/')"
 # Exits 0 when process $1 does not hold $2 in writable memory, 3 when it does, else the scan itself failed.
