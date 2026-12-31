@@ -136,7 +136,7 @@ app() {
 planned() { await 60 said ".pending.commit == \"$(as "${git[@]}" rev-parse HEAD)\""; }
 commit project.toml 'format = 1\nname = "blog"\nhosts = ["web1"]\n\n[environments.dev]\n'
 app $hub/nginx:1.27-alpine one
-for _ in $(seq 50); do ssh-keyscan -p $port 127.0.0.1 2>/dev/null | grep -q . && break; sleep 0.2; done
+for _ in $(seq 50); do grep -q . <<<"$(ssh-keyscan -p $port 127.0.0.1 2>/dev/null)" && break; sleep 0.2; done
 node secret set "$db" secret://node/repo/blog <"$tmp/deploy" >/dev/null
 jq -n --arg url "ssh://$user@127.0.0.1:$port/home/$user/blog.git" --arg host "$(cut -d' ' -f1,2 "$tmp/host.pub")" \
     '{url: $url, branch: "main", host_key: $host, key: "secret://node/repo/blog",
@@ -152,7 +152,7 @@ await 30 pending
 echo "== approved, it runs, shut in as said, and is served on loopback only"
 node control "$db" approve "$(pending)" >/dev/null
 await 300 said '.approved.state == "applied" and .approved.apps.web.state == "applied"'
-served() { curl -fsS -m 5 http://127.0.0.1:9402/ | grep -q nginx; }
+served() { grep -q nginx <<<"$(curl -fsS -m 5 http://127.0.0.1:9402/)"; }
 await 30 served
 docker inspect $web | jq -e '.[0] | .HostConfig as $h
     | $h.Privileged == false and $h.NetworkMode == "bridge" and $h.Binds == null and .Mounts == []
@@ -160,13 +160,13 @@ docker inspect $web | jq -e '.[0] | .HostConfig as $h
     and $h.RestartPolicy.Name == "unless-stopped" and $h.PortBindings["80/tcp"] == [{"HostIp":"127.0.0.1","HostPort":"9402"}]' \
     >/dev/null || fail "not the shape: $(docker inspect $web)"
 await 30 said '.approved.apps.web.running == "running" and (.approved.apps.web.digest | startswith("sha256:"))'
-greeting() { docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $web | grep -qx "GREETING=$1"; }
+greeting() { grep -qx "GREETING=$1" <<<"$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $web)"; }
 greeting one || fail "no environment"
 
 echo "== a secret variable reaches the app, and its value is nowhere else"
 # `secret <value>`
 secret() { printf %s "$1" | node secret set "$db" secret://blog/dev/token >/dev/null; }
-token() { docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $web | grep -qx "TOKEN=$1"; }
+token() { grep -qx "TOKEN=$1" <<<"$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $web)"; }
 secret hush-one
 app $hub/nginx:1.27-alpine 'one"\nTOKEN = "secret://blog/dev/token'
 planned

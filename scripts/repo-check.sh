@@ -85,7 +85,7 @@ commit env/dev.toml '[blueprints.docker-host]\nhosts = ["web1"]\nsource = "built
 as dd if=/dev/urandom of=/home/$user/work/noise bs=1M count=8 status=none
 as truncate -s 300M /home/$user/work/zeroes
 push
-for _ in $(seq 50); do ssh-keyscan -p $port 127.0.0.1 2>/dev/null | grep -q . && break; sleep 0.2; done
+for _ in $(seq 50); do grep -q . <<<"$(ssh-keyscan -p $port 127.0.0.1 2>/dev/null)" && break; sleep 0.2; done
 
 secret() { node secret set "$db" secret://node/repo/shop <"$tmp/$1" >/dev/null; }
 host=$(cut -d' ' -f1,2 "$tmp/host.pub")
@@ -119,7 +119,7 @@ done
 echo "== read, with an ed25519 deploy key"
 outcome 60 repo.no_key entry
 outcome 60 "read commit" secret deploy
-events | grep -qx "repo.read shop" || fail "no event"
+grep -qx "repo.read shop" <<<"$(events)" || fail "no event"
 grep -q '"shop"' "$state/checkout/shop/project.toml" || fail "no checkout"
 grep -q docker-host "$state/checkout/shop/env/dev.toml" || fail "no environment"
 [ "$(find "$state/checkout" -type f | wc -l)" = 2 ] || fail "more than the manifest was written"
@@ -168,7 +168,7 @@ outcome 90 repo.too_large entry
 [ "$(sha256sum "$state/checkout/shop/project.toml")" = "$good" ] || fail "a failure changed the checkout"
 [ ! -e "$state/fetch" ] && [ ! -e "$state/staging" ] || fail "a failed fetch was left behind"
 [ -z "$(ls -A "$memory")" ] || fail "left in memory"
-events | grep -qx "repo.failed shop" || fail "no event"
+grep -qx "repo.failed shop" <<<"$(events)" || fail "no event"
 
 echo "== an RSA host key and deploy key"
 as rm /home/$user/work/noise
@@ -180,10 +180,10 @@ empty() { [ -z "$(ls -A "$memory")" ]; }
 await 30 empty
 
 [ "$(systemctl show -p MainPID --value "$unit")" = "$pid" ] || fail "the module did not live through it"
-if ss -Hltunp | grep -q porthmos-module; then fail "a module listens"; fi
+if grep -q porthmos-module <<<"$(ss -Hltunp)"; then fail "a module listens"; fi
 [ "$(systemctl show -p LimitCORE --value "$unit")" = 0 ] || fail "core dumps"
 grep -q '^Seccomp:[[:space:]]*2' "/proc/$pid/status" || fail "no seccomp"
-if journalctl -k --no-pager | grep -m3 type=1326; then fail "seccomp killed something"; fi
+if grep -m3 type=1326 <<<"$(journalctl -k --no-pager)"; then fail "seccomp killed something"; fi
 
 echo "== a manifest too big to parse ends the module twice, and is then given up"
 python3 -c 'print("format = 1\nname = \"shop\""); [print("a%d%s=1" % (i, ".b" * 75)) for i in range(5500)]' |

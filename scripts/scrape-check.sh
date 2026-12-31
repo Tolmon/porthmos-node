@@ -53,7 +53,7 @@ done
 echo "$got"
 want='[["127.0.0.1:9100/metrics", "check_load", 0.5], ["127.0.0.1:9100/metrics", "check_disk{mount=\"/\"}", 42.0]]'
 [ "$got" = "$want" ] || fail "series: $got"
-journalctl -u "$unit" --no-pager | grep -q 'only loopback addresses are read' || fail "the other address was not refused"
+grep -q 'only loopback addresses are read' <<<"$(journalctl -u "$unit" --no-pager)" || fail "the other address was not refused"
 grep -q GET "$served/other.log" && fail "it asked the other address"
 
 echo "== the module shares the host's network, with no capability and a system call filter"

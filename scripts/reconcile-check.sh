@@ -48,7 +48,7 @@ await() {
 # `said <jq filter>`: whether it holds for this project's part of the status.
 said() { node control "$db" status | jq -e ".reconcile.blog | $1"; }
 pending() { node control "$db" status | jq -er '.reconcile.blog.pending.id // empty'; }
-served() { curl -fsS -m 5 -H "Host: $1" http://127.0.0.1/ | grep -qx porthmos; }
+served() { grep -qx porthmos <<<"$(curl -fsS -m 5 -H "Host: $1" http://127.0.0.1/)"; }
 
 echo "== Caddy, set up as porthmos-common's caddy blueprint does, and an app behind it"
 DEBIAN_FRONTEND=noninteractive apt-get install -yq caddy jq >/dev/null
@@ -118,7 +118,7 @@ routes() {
 }
 commit project.toml 'format = 1\nname = "blog"\nhosts = ["web1"]\n\n[environments.dev]\napply = "auto"\n'
 routes a.reconcile.test
-for _ in $(seq 50); do ssh-keyscan -p $port 127.0.0.1 2>/dev/null | grep -q . && break; sleep 0.2; done
+for _ in $(seq 50); do grep -q . <<<"$(ssh-keyscan -p $port 127.0.0.1 2>/dev/null)" && break; sleep 0.2; done
 node secret set "$db" secret://node/repo/blog <"$tmp/deploy" >/dev/null
 jq -n --arg url "ssh://$user@127.0.0.1:$port/home/$user/blog.git" --arg host "$(cut -d' ' -f1,2 "$tmp/host.pub")" \
     '{url: $url, branch: "main", host_key: $host, key: "secret://node/repo/blog",
@@ -133,7 +133,7 @@ sleep 8
 [ "$(pending)" = "$first" ] || fail "another poll gave another plan"
 node control "$db" status | jq -e '.desired["blog/dev"] == null' >/dev/null || fail "applied without approval"
 ! served a.reconcile.test || fail "served without approval"
-events | grep -qx "reconcile.pending blog $first" || fail "no event"
+grep -qx "reconcile.pending blog $first" <<<"$(events)" || fail "no event"
 
 echo "== a newer commit replaces the plan, and the old id approves nothing"
 routes a.reconcile.test b.reconcile.test
@@ -148,7 +148,7 @@ node control "$db" approve "$plan" >/dev/null
 await 30 said '.approved.state == "applied" and .pending == null and .drifted == false'
 await 10 served a.reconcile.test
 served b.reconcile.test || fail "the second route is not served"
-events | grep -qx "reconcile.applied blog $plan" || fail "no event"
+grep -qx "reconcile.applied blog $plan" <<<"$(events)" || fail "no event"
 
 echo "== a bad commit and a host another entry serves leave the routes as they are"
 commit env/dev.toml 'nonsense = 1\n'

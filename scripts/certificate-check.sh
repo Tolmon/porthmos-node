@@ -92,7 +92,7 @@ renewed() {
     now=$(serial) && [ "$now" != "$first" ]
 }
 await 120 renewed
-journalctl -u caddy --no-pager | grep -q '"certificate renewed successfully"' || fail "Caddy does not say it renewed"
+grep -q '"certificate renewed successfully"' <<<"$(journalctl -u caddy --no-pager)" || fail "Caddy does not say it renewed"
 
 echo "== a renewal that fails is an event, with its cause"
 # The events of the logs module, as a client reads them.
@@ -114,15 +114,15 @@ for event in batch["events"]:
 }
 [ -z "$(events)" ] || fail "an event before anything failed: $(events)"
 docker stop pebble >/dev/null
-failed() { events | grep -q .; }
+failed() { grep -q . <<<"$(events)"; }
 await 120 failed
 events
 [ "$(events | wc -l)" = 1 ] || fail "not once: $(events)"
-events | grep -q "^logs $host: .*connection refused" || fail "no cause: $(events)"
+grep -q "^logs $host: .*connection refused" <<<"$(events)" || fail "no cause: $(events)"
 
 echo "== held to its unit, with nothing killed"
 grep -q '^Seccomp:[[:space:]]*2' "/proc/$(systemctl show -p MainPID --value "$unit")/status" || fail "no seccomp"
-journalctl -k --no-pager | grep -m3 type=1326 && fail "seccomp killed something"
+grep -m3 type=1326 <<<"$(journalctl -k --no-pager)" && fail "seccomp killed something"
 
 node control "$db" remove desired shop/test >/dev/null
 echo "all certificate checks passed"

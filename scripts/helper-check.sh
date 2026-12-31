@@ -164,7 +164,7 @@ grep -q '^refused: a netlink socket of its own' <<<"$said" || fail "it can make 
 for what in 'a new address' 'a new route' 'the loopback set down'; do
     grep -qx "refused: $what" <<<"$said" || fail "it can change the network: $what"
 done
-ip -o addr | grep -q 10.9.9.9 && fail "the address was added"
+grep -q 10.9.9.9 <<<"$(ip -o addr)" && fail "the address was added"
 # Only the missing capability stands in the way: with it, the same write goes through, so the test means something.
 sed -i 's/^CapabilityBoundingSet=.*/CapabilityBoundingSet=CAP_NET_ADMIN/' /etc/systemd/system/netlink-check.service
 said=$(try)

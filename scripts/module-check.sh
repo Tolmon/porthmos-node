@@ -107,13 +107,13 @@ echo "== past its memory it is killed, and starts again"
 since=$(date '+%Y-%m-%d %H:%M:%S')
 [ "$(ask probe.hog)" = closed ] || fail "not killed for memory"
 sleep 1
-journalctl -u "$unit" --since "$since" --no-pager | grep -m1 -i oom || fail "no out-of-memory kill"
+grep -m1 -i oom <<<"$(journalctl -u "$unit" --since "$since" --no-pager)" || fail "no out-of-memory kill"
 ask probe.echo probe.echoed
 
 echo "== stuck, the watchdog replaces it"
 since=$(date '+%Y-%m-%d %H:%M:%S')
 [ "$(ask probe.hang)" = closed ] || fail "not killed when stuck"
 sleep 1
-journalctl -u "$unit" --since "$since" --no-pager | grep -m1 -i watchdog || fail "no watchdog kill"
+grep -m1 -i watchdog <<<"$(journalctl -u "$unit" --since "$since" --no-pager)" || fail "no watchdog kill"
 ask probe.echo probe.echoed
 echo "all module checks passed"
