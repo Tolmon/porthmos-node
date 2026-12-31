@@ -89,23 +89,71 @@ expect pr-keeper '"type":"secret_set"' "$(secret set "$run-s4" "" "$value")"
 expect pr-keeper node.operation_repeated "$(secret set "$run-s4" "" "$value")"
 expect pr-keeper node.secret_ref "$(secret set "$run-s5" "$value" "$value")"
 expect pr-keeper api.invalid_message "$(secret set "$run-s6" "" "$value" | sed 's/"epoch":0/"epoch":"x"/')"
-# The Node's memory: every buffer the value passed through was wiped.
-python3 - "$(systemctl show -p MainPID --value porthmos-node)" 3<<<"$value" <<'END' || fail "the value is still in the Node's memory"
-import os, sys
+# Exits 0 when process $1 does not hold $2 in writable memory, 3 when it does, else the scan itself failed.
+scan() {
+    python3 - "$1" 3<<<"$2" <<'END'
+import errno, mmap, os, sys
 pid, value = sys.argv[1], os.fdopen(3, "rb").read().strip()
 seen = 0
+
+def check(data, line):
+    global seen
+    seen += len(data)
+    if value in data:
+        print("found in", line.strip(), file=sys.stderr)
+        sys.exit(3)
+
 with open(f"/proc/{pid}/mem", "rb", 0) as memory:
     for line in open(f"/proc/{pid}/maps"):
         span, mode = line.split()[:2]
         start, end = (int(part, 16) for part in span.split("-"))
         if "r" not in mode or "w" not in mode:
             continue
-        memory.seek(start)
-        data = memory.read(end - start)
-        seen += len(data)
-        assert value not in data, line
-assert seen > 1 << 16, seen
+        # A read stops short of a page that cannot be read (a thread's guard page), and EIO is that page itself.
+        data = bytearray()
+        while start < end:
+            memory.seek(start)
+            try:
+                part = memory.read(end - start)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                check(data, line)
+                data.clear()
+                start += mmap.PAGESIZE
+                continue
+            if not part:
+                sys.exit(f"nothing to read at {start:x}: {line}")
+            data += part
+            start += len(part)
+        check(data, line)
+if seen <= 1 << 16:
+    sys.exit(f"only {seen} bytes read")
 END
+}
+# The scan finds a value that is there, behind a guard page where the kernel has them (6.13).
+plant='
+import mmap, os, time
+page = mmap.PAGESIZE
+memory = mmap.mmap(-1, 3 * page, flags=mmap.MAP_PRIVATE)
+os.readv(3, [memoryview(memory)[2 * page:]])
+try:
+    memory.madvise(102, page, page)  # MADV_GUARD_INSTALL
+except OSError:
+    pass
+print(os.getpid(), flush=True)
+time.sleep(60)
+'
+read -r planted < <(python3 -c "$plant" 3<<<"planted-$run")
+found=0
+scan "$planted" "planted-$run" || found=$?
+kill "$planted"
+[ $found = 3 ] || fail "the memory scan did not find a planted value (exit $found)"
+# The Node's memory: every buffer the value passed through was wiped.
+found=0
+scan "$(systemctl show -p MainPID --value porthmos-node)" "$value" || found=$?
+[ $found != 3 ] || fail "the value is still in the Node's memory"
+[ $found = 0 ] || fail "the memory scan failed (exit $found)"
 expect pr-keeper '"type":"secret_deleted"' "$(secret delete "$run-s7")"
 expect pr-keeper node.secret_not_found "$(secret delete "$run-s8")"
 ! grep -q "$value" <<<"$answers" || fail "an answer holds the value"
