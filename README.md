@@ -290,29 +290,15 @@ sha256sum -c --ignore-missing SHA256SUMS
 
 The annotated tag's message becomes the release notes. A run started by hand signs with a throwaway key and publishes nothing. A manifest expires 365 days after its release.
 
-### Once, before the first release
+### Signing key
 
-The signing key is the one the desktop app's releases are signed with (the `PORTHMOS_SIGNING_KEY` of `Tolmon/porthmos`). GitHub does not show a stored secret again, so take it from your own copy. Without it the release job fails and publishes nothing.
+The release job signs with `PORTHMOS_SIGNING_KEY`, a secret of the `Tolmon` organization shared with the desktop app. It runs in the `release` environment, which is limited to `v*` tags. Without the key, or with one that does not match the key `porthmos-release` trusts, the job fails and publishes nothing.
 
-1. Create the `release` environment, limited to `v*` tags:
+To release, once CI has passed on `main`:
 
-   ```sh
-   echo '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}' |
-     gh api -X PUT repos/Tolmon/porthmos-node/environments/release --input -
-   gh api -X POST repos/Tolmon/porthmos-node/environments/release/deployment-branch-policies -f name='v*' -f type=tag
-   ```
-
-2. Add the key, pasting it at the prompt:
-
-   ```sh
-   gh secret set PORTHMOS_SIGNING_KEY --repo Tolmon/porthmos-node --env release
-   ```
-
-3. Once CI has passed on `main`, tag it:
-
-   ```sh
-   git fetch origin && git tag -a v0.1.0 origin/main && git push origin v0.1.0
-   ```
+```sh
+git fetch origin && git tag -a v0.1.0 origin/main && git push origin v0.1.0
+```
 
 ## License
 
