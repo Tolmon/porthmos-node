@@ -1,5 +1,7 @@
 //! What a `repo` entry of the control plane holds, and what the Node passes this module.
 
+use std::{collections::BTreeMap, num::NonZeroU16};
+
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
@@ -22,6 +24,63 @@ pub struct Repo {
     /// Raise it to fetch again.
     #[serde(default)]
     pub check: u64,
+    /// With `host`: poll the branch and report this environment's routes for that host. Set on the server, so
+    /// the repository cannot choose what a server applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    /// Which of the manifest's hosts this server is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Seconds between two polls.
+    #[serde(default = "every")]
+    pub every: u64,
+}
+
+fn every() -> u64 {
+    60
+}
+
+/// What one poll found, as the module hands it to the Node, which checks it again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Polled {
+    pub project: String,
+    /// The entry's, so that what was read under an older entry is not taken for this one's.
+    pub url: String,
+    pub branch: String,
+    pub environment: String,
+    pub host: String,
+    /// The commit `routes` or `error` is about.
+    pub commit: Option<String>,
+    /// This host's routes, by public host name; `None` when the commit cannot be used.
+    pub routes: Option<BTreeMap<String, Route>>,
+    /// The apps and blueprints for this host, which this version does not apply.
+    pub not_applied: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// A route as a desired body holds it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub app: String,
+    pub port: NonZeroU16,
+    #[serde(default, skip_serializing_if = "Tls::is_auto")]
+    pub tls: Tls,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tls {
+    #[default]
+    Auto,
+    Off,
+}
+
+impl Tls {
+    fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
 }
 
 impl Repo {
@@ -54,6 +113,14 @@ impl Repo {
         // The store's own rule for a name: one it refuses would keep every repository's key from the module.
         if !self.key.strip_prefix(SECRETS).is_some_and(secret_name) {
             return Err("key is named secret://node/repo/<name>");
+        }
+        match (&self.environment, &self.host) {
+            (None, None) => {}
+            (Some(environment), Some(host)) if secret_name(environment) && secret_name(host) => {}
+            _ => return Err("environment and host are names from the manifest, given together"),
+        }
+        if !(5..=86_400).contains(&self.every) {
+            return Err("every is 5 to 86400 seconds");
         }
         Ok(())
     }

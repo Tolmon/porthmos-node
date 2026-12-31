@@ -8,7 +8,7 @@ use std::{
 
 use porthmos_audit::AuditLog;
 use porthmos_node::{
-    CONNECTION_LIMIT, bridge, bus, checks, control, helper, logs, notify, repo,
+    CONNECTION_LIMIT, bridge, bus, checks, control, helper, logs, notify, reconcile, repo,
     roles::{Gate, Groups},
     routes,
     secrets::Secrets,
@@ -136,6 +136,7 @@ async fn main() -> ExitCode {
     tokio::spawn(notify::run(secrets.clone(), bus.clone()));
     tokio::spawn(checks::run(secrets.clone(), bus.clone()));
     tokio::spawn(repo::run(secrets.clone(), bus.clone()));
+    tokio::spawn(reconcile::run(secrets.database(), bus.clone()));
     tokio::spawn(logs::run(secrets.database(), bus.clone()));
     for name in porthmos_node::MODULES {
         let socket = PathBuf::from(format!("/run/porthmos-modules/{name}.sock"));

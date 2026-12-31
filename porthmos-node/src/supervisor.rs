@@ -21,7 +21,7 @@ use tokio::{
 };
 
 use crate::{
-    DISCOVERY, METRICS, SCRAPE,
+    DISCOVERY, METRICS, REPO, SCRAPE,
     bus::{self, Bus, Event, MAX_ANSWER_BYTES, MAX_EVENT_BYTES},
 };
 
@@ -128,7 +128,12 @@ async fn listen(from: OwnedReadHalf, name: &str, silence: Duration, bus: &Bus, a
                 SCRAPE => bus.tell(METRICS, bus::SCRAPED, report),
                 _ => false,
             };
-            bus.set_report(name, Some(report.to_vec()));
+            // One for each repository, so that one does not take another's place.
+            if name == REPO {
+                bus.polled(report.to_vec());
+            } else {
+                bus.set_report(name, Some(report.to_vec()));
+            }
             continue;
         }
         if let Some(answer) = line.strip_prefix(bus::ANSWER) {

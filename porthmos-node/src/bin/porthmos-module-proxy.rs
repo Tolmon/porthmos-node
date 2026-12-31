@@ -5,7 +5,7 @@ use std::{fs, io, os::unix::fs::MetadataExt, path::Path, process::ExitCode};
 use porthmos_module_proxy::{ADMIN, CADDYFILE, Caddy, ROUTES};
 use porthmos_node::{
     bus::{self, Told},
-    module,
+    module, reconcile,
 };
 
 /// Which folder holds the routes, if there is one.
@@ -21,6 +21,8 @@ fn main() -> ExitCode {
         let mut caddy = Caddy::new(CADDYFILE.into(), ROUTES.into(), ADMIN.into());
         let mut told = bus::told();
         let mut wrong = None;
+        // What was last said of which routes, for the reconciler.
+        let mut outcome = None;
         while let Some(told) = told.recv().await {
             let Told::Routes(routes) = told else { continue };
             let now = folder();
@@ -31,7 +33,16 @@ fn main() -> ExitCode {
             if now.is_none() {
                 continue;
             }
-            match caddy.apply(&routes).await {
+            let applied = caddy.apply(&routes).await;
+            let now = (reconcile::digest(&routes), applied.as_ref().err().map(|error| error.code.clone()));
+            if outcome.as_ref() != Some(&now) {
+                match &now {
+                    (digest, None) => publish(reconcile::SERVED, digest),
+                    (digest, Some(code)) => publish(reconcile::UNSERVED, &format!("{digest} {code}")),
+                }
+                outcome = Some(now);
+            }
+            match applied {
                 Ok(changed) => {
                     wrong = None;
                     if changed {

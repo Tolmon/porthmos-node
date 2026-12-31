@@ -93,40 +93,69 @@ impl Fetcher {
         self.folder.join(CHECKOUTS).join(name)
     }
 
+    pub(crate) fn record(&self, name: &str) -> PathBuf {
+        self.folder.join(format!("commit-{name}"))
+    }
+
     /// Returns the commit whose manifest is now the checkout. On an error the last one stays.
     pub async fn fetch(&self, named: &Named) -> Result<String> {
         let Some(key) = &named.key else { return Err("repo.no_key") };
         timeout(self.limits.time, self.read(named, key)).await.unwrap_or(Err("repo.timeout"))
     }
 
-    async fn read(&self, named: &Named, key: &str) -> Result<String> {
+    /// The commit the branch is at now, without fetching it.
+    pub async fn tip(&self, named: &Named) -> Result<String> {
+        let Some(key) = &named.key else { return Err("repo.no_key") };
+        let ask = async {
+            let repository = self.scratch()?;
+            let branch = format!("refs/heads/{}", named.repo.branch);
+            let arguments = ["ls-remote", "--quiet", "--", &named.repo.url, &branch];
+            let said = self.remote(&repository.0, named, key, &arguments).await?;
+            let said = String::from_utf8_lossy(&said);
+            // The pattern also matches the end of a longer name.
+            let tip = said.lines().filter_map(|line| line.split_once('\t')).find(|(_, name)| *name == branch);
+            tip.map_or(Err("repo.no_branch"), |(commit, _)| hex(commit))
+        };
+        timeout(self.limits.time, ask).await.unwrap_or(Err("repo.timeout"))
+    }
+
+    /// An empty bare repository, made anew.
+    fn scratch(&self) -> Result<Temporary> {
         let repository = Temporary(self.folder.join("fetch"));
-        let staging = Temporary(self.folder.join("staging"));
         // Left over from a fetch that was cut off.
-        for left in [&repository.0, &staging.0] {
-            let _ = fs::remove_dir_all(left);
-        }
+        let _ = fs::remove_dir_all(&repository.0);
         // Made by hand: `git init` wants to `chmod`, which a module may not.
         make(&repository.0.join("objects")).map_err(local)?;
         make(&repository.0.join("refs")).map_err(local)?;
         write_new(&repository.0.join("HEAD"), b"ref: refs/heads/none\n").map_err(local)?;
+        Ok(repository)
+    }
+
+    /// Runs a `git` command that reaches the server, with the key in a file for only as long.
+    async fn remote(&self, repository: &Path, named: &Named, key: &str, arguments: &[&str]) -> Result<Vec<u8>> {
+        let repo = &named.repo;
+        let private = Temporary(self.runtime.join("key"));
+        let known = Temporary(self.runtime.join("known_hosts"));
+        let _ = fs::remove_file(&private.0);
+        let _ = fs::remove_file(&known.0);
+        // `secret set` drops the final line break, which OpenSSH wants in a key.
+        let key = Zeroizing::new([key.trim_end(), "\n"].concat());
+        write_new(&private.0, key.as_bytes()).map_err(local)?;
+        write_new(&known.0, format!("porthmos-repo {}\n", repo.host_key).as_bytes()).map_err(local)?;
+        let ssh = self.ssh_command(&private.0, &known.0, &repo.host_key);
+        self.git(repository, Some(&ssh), arguments, 4096).await
+    }
+
+    async fn read(&self, named: &Named, key: &str) -> Result<String> {
+        let repository = self.scratch()?;
+        let staging = Temporary(self.folder.join("staging"));
+        let _ = fs::remove_dir_all(&staging.0);
 
         let repo = &named.repo;
-        {
-            let private = Temporary(self.runtime.join("key"));
-            let known = Temporary(self.runtime.join("known_hosts"));
-            let _ = fs::remove_file(&private.0);
-            let _ = fs::remove_file(&known.0);
-            // `secret set` drops the final line break, which OpenSSH wants in a key.
-            let key = Zeroizing::new([key.trim_end(), "\n"].concat());
-            write_new(&private.0, key.as_bytes()).map_err(local)?;
-            write_new(&known.0, format!("porthmos-repo {}\n", repo.host_key).as_bytes()).map_err(local)?;
-            let ssh = self.ssh_command(&private.0, &known.0, &repo.host_key);
-            let refspec = format!("+refs/heads/{}:refs/heads/fetched", repo.branch);
-            let fetch = ["fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--"];
-            let arguments = [&fetch[..], &[&repo.url, &refspec]].concat();
-            self.git(&repository.0, Some(&ssh), &arguments, 4096).await?;
-        }
+        let refspec = format!("+refs/heads/{}:refs/heads/fetched", repo.branch);
+        let fetch = ["fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--"];
+        let arguments = [&fetch[..], &[&repo.url, &refspec]].concat();
+        self.remote(&repository.0, named, key, &arguments).await?;
 
         let commit = self.git(&repository.0, None, &["rev-parse", "--verify", "refs/heads/fetched^{commit}"], 128);
         let commit = hex(&String::from_utf8_lossy(&commit.await?))?;
@@ -153,10 +182,14 @@ impl Fetcher {
         let checkout = self.checkout(Path::new(&named.name));
         let old = Temporary(self.folder.join("old"));
         let _ = fs::remove_dir_all(&old.0);
+        // Gone first: cut off in between, the checkout is of no known commit.
+        let _ = fs::remove_file(self.record(&named.name));
         if checkout.exists() {
             fs::rename(&checkout, &old.0).map_err(local)?;
         }
         fs::rename(&staging.0, &checkout).map_err(local)?;
+        let record = format!("{commit} {} {} {}", repo.url, repo.branch, crate::digest(named));
+        fs::write(self.record(&named.name), record).map_err(local)?;
         Ok(commit)
     }
 

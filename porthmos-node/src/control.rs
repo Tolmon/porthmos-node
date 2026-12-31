@@ -1,8 +1,8 @@
 //! The control plane's store, single copy: the inventory and the desired state, in the Node's database.
 //!
 //! Every change gets the next revision and one entry in a change log, written together with what it changes,
-//! so that replicas can later be fed the same entries. Nothing reconciles the data yet; the scheduler (see
-//! `tasks`) only reads it.
+//! so that replicas can later be fed the same entries. `reconcile` writes the routes of a manifest repository
+//! into it once approved; the scheduler (see `tasks`) only reads it.
 //!
 //! A body is a JSON object the control plane does not read into. It must hold no secret value, only
 //! `secret://` references: it is stored as it is.
@@ -24,7 +24,7 @@ use porthmos_ops::Subject;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 
-use crate::{handler, roles::Role, store, tasks};
+use crate::{handler, reconcile, roles::Role, store, tasks};
 
 /// The entries of the change log kept; the items hold the state, so nothing is lost with an older one.
 const KEPT_CHANGES: i64 = 1000;
@@ -280,6 +280,10 @@ pub fn status(db: &mut Connection) -> Result<Value, Error> {
     if !logs.is_empty() {
         status["logs"] = Value::Object(logs);
     }
+    let reconcile = reconcile::status(&read)?;
+    if !reconcile.is_empty() {
+        status["reconcile"] = Value::Object(reconcile);
+    }
     Ok(status)
 }
 
@@ -347,14 +351,14 @@ pub(crate) fn summary(db: &Connection) -> Result<Value, Error> {
 }
 
 /// `porthmos-node control <database> status | set <server|desired|channel|check|repo|logs> <name> | remove <server|desired|channel|check|repo|logs> <name>
-/// | queue <operation>`, run on the server as the Node's own user; `set` reads the body from stdin, which keeps it out of the
+/// | approve <plan> | queue <operation>`, run on the server as the Node's own user; `set` reads the body from stdin, which keeps it out of the
 /// process list and shell history. Returns what to print.
 pub fn command(args: Vec<OsString>) -> Result<String, Error> {
     let usage = || {
         invalid(
             "usage: control <database> status | set <server|desired|channel|check|repo|logs> <name> \
              | remove <server|desired|channel|check|repo|logs> <name> \
-             | queue <operation>",
+             | approve <plan> | queue <operation>",
         )
     };
     let mut args = args.into_iter();
@@ -372,6 +376,11 @@ pub fn command(args: Vec<OsString>) -> Result<String, Error> {
     };
     let (kind, name, set) = match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["status"] => return Ok(status(&mut open(database)?)?.to_string()),
+        ["approve", plan] => {
+            let mut db = open(database)?;
+            let revision = reconcile::approve(&mut db, &audit(database)?, &operator()?, plan)?;
+            return Ok(json!({ "revision": revision }).to_string());
+        }
         ["queue", operation] => {
             let mut db = open(database)?;
             let id = tasks::queue(&mut db, &audit(database)?, &operator()?, operation)?;
