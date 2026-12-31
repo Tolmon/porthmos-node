@@ -2,7 +2,7 @@
 
 use porthmos_update::{PublicKey, parse_public_key};
 
-pub const TRUSTED_PUBLIC_KEYS: &[&str] = &["I54g04mttGujGUs6QBsxe+ZsVmEJ0TLK+sBLhMg99mo="];
+pub const TRUSTED_PUBLIC_KEYS: &[&str] = &["TmaQh9bUDCWVWseAmj/o7R0lMySIZVLspnTXEwD2l84="];
 
 pub fn trusted_keys() -> Vec<PublicKey> {
     TRUSTED_PUBLIC_KEYS.iter().map(|key| parse_public_key(key).expect("an embedded public key is invalid")).collect()
