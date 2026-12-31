@@ -33,7 +33,8 @@ pub use porthmos_net::AUTHORITIES;
 
 /// The most messages of one channel in any hour; what is over is counted and told in one later.
 const PER_HOUR: usize = 30;
-/// The most messages waiting for one channel, and events waiting for the first `Config`.
+/// The most messages waiting for one channel, of those kept and of the rest each, and events waiting for the first
+/// `Config`.
 const QUEUE: usize = 32;
 /// Before the second and third try.
 const BACKOFF: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(30)];
@@ -104,7 +105,8 @@ impl Outbox {
     /// `false` when there is no room for it.
     fn add(&self, message: Message) -> bool {
         let mut waiting = self.waiting();
-        if waiting.len() >= QUEUE {
+        // Room of its own for what is kept, so that the rest cannot crowd it out.
+        if waiting.iter().filter(|other| other.kept() == message.kept()).count() >= QUEUE {
             return false;
         }
         let kept = message.kept();
@@ -187,7 +189,13 @@ impl Notifier {
 
     /// Passes on an event that is worth telling.
     pub fn event(&mut self, kind: &str, source: &str, about: &str) {
-        if !kind.starts_with("check.") && kind != "module.stopped" && kind != "certificate.failed" {
+        // Any module can announce any kind; these are only believed from the module whose news they are.
+        let told = match kind {
+            "module.stopped" => true,
+            "certificate.failed" => source == "logs",
+            _ => kind.starts_with("check.") && source == "checks",
+        };
+        if !told {
             return;
         }
         let message = Message::new(kind, source, about);
@@ -277,7 +285,11 @@ impl Worker {
             };
             if message.kept() && Utc::now() - message.at > KEPT_FOR {
                 tracing::warn!("channel {}: a message a day old is dropped", self.channel.name);
-            } else if held > 0 || free > Instant::now() {
+            } else if message.kept() && free > Instant::now() {
+                // It is not folded into the count: it stays first until the limit frees.
+                sleep(free.saturating_duration_since(Instant::now())).await;
+                continue;
+            } else if !message.kept() && (held > 0 || free > Instant::now()) {
                 held += 1;
             } else if !self.send(message.clone()).await {
                 if !std::mem::replace(&mut said, true) {
@@ -528,6 +540,36 @@ mod tests {
         until_nothing_is_kept(&file).await;
         again.configure(Config { server: "web1".into(), channels: Vec::new() });
         assert!(!file.exists(), "a removed channel leaves nothing");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_message_waits_out_the_limit_and_only_its_own_module_is_believed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut notifier, told) = notifier(dir.path());
+        notifier.event("check.failed", "repo", "forged");
+        notifier.event("certificate.failed", "scrape", "forged");
+        assert!(notifier.early.as_ref().unwrap().is_empty());
+
+        let queue = Arc::new(Outbox::open(dir.path().join("unsent")));
+        for _ in 0..=QUEUE {
+            queue.add(Message::new("module.stopped", "metrics", ""));
+        }
+        assert!(queue.add(Message::new("check.failed", "checks", "shop")), "the rest leave it room");
+        queue.waiting().retain(Message::kept);
+        let mut sent = Sent::default();
+        (0..PER_HOUR).for_each(|_| sent.note(Instant::now()));
+        let worker = Worker {
+            channel: named("unset", "secret://node/notify/unset", &[]),
+            server: "web1".into(),
+            authorities: AUTHORITIES.into(),
+            publish: notifier.publish.clone(),
+            sent,
+        };
+        tokio::spawn(worker.run(queue.clone(), None));
+        sleep(Duration::from_secs(3500)).await;
+        assert_eq!((queue.waiting().len(), told.lock().unwrap().len()), (1, 0), "neither sent nor counted");
+        sleep(Duration::from_secs(200)).await;
+        assert_eq!(*told.lock().unwrap(), ["notify.failed unset"], "tried once the limit freed");
     }
 
     #[tokio::test(start_paused = true)]
