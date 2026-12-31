@@ -13,7 +13,9 @@ const FRAME_BYTES: usize = 8 * 1024;
 /// The lines of a private key come one by one here, without the header that would tell them apart, so a line
 /// that is nothing but a long run of base64 goes too.
 static REDACTOR: LazyLock<Redactor> = LazyLock::new(|| {
-    Redactor::new().with_pattern("base64_line", r"^\s*[A-Za-z0-9+/]{64,}={0,2}\s*$").expect("the pattern is valid")
+    // Each line of a message of several, and after the time a line of a file starts with.
+    let base64 = r"(?m)^(?:\d{4}-\d\d-\d\dT\S+[ \t])?\s*[A-Za-z0-9+/]{64,}={0,2}\s*$";
+    Redactor::new().with_pattern("base64_line", base64).expect("the pattern is valid")
 });
 
 /// Without terminal escape sequences, so that they cannot hide a secret from the patterns or reach a terminal.
@@ -57,6 +59,8 @@ fn clean(raw: &str) -> String {
     let plain = |c: char| match c {
         '\n' | '\r' => ' ',
         '\t' => c,
+        // Not controls to Rust, but they reorder or break what a terminal shows.
+        '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '\u{fffd}',
         c if c.is_control() => '\u{fffd}',
         c => c,
     };

@@ -282,3 +282,15 @@ async fn a_token_cut_in_two_by_the_length_of_a_line_is_not_shown() {
     let (found, _) = all(web, "", &Config::default(), &Places::default(), &mut docker).await;
     assert!(found.len() == 1 && !found[0].text.contains("ghp_"), "{:?}", found[0].text);
 }
+
+#[test]
+fn a_keys_line_after_a_time_or_among_others_goes_and_so_does_what_reorders_text() {
+    let key = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW";
+    let mut page = line::Page::new(0, u64::MAX, "");
+    for raw in [format!("2026-12-31T10:00:00Z {key}"), format!("dump:\n{key}\nend"), "a\u{202e}b\u{2028}c".into()] {
+        assert!(page.add(None, "", &raw));
+    }
+    let texts: Vec<_> = page.lines.iter().map(|line| line.text.as_str()).collect();
+    assert!(texts.iter().all(|text| !text.contains(key)), "{texts:?}");
+    assert_eq!(texts[2], "a\u{fffd}b\u{fffd}c");
+}
