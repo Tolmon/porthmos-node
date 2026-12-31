@@ -1,5 +1,5 @@
 #!/bin/bash
-# Checks under real systemd: HTTP, TCP and certificate checks run on schedule, a group is told of once when it
+# Checks under real systemd: HTTP, TCP, certificate, CPU, memory and disk checks run on schedule, a group is told of once when it
 # fails and once when it recovers, a silence holds the message back, and a restart tells nothing again. It adds
 # a certificate authority: only for a throwaway machine with the Node installed (see vm-check.sh).
 #   sudo scripts/checks-check.sh, from a member of the porthmos group
@@ -125,6 +125,42 @@ await 45 stands port failing
 sleep 3
 [ "$(told check.failed quiet)" = 0 ] || fail "told while silenced"
 await 80 heard check.failed quiet
+
+echo "== CPU, memory and disk are checked against their limit, and told of like any other check"
+# A file system of its own to fill. It is on a loop device, so only a check that names it judges it.
+truncate -s 64M "$tmp/disk.img"
+mkfs.ext4 -q -m 0 "$tmp/disk.img"
+mkdir "$tmp/disk"
+mount -o loop "$tmp/disk.img" "$tmp/disk"
+trap 'kill "${pids[@]}" 2>/dev/null || true; umount "$tmp/disk" 2>/dev/null || true' EXIT
+check disk <<<"{\"type\":\"disk\",\"target\":\"$tmp/disk\",\"above\":80,\"interval\":10}"
+check disks <<<'{"type":"disk","above":99,"interval":10}'
+check memory <<<'{"type":"memory","above":99,"interval":10}'
+check low <<<'{"type":"memory","above":1,"group":"load","interval":10}'
+check cpu <<<'{"type":"cpu","above":50,"group":"load","interval":10}'
+for name in disk disks memory cpu; do await 40 stands "$name" passing; done
+await 40 heard check.failed load
+why low | grep -q 'memory at [0-9]*%, above 1%' || fail "low: $(why low)"
+dd if=/dev/zero of="$tmp/disk/full" bs=1M count=55 status=none
+busy=()
+for _ in $(seq "$(nproc)"); do
+    sh -c 'while :; do :; done' &
+    busy+=($!)
+done
+pids+=("${busy[@]}")
+await 60 heard check.failed disk
+why disk | grep -q "disk $tmp/disk at [0-9]*%, above 80%" || fail "disk: $(why disk)"
+await 60 stands cpu failing
+[ "$(told check.failed load)" = 1 ] || fail "the group was told $(told check.failed load) times"
+rm "$tmp/disk/full"
+kill "${busy[@]}"
+node control "$db" remove check low >/dev/null
+await 60 heard check.recovered disk
+await 60 heard check.recovered load
+umount "$tmp/disk"
+await 60 stands disk failing
+[ "$(why disk)" = "no disk is mounted there" ] || fail "unmounted: $(why disk)"
+for name in disk disks memory cpu; do node control "$db" remove check "$name" >/dev/null; done
 
 echo "== the module listens on nothing, is confined and cannot dump its memory"
 pid=$(systemctl show -p MainPID --value "$unit")

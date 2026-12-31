@@ -95,18 +95,22 @@ echo '{"type":"email","server":"smtp.example.com:587","from":"porthmos@example.c
 
 ## Checks
 
-`porthmos-module-checks` asks an address on a schedule and says when it stops answering. A check is an entry written on the server (or over the socket, see below):
+`porthmos-module-checks` asks an address on a schedule and says when it stops answering, or watches the server's CPU, memory and disks and says when one is nearly full. A check is an entry written on the server (or over the socket, see below):
 
 ```sh
 db=/var/lib/porthmos-node/node.db
 echo '{"type":"http","target":"https://shop.example.com/health","group":"shop"}' | sudo -u porthmos porthmos-node control $db set check web
 echo '{"type":"tcp","target":"127.0.0.1:5432","group":"shop","interval":30}' | sudo -u porthmos porthmos-node control $db set check database
 echo '{"type":"certificate","target":"example.com:443"}' | sudo -u porthmos porthmos-node control $db set check certificate
+echo '{"type":"cpu","interval":300}' | sudo -u porthmos porthmos-node control $db set check cpu
+echo '{"type":"memory","above":85}' | sudo -u porthmos porthmos-node control $db set check memory
+echo '{"type":"disk"}' | sudo -u porthmos porthmos-node control $db set check disks
 sudo -u porthmos porthmos-node control $db remove check database
 ```
 
 - **Kinds:** `http` gets the address and wants a 2xx status, or the one in `status`; redirects are not followed. `tcp` wants a connection to `host:port`. `certificate` wants a TLS connection to `host:port` with a certificate the server trusts, of that name, with 14 days or more left.
-- **Times:** every `interval` seconds (60, at least 10), each try at most `timeout` seconds (10, at most 60). Three misses in a row make it failing, one success passing again. At most 100 checks, 16 tried at once.
+- **Figures:** `cpu`, `memory` and `disk` miss while the server is `above` that percentage (90, 1 to 99). CPU is of all cores over the few seconds before the try, memory what is not available, disk the space used of its size. `disk` takes a mount point as `target`; without one it judges every disk but loop devices, such as snaps. A named disk that is not mounted misses. They are judged by what the discovery module read in the last minute; without that they stay as they were. They recover after three passes in a row, so that a figure near its limit is not told of back and forth, and take no `timeout`. To be told only of a lasting load, raise `interval`: three tries in a row must miss.
+- **Times:** every `interval` seconds (60, at least 10), each try at most `timeout` seconds (10, at most 60). Three misses in a row make it failing, one success passing again (three for [figures](#checks)). At most 100 checks, 16 tried at once.
 - **Groups:** checks with the same `group` are told of as one: `check.failed` when the first of them fails, `check.recovered` when all pass again. A check without one is its own group, under its name. [Notifications](#notifications) sends both.
 - **Silence:** `"silence_until":"2026-12-31T06:00:00Z"` on a check. It runs and shows as before and causes no message; what still holds when the time passes is told then.
 - **State:** a client asks the Node `checks` for how each stands and why it last missed; the journal has each miss (`journalctl -u porthmos-module-checks`). It is kept, so a restart tells nothing again; a new target starts over. An event published while the Node is down is lost.

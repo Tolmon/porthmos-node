@@ -14,6 +14,8 @@ const LEFT_DAYS: i64 = 14;
 
 pub(crate) async fn probe(check: &Check, authorities: &Path) -> Result<(), Failed> {
     match check.kind {
+        // Judged from `Figures` before it gets here.
+        Kind::Cpu | Kind::Memory | Kind::Disk => Ok(()),
         Kind::Http => http(check, authorities).await,
         Kind::Tcp => {
             let (host, port) = host_port(&check.target).ok_or("target is not host:port")?;

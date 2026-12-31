@@ -121,7 +121,10 @@ async fn listen(from: OwnedReadHalf, name: &str, silence: Duration, bus: &Bus, a
             let report = report.trim_ascii_end();
             // Metrics records what the others read, and reads nothing itself.
             let _ = match name {
-                DISCOVERY => bus.tell(METRICS, bus::REPORT, report),
+                DISCOVERY => {
+                    crate::checks::figures(bus, report);
+                    bus.tell(METRICS, bus::REPORT, report)
+                }
                 SCRAPE => bus.tell(METRICS, bus::SCRAPED, report),
                 _ => false,
             };
