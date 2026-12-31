@@ -2,7 +2,8 @@
 //!
 //! The Node passes it the `check` entries (`Config`) and the server's figures (`Figures`). It connects only to
 //! what the entries name, announces
-//! `check.failed` and `check.recovered` of a group (see `state`), and hands the Node how each check stands.
+//! `check.failed` and `check.recovered` of a group (see `state`) until notify says it has kept each, and hands the
+//! Node how each check stands.
 //! A server cannot tell of its own death: a second one checking it can.
 
 mod check;
@@ -42,7 +43,8 @@ pub trait Node {
 
 /// Runs the checks of the newest `Config` for as long as `configs` is open. `folder` is the module's own.
 pub async fn run(
-    mut configs: mpsc::Receiver<Config>, readings: Readings, folder: PathBuf, authorities: PathBuf, node: impl Node,
+    mut configs: mpsc::Receiver<Config>, mut kept_by_notify: mpsc::Receiver<(String, String)>, readings: Readings,
+    folder: PathBuf, authorities: PathBuf, node: impl Node,
 ) {
     let kept = folder.join("state.json");
     let mut state: State = fs::read(&kept).ok().and_then(|kept| serde_json::from_slice(&kept).ok()).unwrap_or_default();
@@ -91,12 +93,14 @@ pub async fn run(
                     state.tried(&name, again, outcome, now());
                 }
             }
+            Some((kind, group)) = kept_by_notify.recv() => state.kept(&kind, &group),
             () = sleep(LOOK) => {}
         }
         if !configured {
             continue;
         }
-        let news = state.tell(&checks, now());
+        let now = now();
+        state.tell(&checks, now);
         // Written before it is told, so that a crash between the two does not tell it twice.
         let bytes = serde_json::to_vec(&state).unwrap_or_default();
         if bytes != written {
@@ -106,7 +110,7 @@ pub async fn run(
                 Err(error) => tracing::warn!("cannot keep the state: {}", error.kind()),
             }
         }
-        for (kind, group) in news {
+        for (kind, group) in state.due(now) {
             node.publish(kind, &group);
         }
         let mut report = state.report(&checks);
@@ -191,7 +195,8 @@ mod tests {
         let (config, configs) = mpsc::channel(1);
         let (figures, readings) = watch::channel(None);
         let (said, mut heard) = mpsc::unbounded_channel();
-        let module = run(configs, readings, dir.path().into(), porthmos_net::AUTHORITIES.into(), Heard(said));
+        let (_kept, kept) = mpsc::channel(1);
+        let module = run(configs, kept, readings, dir.path().into(), porthmos_net::AUTHORITIES.into(), Heard(said));
         let test = async {
             let check = serde_json::from_str(r#"{"type":"cpu","interval":10}"#).unwrap();
             config.send(Config { checks: vec![Named { name: "busy".into(), check }] }).await.ok().unwrap();
@@ -233,7 +238,8 @@ mod tests {
         let (config, configs) = mpsc::channel(1);
         let (said, mut heard) = mpsc::unbounded_channel();
         let (_figures, readings) = watch::channel(None);
-        let module = run(configs, readings, dir.path().into(), porthmos_net::AUTHORITIES.into(), Heard(said));
+        let (_kept, kept) = mpsc::channel(1);
+        let module = run(configs, kept, readings, dir.path().into(), porthmos_net::AUTHORITIES.into(), Heard(said));
         let test = async {
             config.send(Config { checks: vec![named("moved", "old"), named("up", "up")] }).await.ok().unwrap();
             until(&mut heard, r#""why":"HTTP status 302""#).await;

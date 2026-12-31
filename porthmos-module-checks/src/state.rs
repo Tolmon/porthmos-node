@@ -13,12 +13,34 @@ use crate::check::Named;
 
 /// The misses in a row that make a check failing.
 pub(crate) const MISSES: u32 = 3;
+/// The pause before news is sent again, and how old it may get, in milliseconds.
+const AGAIN: u64 = 300_000;
+const KEPT_FOR: u64 = 86_400_000;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct State {
     checks: BTreeMap<String, One>,
     /// The groups told of as failing and not yet as recovered.
     told: BTreeSet<String>,
+    /// What was told and notify has not yet said it kept, oldest first.
+    #[serde(default)]
+    unkept: Vec<News>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct News {
+    failed: bool,
+    group: String,
+    at: u64,
+    /// Not written down, so that a restart sends it at once.
+    #[serde(skip)]
+    sent: Option<u64>,
+}
+
+impl News {
+    fn kind(&self) -> &'static str {
+        if self.failed { "check.failed" } else { "check.recovered" }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -54,6 +76,7 @@ impl State {
             self.checks.insert(named.name.clone(), one.unwrap_or(One { tries, ..One::default() }));
         }
         self.told.retain(|told| checks.iter().any(|named| group(named) == told));
+        self.unkept.retain(|news| checks.iter().any(|named| group(named) == news.group));
     }
 
     /// Takes the outcome of one try of `name`. `again` successes in a row end a failure.
@@ -96,7 +119,7 @@ impl State {
             of.heard |= !silenced;
             of.unsettled |= failing != Some(false);
         }
-        let mut news = Vec::new();
+        let mut news: Vec<(&'static str, String)> = Vec::new();
         for (group, of) in groups {
             if of.alerting && self.told.insert(group.into()) {
                 news.push(("check.failed", group.into()));
@@ -104,7 +127,33 @@ impl State {
                 news.push(("check.recovered", group.into()));
             }
         }
+        for (kind, group) in &news {
+            let failed = *kind == "check.failed";
+            self.unkept.push(News { failed, group: group.clone(), at: now, sent: None });
+        }
         news
+    }
+
+    /// What is to be sent now: of each group the oldest not yet kept, so that a recovery never overtakes its
+    /// failure.
+    pub fn due(&mut self, now: u64) -> Vec<(&'static str, String)> {
+        self.unkept.retain(|news| now.saturating_sub(news.at) <= KEPT_FOR);
+        let mut seen = BTreeSet::new();
+        let mut due = Vec::new();
+        for news in &mut self.unkept {
+            if seen.insert(news.group.clone()) && news.sent.is_none_or(|sent| now.saturating_sub(sent) >= AGAIN) {
+                news.sent = Some(now);
+                due.push((news.kind(), news.group.clone()));
+            }
+        }
+        due
+    }
+
+    /// notify has `kind` of `group`.
+    pub fn kept(&mut self, kind: &str, group: &str) {
+        if let Some(at) = self.unkept.iter().position(|news| news.kind() == kind && news.group == group) {
+            self.unkept.remove(at);
+        }
     }
 
     pub fn report(&self, checks: &[Named]) -> Report {
@@ -218,5 +267,39 @@ mod tests {
         assert!(state.tell(&checks, 0).is_empty(), "nothing is known of the new target");
         state.tried("web", 1, Ok(()), 2);
         assert_eq!(kinds(state.tell(&checks, 0)), ["check.recovered shop"]);
+    }
+
+    #[test]
+    fn news_is_due_again_until_notify_has_kept_it_and_in_order() {
+        let checks = [named("web", None, None)];
+        let mut state = State::default();
+        state.configure(&checks);
+        miss(&mut state, "web", 3);
+        state.tell(&checks, 0);
+        assert_eq!(kinds(state.due(0)), ["check.failed web"]);
+        assert!(state.due(AGAIN - 1).is_empty(), "not so soon again");
+        state.tried("web", 1, Ok(()), 2);
+        state.tell(&checks, 2);
+        assert_eq!(kinds(state.due(AGAIN)), ["check.failed web"], "the recovery waits behind it");
+
+        // A restart sends it at once.
+        let mut state: State = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        state.configure(&checks);
+        assert_eq!(kinds(state.due(AGAIN + 1)), ["check.failed web"]);
+        state.kept("check.failed", "web");
+        assert_eq!(kinds(state.due(AGAIN + 2)), ["check.recovered web"]);
+        state.kept("check.recovered", "web");
+        assert!(state.due(3 * AGAIN).is_empty());
+    }
+
+    #[test]
+    fn news_nobody_keeps_is_given_up_after_a_day() {
+        let checks = [named("web", None, None)];
+        let mut state = State::default();
+        state.configure(&checks);
+        miss(&mut state, "web", 3);
+        state.tell(&checks, 0);
+        assert_eq!(state.due(KEPT_FOR).len(), 1);
+        assert!(state.due(KEPT_FOR + AGAIN).is_empty());
     }
 }
