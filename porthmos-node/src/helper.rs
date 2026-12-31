@@ -346,16 +346,21 @@ async fn converse(
         };
         let reply = match asked {
             Ok((operation, query)) => {
-                // The one request that says what it wants is written down, within the same allowance.
-                if let Some(query) = &query {
-                    audit(log, uid, "helper.log_read", Some(query.container.clone()), Outcome::Ok);
-                }
+                let container = query.as_ref().map(|query| query.container.clone());
                 let _turn = turn.acquire().await.expect("the semaphore is never closed");
-                answer(operation, query, sources).await.unwrap_or_else(|(code, why)| {
+                let reply = answer(operation, query, sources).await.unwrap_or_else(|(code, why)| {
                     tracing::warn!("cannot answer {operation}: {why}");
                     audit(log, uid, code, None, Outcome::Failed);
                     Reply::Error(code.into())
-                })
+                });
+                // The one request that says what it wants is written down before its lines leave, or they stay.
+                // Only a container that exists gets here, so made-up names take no allowance.
+                match reply {
+                    Reply::Logs(_) if !audit(log, uid, "helper.log_read", container, Outcome::Ok) => {
+                        Reply::Error("helper.logs_unavailable".into())
+                    }
+                    reply => reply,
+                }
             }
             Err((code, operation)) => {
                 refuse(log, uid, code, operation);
@@ -413,16 +418,21 @@ fn refuse(log: &Refusals, uid: Option<u32>, code: &str, operation: Option<String
     audit(log, uid, code, operation, Outcome::Denied);
 }
 
-/// What is not answered goes into the audit log, as far as `log` allows one peer.
-fn audit(log: &Refusals, uid: Option<u32>, code: &str, operation: Option<String>, outcome: Outcome) {
+/// What is not answered, and each read of a log, goes into the audit log, as far as `log` allows one peer.
+/// `false` when it could not be written.
+fn audit(log: &Refusals, uid: Option<u32>, code: &str, operation: Option<String>, outcome: Outcome) -> bool {
     let caller = uid.map_or_else(|| "uid:unknown".into(), |uid| format!("uid:{uid}"));
     let subject = Subject::new(SubjectKind::System, &caller);
-    // A source that is down has a share of its own: it must not use up the one for refusals.
-    let peer = if outcome == Outcome::Failed { code } else { &caller };
+    // A source that is down has a share of its own: it must not use up the one for refusals. So has each
+    // container read, so that reads of one never leave another unnamed.
+    let peer = match (outcome, &operation) {
+        (Outcome::Failed, _) => code.to_owned(),
+        (Outcome::Ok, Some(container)) => format!("{caller} {container}"),
+        _ => caller.clone(),
+    };
     let payload = json!({ "uid": uid, "code": code, "operation": operation });
-    if let Err(error) = log.append(peer, &subject, "helper.request", outcome, payload) {
-        tracing::error!("audit of a refusal failed: {}", error.code);
-    }
+    let written = log.append(&peer, &subject, "helper.request", outcome, payload);
+    written.inspect_err(|error| tracing::error!("audit of a request failed: {}", error.code)).is_ok()
 }
 
 /// The body of Docker's answer to one fixed request, within a limit of size. `None` when it does not say 200.

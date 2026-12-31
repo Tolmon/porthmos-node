@@ -469,6 +469,28 @@ async fn a_containers_newest_lines_are_read_in_frames_or_plain_and_only_by_their
 }
 
 #[tokio::test]
+async fn each_containers_reads_are_named_and_one_that_cannot_be_recorded_is_not_served() {
+    let body: Value = serde_json::from_str(&listed().replace("web-1", "noisy")).unwrap();
+    let mut body = body.as_array().unwrap().clone();
+    let mut quiet = body[0].clone();
+    quiet["Names"] = json!(["/quiet"]);
+    body.push(quiet);
+    let lines = log_answer("raw-stream", b"t1 one\n");
+    let helper = Helper::serving(logs_only(), http("200 OK", &Value::from(body).to_string()), lines);
+    let mut client = Client::new(helper.connect().await);
+    for _ in 0..12 {
+        client.logs("noisy", 0, 1, 1).await.unwrap();
+    }
+    client.logs("quiet", 0, 1, 1).await.unwrap();
+    assert!(helper.audit().contains("quiet"), "{}", helper.audit());
+
+    let path = helper.dir.path().join("audit.jsonl");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(client.logs("quiet", 0, 1, 1).await.unwrap_err().code, "helper.logs_unavailable");
+}
+
+#[tokio::test]
 async fn an_idle_client_learns_that_the_helper_is_gone() {
     let (near, far) = UnixStream::pair().unwrap();
     let client = Client::new(near);
