@@ -126,7 +126,7 @@ impl Secrets {
         let change = db.transaction().map_err(failed)?;
         let version = self.set_in(&change, reference, value, by)?;
         change.commit().map_err(failed)?;
-        self.audit_done(by, SET, reference);
+        self.audit_done(by, SET, reference, None, Some(version));
         Ok(version)
     }
 
@@ -135,6 +135,9 @@ impl Secrets {
         &self, change: &Transaction, reference: &str, value: &[u8], by: &Subject,
     ) -> Result<u64, Error> {
         check(reference)?;
+        if value.is_empty() {
+            return Err(Error::new("node.secret_empty").cause("a secret value cannot be empty"));
+        }
         let mut nonce = [0; 24];
         getrandom::fill(&mut nonce).map_err(failed)?;
         let fingerprint = hmac(&*self.fingerprints, &[reference.as_bytes(), b"\0", value]);
@@ -211,7 +214,7 @@ impl Secrets {
         let change = db.transaction().map_err(failed)?;
         self.delete_in(&change, reference, by)?;
         change.commit().map_err(failed)?;
-        self.audit_done(by, DELETE, reference);
+        self.audit_done(by, DELETE, reference, None, None);
         Ok(())
     }
 
@@ -232,8 +235,14 @@ impl Secrets {
     }
 
     /// The change stands, and its `requested` entry is there, whether or not this can be written.
-    pub(crate) fn audit_done(&self, by: &Subject, action: &str, reference: &str) {
-        if let Err(unwritten) = self.audit(by, action, reference, Outcome::Ok) {
+    /// `operation_id` is the socket's, `version` the one a set made.
+    pub(crate) fn audit_done(
+        &self, by: &Subject, action: &str, reference: &str, operation_id: Option<&str>, version: Option<u64>,
+    ) {
+        let mut payload = entry(by, reference, None);
+        payload["operation_id"] = operation_id.into();
+        payload["version"] = version.into();
+        if let Err(unwritten) = handler::append(&self.log, by, action, Outcome::Ok, payload) {
             tracing::error!("audit of a finished secret change failed: {}", unwritten.code);
         }
     }

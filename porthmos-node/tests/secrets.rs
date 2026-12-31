@@ -510,3 +510,12 @@ async fn a_flood_of_reads_is_counted_and_keeps_older_entries() {
         assert!(counted.contains(&expected), "{counted:?}");
     }
 }
+
+#[tokio::test]
+async fn an_empty_value_is_refused() {
+    let (_dir, database) = node();
+    let secrets = open(&database);
+    assert_eq!(secrets.set(REF, b"", &ann()).unwrap_err().code, "node.secret_empty");
+    let record = records(&database).pop().unwrap();
+    assert_eq!((record.outcome, &record.payload["code"]), (Outcome::Failed, &"node.secret_empty".into()));
+}

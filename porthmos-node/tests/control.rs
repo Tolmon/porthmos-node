@@ -62,7 +62,8 @@ fn changes_survive_a_restart_and_show_in_the_status_report() {
     let logged: i64 = db.query_row("SELECT count(*) FROM change", [], |row| row.get(0)).unwrap();
     assert_eq!(logged, 3);
     let audit = fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
-    assert_eq!(audit.lines().count(), 3);
+    // The set that changed nothing is there too.
+    assert_eq!(audit.lines().count(), 4);
     assert!(audit.contains("user:alice") && audit.contains("node.control_remove"), "{audit}");
 }
 
@@ -88,4 +89,22 @@ fn what_cannot_be_recorded_or_audited_changes_nothing() {
     fs::create_dir(dir.path().join("audit.jsonl.lock")).unwrap();
     assert!(!control(&database, &["set", "desired", "a"], "{}").status.success());
     assert_eq!(done(&database, &["status"], "")["revision"], 0);
+}
+
+#[test]
+fn the_change_log_keeps_only_the_newest_entries() {
+    let dir = private_dir();
+    let database = dir.path().join("node.db");
+    drop(porthmos_node::store::open(&database, porthmos_node::store::MIGRATIONS).unwrap());
+    // Older entries written straight in, not through a thousand audited changes.
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+         INSERT INTO change (at, changed_by, kind, name) SELECT 0, '', 'server', 'old' FROM n",
+    )
+    .unwrap();
+    assert_eq!(done(&database, &["set", "server", "web"], "{}")["revision"], 1001);
+    let kept = "SELECT count(*), min(revision) FROM change";
+    let kept: (i64, i64) = db.query_row(kept, [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+    assert_eq!(kept, (1000, 2));
 }
