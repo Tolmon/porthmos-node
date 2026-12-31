@@ -1,6 +1,6 @@
 # porthmos-node
 
-The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it answers Hello, checks who is asking, records requests, reports its server and keeps a week of its figures, sends notifications, reads manifest repositories, serves the control plane, lets operators change it and runs queued tasks.
+The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it answers Hello, checks who is asking, records requests, reports its server and keeps its figures' history, sends notifications, reads manifest repositories, serves the control plane, lets operators change it and runs queued tasks.
 
 ## What it does
 
@@ -47,7 +47,7 @@ It does not report **which process owns a socket**, which would need more than t
 
 A client reads a time range with `metrics` (the capability `metrics` in `hello`), and with a `step` in milliseconds one sample for each such stretch (rounded up to whole minutes, averaged as the minutes are), oldest first, one page per connection: a `next` in the answer is the `from` to ask with for the rest. Every account with a role can read it, and nothing can be changed over it. While the module is away the answer is `refused` with `node.metrics_unavailable`.
 
-The samples are in the module's folder, one file a day, only for itself to read. It keeps today and the 7 days before, and at most 64 MiB, dropping the oldest day first. The minute being read is lost when the module stops. It records only while the Node runs, and records nothing about a container that is not running but its name and state.
+The samples are in the module's folder, one file a day, only for itself to read. It keeps today and the 7 days before by the minute. An older day is averaged into one sample an hour before its minutes are removed, and those are kept for 365 days; a query returns them like any others, further apart. All of it takes at most 64 MiB, of which the hours get at most 8 MiB, dropping the oldest first (so a server with much to record keeps less than a week of minutes, or less than a year of hours). History from before this version becomes hours as it ages; nothing has to be converted. The minute being read is lost when the module stops. It records only while the Node runs, and records nothing about a container that is not running but its name and state.
 
 ### Prometheus endpoints
 
