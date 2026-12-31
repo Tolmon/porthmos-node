@@ -40,6 +40,8 @@ pub struct Usage {
     pub system_ns: u64,
     pub cpus: u32,
     pub memory_bytes: u64,
+    pub rx_bytes: Option<u64>,
+    pub tx_bytes: Option<u64>,
 }
 
 /// What only root can read. Each gives `None` while it cannot be had. An error means nothing can ever be
@@ -86,7 +88,7 @@ pub async fn work(mut root: impl Root, send: impl Fn(&[u8]) -> io::Result<()>) -
         let mut containers = unless_waiting!(no_docker, root.containers());
         if let Some(listed) = &mut containers {
             match unless_waiting!(no_usage, root.usage()) {
-                Some(usage) => with_usage(listed, usage, &mut used),
+                Some(usage) => with_usage(listed, usage, &mut used, Instant::now()),
                 None => used.clear(),
             }
         }
@@ -194,18 +196,29 @@ fn boot_word(state: BootState) -> &'static str {
     }
 }
 
-/// Puts on each container what it uses: the CPU since the reading `before`, and its memory now.
-fn with_usage(listed: &mut [Container], usage: Vec<Usage>, before: &mut HashMap<String, Usage>) {
-    let now: HashMap<String, Usage> = usage.into_iter().map(|usage| (usage.id.clone(), usage)).collect();
+/// Puts on each container what it uses: the CPU and network since the reading `before`, and its memory now.
+fn with_usage(
+    listed: &mut [Container], usage: Vec<Usage>, before: &mut HashMap<String, (Usage, Instant)>, at: Instant,
+) {
+    let now: HashMap<String, (Usage, Instant)> =
+        usage.into_iter().map(|usage| (usage.id.clone(), (usage, at))).collect();
     for container in listed {
-        let Some(usage) = now.get(&container.id) else { continue };
+        let Some((usage, _)) = now.get(&container.id) else { continue };
         container.memory_bytes = Some(usage.memory_bytes);
-        container.cpu_millicores = before.get(&usage.id).and_then(|before| {
-            // A restart counts from nothing again.
+        let Some((before, then)) = before.get(&usage.id) else { continue };
+        // A restart counts from nothing again.
+        let seconds = at.duration_since(*then).as_secs_f64();
+        let rate = |now: Option<u64>, was: Option<u64>| {
+            let bytes = now?.checked_sub(was?)?;
+            (seconds > 0.0).then_some((bytes as f64 / seconds) as u64)
+        };
+        container.rx_per_second = rate(usage.rx_bytes, before.rx_bytes);
+        container.tx_per_second = rate(usage.tx_bytes, before.tx_bytes);
+        container.cpu_millicores = (|| {
             let own = usage.cpu_ns.checked_sub(before.cpu_ns)?;
             let all = usage.system_ns.checked_sub(before.system_ns).filter(|all| *all > 0)?;
             u32::try_from(u128::from(own) * u128::from(usage.cpus) * 1000 / u128::from(all)).ok()
-        });
+        })();
     }
     *before = now;
 }
@@ -535,11 +548,19 @@ mod tests {
 
     #[test]
     fn a_containers_cpu_is_what_it_had_since_the_reading_before() {
-        let usage = |cpu_ns, system_ns| Usage { id: "a".into(), cpu_ns, system_ns, cpus: 4, memory_bytes: 7 };
+        let usage = |cpu_ns, system_ns| Usage {
+            id: "a".into(),
+            cpu_ns,
+            system_ns,
+            cpus: 4,
+            memory_bytes: 7,
+            rx_bytes: None,
+            tx_bytes: None,
+        };
         let mut before = HashMap::new();
         let mut read = |usage| {
             let mut listed = [Container { id: "a".into(), ..Container::default() }, Container::default()];
-            with_usage(&mut listed, vec![usage], &mut before);
+            with_usage(&mut listed, vec![usage], &mut before, Instant::now());
             assert_eq!((listed[1].cpu_millicores, listed[1].memory_bytes), (None, None));
             (listed[0].cpu_millicores, listed[0].memory_bytes)
         };
@@ -549,6 +570,23 @@ mod tests {
         // Restarted, so its counter is lower; then a clock that did not move.
         assert_eq!(read(usage(10, 1800)), (None, Some(7)));
         assert_eq!(read(usage(20, 1800)), (None, Some(7)));
+    }
+
+    #[test]
+    fn a_containers_network_rate_is_what_passed_since_the_reading_before() {
+        let start = Instant::now();
+        let mut before = HashMap::new();
+        let mut read = |second, rx_bytes, tx_bytes| {
+            let usage = Usage { id: "a".into(), cpu_ns: 0, system_ns: 0, cpus: 1, memory_bytes: 0, rx_bytes, tx_bytes };
+            let mut listed = [Container { id: "a".into(), ..Container::default() }];
+            with_usage(&mut listed, vec![usage], &mut before, start + Duration::from_secs(second));
+            (listed[0].rx_per_second, listed[0].tx_per_second)
+        };
+        assert_eq!(read(0, Some(100), Some(10)), (None, None));
+        assert_eq!(read(5, Some(600), Some(10)), (Some(100), Some(0)));
+        // Restarted, so it counts from nothing; then on a network Docker does not count.
+        assert_eq!(read(10, Some(50), Some(20)), (None, Some(2)));
+        assert_eq!(read(15, None, None), (None, None));
     }
 
     #[tokio::test]

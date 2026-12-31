@@ -34,8 +34,9 @@ for _ in range(180):
     samples = ask(sys.argv[1], 0, now)
     last = samples[-1] if samples else {}
     listed = last.get("containers", [])
-    # A container's CPU needs two readings.
-    measured = all("cpu_millicores" in c for c in listed if c["state"] == "running")
+    # A container's CPU needs two readings. vm-check.sh sends each running one traffic.
+    measured = all("cpu_millicores" in c and c.get("rx_per_second") and c.get("tx_per_second")
+                   for c in listed if c["state"] == "running")
     if {c["name"] for c in listed} == names and "cpu_percent" in last and measured:
         break
     time.sleep(1)
@@ -50,6 +51,8 @@ assert not last["truncated"], last
 for c in last["containers"]:
     running = c["state"] == "running"
     assert ("cpu_millicores" in c) == running == ("memory_bytes" in c), c
+    assert ("rx_per_second" in c) == running == ("tx_per_second" in c), c
+    assert not running or 0 < c["rx_per_second"] < 1 << 20 and 0 < c["tx_per_second"] < 1 << 20, c
     assert not running or 0 < c["memory_bytes"] < 100 << 20 and c["cpu_millicores"] < 100, c
 assert ask(sys.argv[1], last["at"], last["at"]) == [last]
 hour = ask(sys.argv[1], 0, now, 3600000)

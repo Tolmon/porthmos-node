@@ -34,12 +34,14 @@ impl Root for Helper {
 
     async fn usage(&mut self) -> io::Result<Option<Vec<Usage>>> {
         let listed = answer(self.0.usage(), "helper.usage_unavailable").await?;
-        let used = |helper::Usage { id, cpu_ns, system_ns, cpus, memory_bytes }| Usage {
+        let used = |helper::Usage { id, cpu_ns, system_ns, cpus, memory_bytes, rx_bytes, tx_bytes }| Usage {
             id,
             cpu_ns,
             system_ns,
             cpus,
             memory_bytes,
+            rx_bytes,
+            tx_bytes,
         };
         Ok(listed.map(|all| all.into_iter().map(used).collect()))
     }
@@ -76,5 +78,5 @@ fn wire(container: helper::Container) -> Container {
     let helper::Container { id, name, image, state, status, ports } = container;
     let port = |helper::Port { ip, private, public, protocol }| Port { ip, private, public, protocol };
     let ports = ports.into_iter().map(port).collect();
-    Container { id, name, image, state, status, ports, cpu_millicores: None, memory_bytes: None }
+    Container { id, name, image, state, status, ports, ..Container::default() }
 }

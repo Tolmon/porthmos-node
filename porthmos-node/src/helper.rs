@@ -13,7 +13,7 @@
 //! only compared with those Docker lists: what goes into a request line is the id Docker gave, and numbers.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io,
     os::{
         fd::{FromRawFd, OwnedFd, RawFd},
@@ -110,6 +110,12 @@ pub struct Usage {
     pub cpus: u32,
     /// Without the file cache the kernel can take back, as `docker stats` counts it.
     pub memory_bytes: u64,
+    /// Received and sent over all of its networks. Left out for one Docker counts none for, such as one that
+    /// shares the server's network.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_bytes: Option<u64>,
 }
 
 /// Docker's `stats`, of which only this is read. A container that has just stopped leaves parts out.
@@ -117,6 +123,15 @@ pub struct Usage {
 struct Stats {
     cpu_stats: CpuStats,
     memory_stats: MemoryStats,
+    /// By interface.
+    #[serde(default)]
+    networks: HashMap<String, Network>,
+}
+
+#[derive(Deserialize)]
+struct Network {
+    rx_bytes: u64,
+    tx_bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -478,14 +493,17 @@ async fn usage(docker: &Path) -> io::Result<Vec<Usage>> {
                 format!("GET /containers/{id}/stats?stream=false&one-shot=true HTTP/1.0\r\nHost: docker\r\n\r\n");
             // One that has gone since it was listed has nothing to say.
             let Some(body) = get(docker, request.as_bytes()).await? else { continue };
-            let Stats { cpu_stats, memory_stats } = serde_json::from_slice(&body)?;
+            let Stats { cpu_stats, memory_stats, networks } = serde_json::from_slice(&body)?;
             let (Some(system_ns), Some(memory)) = (cpu_stats.system_cpu_usage, memory_stats.usage) else { continue };
+            let total = |count: fn(&Network) -> u64| networks.values().map(count).reduce(u64::saturating_add);
             used.push(Usage {
                 id,
                 cpu_ns: cpu_stats.cpu_usage.total_usage,
                 system_ns,
                 cpus: cpu_stats.online_cpus.unwrap_or(1),
                 memory_bytes: memory.saturating_sub(memory_stats.stats.map_or(0, |parts| parts.inactive_file)),
+                rx_bytes: total(|network| network.rx_bytes),
+                tx_bytes: total(|network| network.tx_bytes),
             });
         }
         Ok(used)

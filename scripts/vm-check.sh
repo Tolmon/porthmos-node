@@ -113,9 +113,13 @@ if [ "$expect" = supported ]; then
         guest 'python3 metrics-check.py /run/porthmos-node/node.sock web idle' ||
             { guest 'sudo journalctl -u porthmos-node -u porthmos-module-metrics --no-pager | tail -n 40'; return 1; }
     }
+    # A connection a second to `web`, which nothing listens in: a packet each way.
+    traffic=$(guest "ip=\$(sudo docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' web) &&
+        { nohup timeout 900 bash -c \"while :; do echo >/dev/tcp/\$ip/80; sleep 1; done\" >/dev/null 2>&1 & echo \$!; }")
     first=$(recorded)
     guest 'sudo systemctl restart porthmos-module-metrics'
     [ "$(recorded)" = "$first" ]
+    guest "kill $traffic"
     [ "$(guest "sudo stat -c '%a %U' /var/lib/porthmos-modules/metrics")" = "700 porthmos-module-metrics" ]
     guest 'systemctl show -p User -p MemoryPeak porthmos-module-metrics'
     echo "== a day older than a week is kept by the hour, which the module's sandbox lets it write"
