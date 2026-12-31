@@ -1,5 +1,5 @@
 #!/bin/bash
-# Notifications under real systemd: a test message and an event reach ntfy, a webhook and email; a failing
+# Notifications under real systemd: a test message and an event reach ntfy, a webhook, email, Discord, Slack and Telegram; a failing
 # channel holds up none of them; link-local and multicast addresses are out of the module's reach; no secret is
 # written down. It changes the server's resolver and certificate authorities: only for a throwaway machine with
 # the Node installed (see vm-check.sh).
@@ -70,10 +70,18 @@ password=s3cret-smtp-password
 secret ntfy-token "$token"
 secret hook "https://fake.test:8443/$hook"
 secret smtp "$password"
+bot=123:s3cret-bot-token
+secret discord https://fake.test:8443/s3cret-discord
+secret slack https://fake.test:8443/s3cret-slack
+secret telegram "$bot"
 channel dead <<<'{"type":"webhook","url":"https://fake.test:9/"}'
 channel silent <<<'{"type":"webhook","url":"https://fake.test:8444/"}'
 channel phone <<<'{"type":"ntfy","url":"https://fake.test:8443/topic","token":"secret://node/notify/ntfy-token"}'
 channel hook <<<'{"type":"webhook","url":"secret://node/notify/hook"}'
+channel discord <<<'{"type":"discord","url":"secret://node/notify/discord"}'
+channel slack <<<'{"type":"slack","url":"secret://node/notify/slack"}'
+channel telegram <<<'{"type":"telegram","token":"secret://node/notify/telegram","chat_id":"-100",
+    "api":"https://fake.test:8443"}'
 for port in 587 465; do
     channel "mail$port" <<<"{\"type\":\"email\",\"server\":\"fake.test:$port\",\"from\":\"porthmos@fake.test\",
         \"to\":\"owner@fake.test\",\"user\":\"porthmos\",\"password\":\"secret://node/notify/smtp\"}"
@@ -91,9 +99,12 @@ has ".path == \"/topic\" and .authorization == \"Bearer $token\" and (.body | co
 has ".path == \"/$hook\" and (.body | fromjson | .kind == \"notify.test\" and .about == \"hook\")" || fail webhook
 has ".to == \"mail\" and .login == \"\\u0000porthmos\\u0000$password\" and (.body | contains(\"notify.test\"))" ||
     fail mail
+for path in /s3cret-discord /s3cret-slack "/bot$bot/sendMessage"; do
+    await 5 has ".path == \"$path\" and (.body | contains(\"notify.test\"))"
+done
 if has '.clear_login'; then fail "a password went out before TLS"; fi
 sent() { events | grep -qx "notify.sent $1"; }
-for name in phone hook mail587 mail465; do await 10 sent "$name"; done
+for name in phone hook discord slack telegram mail587 mail465; do await 10 sent "$name"; done
 
 echo "== a module that stops is told of"
 systemctl kill porthmos-module-metrics
@@ -167,7 +178,7 @@ journalctl --no-pager -u 'porthmos*' >"$tmp/journal"
 events >"$tmp/events"
 node control "$db" status >"$tmp/status"
 encoded=$(printf '\0porthmos\0%s' "$password" | base64)
-for value in "$token" "$hook" "$password" "$encoded"; do
+for value in "$token" "$hook" "$password" "$encoded" "$bot" s3cret-discord s3cret-slack; do
     if grep -raF -- "$value" "$tmp/journal" "$tmp/events" "$tmp/status" /var/lib/porthmos-node \
         "/var/lib/porthmos-modules/notify"; then
         fail "a secret was written down"
