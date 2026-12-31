@@ -44,6 +44,9 @@ const AGAIN: Duration = Duration::from_secs(300);
 /// Older than this it is no news.
 const KEPT_FOR: TimeDelta = TimeDelta::days(1);
 
+/// Before the kind of a check's message, in the event that says it has been queued.
+pub const KEPT: &str = "notify.kept.";
+
 /// How the module announces `notify.sent` and `notify.failed`, with the channel's name.
 pub type Publish = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
@@ -208,10 +211,17 @@ impl Notifier {
     }
 
     fn queue(&self, message: Message) {
+        let mut taken = self.channels.is_empty();
         for running in self.channels.values() {
-            if !running.queue.add(message.clone()) {
+            if running.queue.add(message.clone()) {
+                taken = true;
+            } else {
                 tracing::warn!("channel {}: too many waiting, one is dropped", running.channel.name);
             }
+        }
+        // Tells the checks module that it need not send this again. With every queue full it will.
+        if taken && message.kind.starts_with("check.") {
+            (self.publish)(&format!("{KEPT}{}", message.kind), &message.about);
         }
     }
 
@@ -500,7 +510,7 @@ mod tests {
         assert_eq!(next(&mut got).await["kind"], "notify.test");
         assert_eq!(next(&mut got).await["about"], "shop", "the early event, and no other");
         assert_eq!(next(&mut tries).await["kind"], "notify.test");
-        assert_eq!(*told.lock().unwrap(), ["notify.sent good"]);
+        assert_eq!(*told.lock().unwrap(), ["notify.kept.check.failed shop", "notify.sent good"]);
         until_nothing_is_kept(&first.file("unsent", "good")).await;
         drop(first);
 
@@ -592,5 +602,25 @@ mod tests {
         sleep(Duration::from_secs(60)).await;
         assert_eq!(*told.lock().unwrap(), ["notify.failed unset"]);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "still to be tested");
+    }
+
+    /// The checks module sends its news again until it hears this, so it is said only once the news is on disk.
+    #[tokio::test]
+    async fn check_news_is_acknowledged_once_it_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (said, mut heard) = mpsc::unbounded_channel();
+        let publish: Publish = Arc::new(move |kind: &str, about: &str| {
+            let _ = said.send(format!("{kind} {about}"));
+        });
+        let mut notifier = Notifier::new(dir.path().into(), AUTHORITIES.into(), publish);
+        notifier.event("check.failed", "checks", "shop");
+        assert!(heard.try_recv().is_err(), "held in memory only, before the channels are known");
+        notifier.configure(Config { server: "web1".into(), channels: Vec::new() });
+        assert_eq!(heard.try_recv().unwrap(), "notify.kept.check.failed shop");
+        notifier.event("check.recovered", "checks", "shop");
+        assert_eq!(heard.try_recv().unwrap(), "notify.kept.check.recovered shop");
+        notifier.event("owner.added", "node", "a");
+        notifier.event("check.failed", "repo", "forged");
+        assert!(heard.try_recv().is_err());
     }
 }

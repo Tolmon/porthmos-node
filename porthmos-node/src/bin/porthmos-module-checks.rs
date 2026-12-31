@@ -1,7 +1,8 @@
 //! The checks module, as its unit starts it.
 
-use std::{path::PathBuf, process::ExitCode};
+use std::process::ExitCode;
 
+use porthmos_api::checks::MAX_CHECKS;
 use porthmos_module_checks::Node;
 use porthmos_net::AUTHORITIES;
 use porthmos_node::{
@@ -34,6 +35,7 @@ fn main() -> ExitCode {
     let done = module::run(Access::Outbound, async {
         let (config, configs) = mpsc::channel(1);
         let (figures, readings) = watch::channel(None);
+        let (kept, kept_by_notify) = mpsc::channel(MAX_CHECKS);
         let mut told = bus::told();
         let listen = async move {
             while let Some(told) = told.recv().await {
@@ -47,6 +49,12 @@ fn main() -> ExitCode {
                         Ok(read) => drop(figures.send_replace(Some((Instant::now(), read)))),
                         Err(_) => tracing::warn!("the server's figures cannot be read"),
                     },
+                    // The supervisor stamps the source: no other module can say this for notify.
+                    Told::Event(event) if event.source == "notify" => {
+                        if let Some(kind) = event.kind.strip_prefix(porthmos_module_notify::KEPT) {
+                            drop(kept.send((kind.to_owned(), event.about)).await);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -55,7 +63,7 @@ fn main() -> ExitCode {
         };
         // Its folder, where `run` has put us.
         let checks =
-            porthmos_module_checks::run(configs, readings, PathBuf::from("."), PathBuf::from(AUTHORITIES), Stdout);
+            porthmos_module_checks::run(configs, kept_by_notify, readings, ".".into(), AUTHORITIES.into(), Stdout);
         tokio::join!(listen, checks);
     });
     match done {
