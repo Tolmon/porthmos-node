@@ -21,7 +21,7 @@ use tokio::{
 };
 
 use crate::{
-    DISCOVERY, METRICS, REPO, SCRAPE,
+    DISCOVERY, LOGS, METRICS, REPO, SCRAPE,
     bus::{self, Bus, Event, MAX_ANSWER_BYTES, MAX_EVENT_BYTES},
 };
 
@@ -126,6 +126,7 @@ async fn listen(from: OwnedReadHalf, name: &str, silence: Duration, bus: &Bus, a
                     bus.tell(METRICS, bus::REPORT, report)
                 }
                 SCRAPE => bus.tell(METRICS, bus::SCRAPED, report),
+                LOGS => crate::checks::count(bus, report),
                 _ => false,
             };
             // One for each repository, so that one does not take another's place.

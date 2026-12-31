@@ -44,7 +44,7 @@ impl Listed {
 }
 
 /// Opens the file if, links followed, it is a plain file under `root`. It does not wait on a pipe.
-fn open(root: &Path, path: &str) -> io::Result<(fs::File, fs::Metadata)> {
+pub(crate) fn open(root: &Path, path: &str) -> io::Result<(fs::File, fs::Metadata)> {
     let real = fs::canonicalize(path)?;
     if !real.starts_with(fs::canonicalize(root)?) {
         return Err(io::ErrorKind::PermissionDenied.into());

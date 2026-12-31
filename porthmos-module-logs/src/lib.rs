@@ -6,12 +6,15 @@
 //! the text searched for is looked for only in what is left, so that a search cannot be used to guess at what
 //! was removed.
 //!
+//! It counts the lines its rules look for (`watch_rules`); only the counts leave.
+//!
 //! It also follows Caddy's journal for the certificates Caddy could not get or renew (`watch_certificates`).
 
 mod certificates;
 mod file;
 mod journal;
 mod line;
+mod rules;
 
 use std::{path::PathBuf, time::Duration};
 
@@ -23,6 +26,7 @@ use crate::line::Page;
 
 pub use certificates::watch as watch_certificates;
 pub use file::{Listed, MAX_FILES, ROOT};
+pub use rules::{Count, MAX_RULES, Rule, watch as watch_rules};
 
 /// How long one question is worked on. Well within the Node's connection.
 const TIME: Duration = Duration::from_secs(5);
@@ -45,10 +49,11 @@ impl Default for Places {
     }
 }
 
-/// The files the owner listed, as the Node passes them on.
+/// The files the owner listed and the rules to count, as the Node passes them on.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     pub files: Vec<Named>,
+    pub rules: Vec<Rule>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

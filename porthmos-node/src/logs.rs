@@ -9,7 +9,8 @@ use std::{
 use porthmos_api::logs::{Message, Source, decode, encode};
 use porthmos_audit::Outcome;
 use porthmos_error::Error;
-use porthmos_module_logs::{Config, Named};
+use porthmos_module_checks::Kind;
+use porthmos_module_logs::{Config, Named, Rule};
 use porthmos_ops::Subject;
 use rusqlite::Connection;
 use serde_json::json;
@@ -53,7 +54,7 @@ pub(crate) async fn search(
     }
 }
 
-/// Tells the module its files when it connects and whenever they change.
+/// Tells the module its files and rules when it connects and whenever they change.
 pub async fn run(db: Arc<Mutex<Connection>>, bus: Bus) {
     let mut told: Option<(u64, Vec<u8>)> = None;
     loop {
@@ -63,7 +64,7 @@ pub async fn run(db: Arc<Mutex<Connection>>, bus: Bus) {
         let line = match config {
             Ok(line) => line,
             Err(error) => {
-                tracing::warn!("cannot read the log files listed: {}", error.code);
+                tracing::warn!("cannot read the log files and rules: {}", error.code);
                 continue;
             }
         };
@@ -86,5 +87,14 @@ fn config(db: &Connection) -> Result<Vec<u8>, Error> {
             Err(_) => tracing::warn!("log file {name} cannot be used"),
         }
     }
-    serde_json::to_vec(&Config { files }).map_err(|error| Error::new("node.store_failed").cause(error))
+    let rules = crate::checks::entries(db)?.into_iter().filter(|named| named.check.kind == Kind::Log);
+    let rules = rules.map(|named| Rule {
+        text: named.check.target.clone(),
+        file: named.check.file().map(Into::into),
+        above: named.check.above(),
+        interval: named.check.interval(),
+        name: named.name,
+    });
+    serde_json::to_vec(&Config { files, rules: rules.collect() })
+        .map_err(|error| Error::new("node.store_failed").cause(error))
 }

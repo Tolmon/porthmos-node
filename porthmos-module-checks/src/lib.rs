@@ -1,6 +1,7 @@
-//! Runs the HTTP, TCP, certificate, CPU, memory and disk checks the server's owner configured.
+//! Runs the HTTP, TCP, certificate, CPU, memory, disk and log checks the server's owner configured.
 //!
-//! The Node passes it the `check` entries (`Config`) and the server's figures (`Figures`). It connects only to
+//! The Node passes it the `check` entries (`Config`), the server's figures (`Figures`) and how many lines the
+//! logs module found for a `log` check (`Counted`), never a line. It connects only to
 //! what the entries name, announces
 //! `check.failed` and `check.recovered` of a group (see `state`) until notify says it has kept each, and hands the
 //! Node how each check stands.
@@ -19,7 +20,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
-pub use check::{Check, Config, Figures, Kind, Named};
+pub use check::{Check, Config, Counted, Figures, Kind, MAX_LOG_CHECKS, MAX_LOG_TEXT_BYTES, Named};
 use state::State;
 
 /// The most tries at once. A name is looked up on a thread of its own, and the unit allows 32 tasks.
@@ -44,7 +45,7 @@ pub trait Node {
 /// Runs the checks of the newest `Config` for as long as `configs` is open. `folder` is the module's own.
 pub async fn run(
     mut configs: mpsc::Receiver<Config>, mut kept_by_notify: mpsc::Receiver<(String, String)>, readings: Readings,
-    folder: PathBuf, authorities: PathBuf, node: impl Node,
+    mut counts: mpsc::Receiver<Counted>, folder: PathBuf, authorities: PathBuf, node: impl Node,
 ) {
     let kept = folder.join("state.json");
     let mut state: State = fs::read(&kept).ok().and_then(|kept| serde_json::from_slice(&kept).ok()).unwrap_or_default();
@@ -64,7 +65,8 @@ pub async fn run(
                 state.configure(&checks);
                 configured = true;
                 let mut old = std::mem::take(&mut running);
-                for Named { name, check } in &checks {
+                // A `log` check is tried when its count arrives.
+                for Named { name, check } in checks.iter().filter(|named| named.check.kind != Kind::Log) {
                     let task = match old.remove(name) {
                         // A silence alone leaves it running as it was.
                         Some((was, task)) if was == (Check { silence_until: was.silence_until.clone(), ..check.clone() }) => task,
@@ -90,7 +92,19 @@ pub async fn run(
                     }
                     // A figure near its limit crosses it back and forth: it recovers as slowly as it fails.
                     let again = if check.kind.metric() { state::MISSES } else { 1 };
-                    state.tried(&name, again, outcome, now());
+                    state.tried(&name, state::MISSES, again, outcome, now());
+                }
+            }
+            Some(Counted { name, count }) = counts.recv() => {
+                if let Some(Named { check, .. }) = checks.iter().find(|of| of.name == name && of.check.kind == Kind::Log) {
+                    let above = check.above();
+                    let outcome = if count > u32::from(above) {
+                        Err(format!("{count} matching lines, above {above}"))
+                    } else {
+                        Ok(())
+                    };
+                    // One interval over the limit is enough, as what was counted does not come again.
+                    state.tried(&name, 1, state::MISSES, outcome, now());
                 }
             }
             Some((kind, group)) = kept_by_notify.recv() => state.kept(&kind, &group),
@@ -196,7 +210,15 @@ mod tests {
         let (figures, readings) = watch::channel(None);
         let (said, mut heard) = mpsc::unbounded_channel();
         let (_kept, kept) = mpsc::channel(1);
-        let module = run(configs, kept, readings, dir.path().into(), porthmos_net::AUTHORITIES.into(), Heard(said));
+        let module = run(
+            configs,
+            kept,
+            readings,
+            mpsc::channel(1).1,
+            dir.path().into(),
+            porthmos_net::AUTHORITIES.into(),
+            Heard(said),
+        );
         let test = async {
             let check = serde_json::from_str(r#"{"type":"cpu","interval":10}"#).unwrap();
             config.send(Config { checks: vec![Named { name: "busy".into(), check }] }).await.ok().unwrap();
@@ -215,6 +237,54 @@ mod tests {
         }
         assert_eq!(all.iter().filter(|said| *said == "check.failed busy").count(), 1, "{all:?}");
         assert!(all.iter().any(|said| said.contains("CPU at 99%, above 90%")), "{all:?}");
+    }
+
+    /// A count over the limit fails at once, one of a group tells once, and three within it recover. A count of
+    /// a rule that is silenced tells nothing, and one of no rule is nothing.
+    #[tokio::test(start_paused = true)]
+    async fn counted_log_lines_raise_and_end_alerts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, configs) = mpsc::channel(1);
+        let (_figures, readings) = watch::channel(None);
+        let (counted, counts) = mpsc::channel(1);
+        let (said, mut heard) = mpsc::unbounded_channel();
+        let (keep, kept) = mpsc::channel(1);
+        let authorities = porthmos_net::AUTHORITIES.into();
+        let module = run(configs, kept, readings, counts, dir.path().into(), authorities, Heard(said));
+        let test = async {
+            let named =
+                |name: &str, body: &str| Named { name: name.into(), check: serde_json::from_str(body).unwrap() };
+            let rule = r#"{"type":"log","target":"panic","above":2,"group":"shop"}"#;
+            let quiet = r#"{"type":"log","target":"panic","silence_until":"2100-01-01T00:00:00Z"}"#;
+            let checks = vec![named("web", rule), named("db", rule), named("hush", quiet)];
+            config.send(Config { checks }).await.ok().unwrap();
+            let count = async |name: &str, count| {
+                counted.send(Counted { name: name.into(), count }).await.ok().unwrap();
+                sleep(Duration::from_secs(2)).await;
+            };
+            count("web", 2).await;
+            count("db", 0).await;
+            count("hush", 9).await;
+            count("nothing", 9).await;
+            count("web", 3).await;
+            count("db", 7).await;
+            keep.send(("check.failed".into(), "shop".into())).await.ok().unwrap();
+            for _ in 0..2 {
+                count("web", 0).await;
+                count("db", 0).await;
+            }
+            count("web", 0).await;
+            count("db", 0).await;
+            drop(config);
+        };
+        tokio::join!(module, test);
+        let mut all = Vec::new();
+        while let Ok(said) = heard.try_recv() {
+            all.push(said);
+        }
+        let told: Vec<_> = all.iter().filter(|said| said.starts_with("check.")).collect();
+        assert_eq!(told, ["check.failed shop", "check.recovered shop"], "{all:?}");
+        assert!(all.iter().any(|said| said.contains("3 matching lines, above 2")), "{all:?}");
     }
 
     /// The whole module against a server on loopback. A redirect to a 200 is a status like any other.
@@ -239,7 +309,15 @@ mod tests {
         let (said, mut heard) = mpsc::unbounded_channel();
         let (_figures, readings) = watch::channel(None);
         let (_kept, kept) = mpsc::channel(1);
-        let module = run(configs, kept, readings, dir.path().into(), porthmos_net::AUTHORITIES.into(), Heard(said));
+        let module = run(
+            configs,
+            kept,
+            readings,
+            mpsc::channel(1).1,
+            dir.path().into(),
+            porthmos_net::AUTHORITIES.into(),
+            Heard(said),
+        );
         let test = async {
             config.send(Config { checks: vec![named("moved", "old"), named("up", "up")] }).await.ok().unwrap();
             until(&mut heard, r#""why":"HTTP status 302""#).await;

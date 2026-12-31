@@ -102,7 +102,7 @@ echo '{"type":"telegram","token":"secret://node/notify/telegram","chat_id":"-100
 
 ## Checks
 
-`porthmos-module-checks` asks an address on a schedule and says when it stops answering, or watches the server's CPU, memory and disks and says when one is nearly full. A check is an entry written on the server (or over the socket, see below):
+`porthmos-module-checks` asks an address on a schedule and says when it stops answering, watches the server's CPU, memory and disks and says when one is nearly full, or counts the lines of the journal or a log file that hold a text. A check is an entry written on the server (or over the socket, see below):
 
 ```sh
 db=/var/lib/porthmos-node/node.db
@@ -112,12 +112,15 @@ echo '{"type":"certificate","target":"example.com:443"}' | sudo -u porthmos port
 echo '{"type":"cpu","interval":300}' | sudo -u porthmos porthmos-node control $db set check cpu
 echo '{"type":"memory","above":85}' | sudo -u porthmos porthmos-node control $db set check memory
 echo '{"type":"disk"}' | sudo -u porthmos porthmos-node control $db set check disks
+echo '{"type":"log","target":"Out of memory"}' | sudo -u porthmos porthmos-node control $db set check oom
+echo '{"type":"log","target":" 502 ","source":"file:nginx","above":20,"group":"shop"}' | sudo -u porthmos porthmos-node control $db set check bad-gateway
 sudo -u porthmos porthmos-node control $db remove check database
 ```
 
 - **Kinds:** `http` gets the address and wants a 2xx status, or the one in `status`; redirects are not followed. `tcp` wants a connection to `host:port`. `certificate` wants a TLS connection to `host:port` with a certificate the server trusts, of that name, with 14 days or more left.
 - **Figures:** `cpu`, `memory` and `disk` miss while the server is `above` that percentage (90, 1 to 99). CPU is of all cores over the few seconds before the try, memory what is not available, disk the space used of its size. `disk` takes a mount point as `target`; without one it judges every disk but loop devices, such as snaps. A named disk that is not mounted misses, and so does one mounted under `/tmp` or `/var/tmp`, which the discovery module does not see. They are judged by what the discovery module read in the last minute; without that they stay as they were. They recover after three passes in a row, so that a figure near its limit is not told of back and forth, and take no `timeout`. To be told only of a lasting load, raise `interval`: three tries in a row must miss.
-- **Times:** every `interval` seconds (60, at least 10), each try at most `timeout` seconds (10, at most 60). Three misses in a row make it failing, one success passing again (three for [figures](#checks)). At most 100 checks, 16 tried at once.
+- **Times:** every `interval` seconds (60, at least 10), each try at most `timeout` seconds (10, at most 60). Three misses in a row make it failing, one success passing again (three for [figures](#checks); a [log check](#log-checks) has its own). At most 100 checks, 16 tried at once.
+- <a id="log-checks"></a>**Log checks:** `target` is a fixed text of at most 256 bytes, not a pattern, and case matters. `source` is `file:<name>` of a file listed for [log search](#log-search), or the journal without one; containers cannot be counted. Every `interval` the logs module counts the lines added since the last count, after removing secrets as for a search, and only the number leaves it. More than `above` (0 to 255, 0 without it) is failing at once; three counts within it end that. At most 16 log checks. What is written while the logs module is down, or to a file just before it is rotated, is not counted, and neither is an interval with too much to read unless the part read is already over the limit.
 - **Groups:** checks with the same `group` are told of as one: `check.failed` when the first of them fails, `check.recovered` when all pass again. A check without one is its own group, under its name. [Notifications](#notifications) sends both.
 - **Silence:** `"silence_until":"2026-12-31T06:00:00Z"` on a check. It runs and shows as before and causes no message; what still holds when the time passes is told then.
 - **State:** a client asks the Node `checks` for how each stands and why it last missed; the journal has each miss (`journalctl -u porthmos-module-checks`). It is kept, so a restart tells nothing again; a new target starts over. A `check.failed` or `check.recovered` is announced again every 5 minutes, and at a restart, until [notifications](#notifications) has queued it, for at most a day; so none is lost while the Node or notify is down. The event list and a channel may then show it twice, and its time is that of the announcement notify got.

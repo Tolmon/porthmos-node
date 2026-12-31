@@ -10,6 +10,9 @@ const MAX_GROUP_BYTES: usize = 128;
 /// The shortest and the longest pause between tries, in seconds.
 const INTERVAL: std::ops::RangeInclusive<u64> = 10..=86_400;
 const MAX_TIMEOUT: u64 = 60;
+/// The most `log` checks on one server, and the longest text one looks for.
+pub const MAX_LOG_CHECKS: usize = 16;
+pub const MAX_LOG_TEXT_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -21,6 +24,8 @@ pub enum Kind {
     Cpu,
     Memory,
     Disk,
+    /// How many lines holding a text the logs module counted.
+    Log,
 }
 
 impl Kind {
@@ -36,12 +41,17 @@ impl Kind {
 pub struct Check {
     #[serde(rename = "type")]
     pub kind: Kind,
-    /// The address an `http` check asks, `host:port`, or the mount point of a `disk` check (all without one).
+    /// The address an `http` check asks, `host:port`, the mount point of a `disk` check (all without one), or the
+    /// text a `log` check counts.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub target: String,
-    /// The percentage a `cpu`, `memory` or `disk` check misses above, 90 without it.
+    /// The percentage a `cpu`, `memory` or `disk` check misses above, 90 without it; the matching lines in one
+    /// interval a `log` check misses above, 0 without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub above: Option<u8>,
+    /// Where a `log` check looks: `file:<name>` of a listed log file, or the journal without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// The status an `http` check wants; any 2xx without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
@@ -69,13 +79,24 @@ impl Check {
             Kind::Disk if !self.target.is_empty() && !self.target.starts_with('/') => {
                 return Err("the target of a disk check is its mount point");
             }
-            Kind::Cpu | Kind::Memory | Kind::Disk => {}
+            Kind::Log
+                if self.target.is_empty()
+                    || self.target.len() > MAX_LOG_TEXT_BYTES
+                    || self.target.chars().any(char::is_control) =>
+            {
+                return Err("the target of a log check is 1 to 256 bytes of text without control characters");
+            }
+            Kind::Cpu | Kind::Memory | Kind::Disk | Kind::Log => {}
         }
-        if self.above.is_some_and(|above| !self.kind.metric() || !(1..100).contains(&above)) {
+        let metric_above = |above: u8| self.kind.metric() && (1..100).contains(&above);
+        if self.kind != Kind::Log && self.above.is_some_and(|above| !metric_above(above)) {
             return Err("above is 1 to 99, of a cpu, memory or disk check");
         }
-        if self.kind.metric() && self.timeout.is_some() {
-            return Err("a cpu, memory or disk check has no timeout");
+        if (self.kind.metric() || self.kind == Kind::Log) && self.timeout.is_some() {
+            return Err("a cpu, memory, disk or log check has no timeout");
+        }
+        if self.source.is_some() && (self.kind != Kind::Log || self.file().is_none()) {
+            return Err("source is file:<name>, of a log check");
         }
         if self.status.is_some_and(|status| self.kind != Kind::Http || !(100..600).contains(&status)) {
             return Err("status is an HTTP status, of an http check");
@@ -97,12 +118,17 @@ impl Check {
         Ok(())
     }
 
-    pub(crate) fn interval(&self) -> u64 {
+    pub fn interval(&self) -> u64 {
         self.interval.unwrap_or(60)
     }
 
-    pub(crate) fn above(&self) -> u8 {
-        self.above.unwrap_or(90)
+    pub fn above(&self) -> u8 {
+        self.above.unwrap_or(if self.kind == Kind::Log { 0 } else { 90 })
+    }
+
+    /// The name of the listed file a `log` check reads.
+    pub fn file(&self) -> Option<&str> {
+        self.source.as_deref()?.strip_prefix("file:").filter(|name| !name.is_empty())
     }
 
     pub(crate) fn timeout(&self) -> u64 {
@@ -152,10 +178,17 @@ impl Figures {
                     None => return Some(Err("no disk is mounted there".into())),
                 }
             }
-            Kind::Http | Kind::Tcp | Kind::Certificate => return None,
+            Kind::Http | Kind::Tcp | Kind::Certificate | Kind::Log => return None,
         };
         Some(if now > f64::from(above) { Err(format!("{what} at {now:.0}%, above {above}%")) } else { Ok(()) })
     }
+}
+
+/// The lines a `log` check's text was found in during one interval, as the Node passes it on.
+#[derive(Serialize, Deserialize)]
+pub struct Counted {
+    pub name: String,
+    pub count: u32,
 }
 
 /// What the Node tells the module.
@@ -206,6 +239,8 @@ mod tests {
             r#"{"type":"cpu"}"#,
             r#"{"type":"memory","above":80,"group":"load","interval":300}"#,
             r#"{"type":"disk","target":"/var","above":99}"#,
+            r#"{"type":"log","target":"out of memory"}"#,
+            r#"{"type":"log","target":"error","source":"file:nginx","above":200,"group":"shop","interval":300}"#,
         ] {
             assert_eq!(checked(good), Ok(()), "{good}");
         }
@@ -226,8 +261,18 @@ mod tests {
             r#"{"type":"memory","above":100}"#,
             r#"{"type":"memory","timeout":5}"#,
             r#"{"type":"disk","target":"var"}"#,
+            r#"{"type":"log"}"#,
+            r#"{"type":"log","target":"a\nb"}"#,
+            r#"{"type":"log","target":"a","timeout":5}"#,
+            r#"{"type":"log","target":"a","status":200}"#,
+            r#"{"type":"log","target":"a","source":"container:web"}"#,
+            r#"{"type":"log","target":"a","source":"file:"}"#,
+            r#"{"type":"cpu","source":"file:a"}"#,
         ] {
             assert!(checked(bad).is_err(), "{bad}");
         }
+        let long = |bytes| format!(r#"{{"type":"log","target":"{}"}}"#, "x".repeat(bytes));
+        assert_eq!(checked(&long(MAX_LOG_TEXT_BYTES)), Ok(()));
+        assert!(checked(&long(MAX_LOG_TEXT_BYTES + 1)).is_err());
     }
 }
