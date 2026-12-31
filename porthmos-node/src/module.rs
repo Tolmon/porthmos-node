@@ -382,8 +382,9 @@ fn confine_files(
         & !(AccessFs::Execute | AccessFs::MakeSock | AccessFs::MakeFifo | AccessFs::MakeChar | AccessFs::MakeBlock);
     let host: &[&str] = match access {
         Access::Nothing | Access::Loopback => &[],
-        // The journal in memory and on disk, the files listed, and what `journalctl` reads to tell this boot.
-        Access::Logs => &["/var/log", "/run/log/journal", "/etc/machine-id", "/proc"],
+        // The journal in memory and on disk, the files listed, and what `journalctl` reads to tell this server
+        // and this boot: of `/proc`, that one file.
+        Access::Logs => &["/var/log", "/run/log/journal", "/etc/machine-id", "/proc/sys/kernel/random/boot_id"],
         // The folder, as the file in it may be replaced.
         Access::Caddy => &["/etc/caddy"],
         // What resolving a name and checking a certificate read. systemd-resolved and `update-ca-certificates`

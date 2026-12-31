@@ -146,6 +146,28 @@ async fn outbound(fetch: bool) -> io::Result<()> {
     std::future::pending().await
 }
 
+/// What a module with `Access::Logs` may and may not read, written as `attempts`.
+async fn logs() -> io::Result<()> {
+    let read = |path| fs::read(path).is_ok();
+    let journal = ["--quiet", "--reverse", "--lines=1", "--since=@0"];
+    let tried = [
+        ("read the boot id", read("/proc/sys/kernel/random/boot_id")),
+        ("read the kernel's command line", read("/proc/cmdline")),
+        ("read its own memory map", read("/proc/self/maps")),
+        ("read the user names", read("/etc/passwd")),
+        ("open a socket", UnixDatagram::unbound().is_ok()),
+        (
+            "run journalctl",
+            Command::new("/usr/bin/journalctl").args(journal).output().is_ok_and(|done| done.status.success()),
+        ),
+    ];
+    let report: String = tried.iter().map(|(what, worked)| format!("{worked} {what}\n")).collect();
+    fs::write("report.part", report)?;
+    fs::rename("report.part", "report")?;
+    bus::publish("probe.done", "")?;
+    std::future::pending().await
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let done = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -159,6 +181,7 @@ fn main() -> ExitCode {
             let allowed = env::var("PROBE_PORT").ok().and_then(|port| port.parse().ok()).into_iter().collect();
             module::run_scrape(|| Ok(((), allowed)), |()| loopback()).and_then(|done| done)
         }
+        ["logs"] => module::run_logs(|_| logs()).and_then(|done| done),
         ["outbound"] => module::run(module::Access::Outbound, outbound(false)).and_then(|done| done),
         ["fetch"] => module::run(module::Access::Fetch, outbound(true)).and_then(|done| done),
         _ => Err(io::Error::other("usage: probe [units <program>]")),
