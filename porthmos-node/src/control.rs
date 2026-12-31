@@ -32,6 +32,8 @@ const KEPT_CHANGES: i64 = 1000;
 const MAX_NAME_BYTES: usize = 128;
 /// The longest body, so that one still fits in an API message with its name.
 pub const MAX_BODY_BYTES: usize = 32 * 1024;
+/// The most `server` entries, and the most `desired` ones.
+const MAX_ENTRIES: i64 = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -122,6 +124,13 @@ pub(crate) fn change_in(
         && let Some(body) = &body
     {
         logs(entry, name, body)?;
+    }
+    if matches!(kind, Kind::Server | Kind::Desired) && body.is_some() {
+        let others = "SELECT count(*) FROM item WHERE kind = ?1 AND name <> ?2";
+        let others: i64 = entry.query_row(others, [kind.word(), name], |row| row.get(0)).map_err(failed)?;
+        if others >= MAX_ENTRIES {
+            return Err(invalid("a server has at most 1000 server entries and 1000 desired ones"));
+        }
     }
     let kind = kind.word();
     let action = if body.is_some() { "node.control_set" } else { "node.control_remove" };
@@ -432,4 +441,30 @@ fn invalid(why: &str) -> Error {
 
 fn failed(error: impl std::fmt::Display) -> Error {
     Error::new("node.store_failed").cause(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use porthmos_ops::SubjectKind;
+
+    use super::*;
+
+    #[test]
+    fn server_and_desired_entries_are_limited_in_number() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let mut db = store::open(&dir.path().join("node.db"), store::MIGRATIONS).unwrap();
+        let log = AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
+        let by = Subject::new(SubjectKind::System, "test");
+        for kind in [Kind::Server, Kind::Desired] {
+            let fill = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+                        INSERT INTO item (kind, name, body, revision) SELECT ?1, i, '{}', 1 FROM n";
+            db.execute(fill, params![kind.word(), MAX_ENTRIES]).unwrap();
+            let mut set = |name, body| change(&mut db, &log, &by, kind, name, body);
+            assert_eq!(set("one more", Some("{}")).unwrap_err().code, "node.control_invalid");
+            set("1", Some(r#"{"a":1}"#)).unwrap();
+            set("1", None).unwrap();
+            set("one more", Some("{}")).unwrap();
+        }
+    }
 }
