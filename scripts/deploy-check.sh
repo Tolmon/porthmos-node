@@ -129,6 +129,8 @@ commit() {
 app() {
     commit env/dev.toml "[apps.web]\nimage = \"$1\"\nhosts = [\"web1\"]\nports = [\"9402:80\"]\n[apps.web.env]\nGREETING = \"$2\"\n"
 }
+# The plan for the last commit: an older one may still be pending, such as the retry of an app that failed.
+planned() { await 60 said ".pending.commit == \"$(as "${git[@]}" rev-parse HEAD)\""; }
 commit project.toml 'format = 1\nname = "blog"\nhosts = ["web1"]\n\n[environments.dev]\n'
 app $hub/nginx:1.27-alpine one
 for _ in $(seq 50); do ssh-keyscan -p $port 127.0.0.1 2>/dev/null | grep -q . && break; sleep 0.2; done
@@ -136,7 +138,7 @@ node secret set "$db" secret://node/repo/blog <"$tmp/deploy" >/dev/null
 jq -n --arg url "ssh://$user@127.0.0.1:$port/home/$user/blog.git" --arg host "$(cut -d' ' -f1,2 "$tmp/host.pub")" \
     '{url: $url, branch: "main", host_key: $host, key: "secret://node/repo/blog",
       environment: "dev", host: "web1", every: 5}' | node control "$db" set repo blog >/dev/null
-await 60 pending
+planned
 said '.pending.apps_added.web.env == ["GREETING"]'
 # What an operator may write starts nothing.
 echo "{\"apps\":{\"evil\":{\"image\":\"$hub/nginx:1.27-alpine\"}}}" | node control "$db" set desired blog/dev >/dev/null
@@ -160,7 +162,7 @@ greeting one || fail "no environment"
 
 echo "== a changed value replaces it; an image that does not stay up brings the old one back"
 app $hub/nginx:1.27-alpine two
-await 60 pending
+planned
 node control "$db" approve "$(pending)" >/dev/null
 await 300 said '.approved.state == "applied"'
 greeting two || fail "not replaced"
@@ -168,7 +170,7 @@ await 30 served
 id=$(docker inspect -f '{{.Id}}' $web)
 # Its command is a shell with no terminal, which ends at once.
 app $hub/alpine:3 three
-await 60 pending
+planned
 node control "$db" approve "$(pending)" >/dev/null
 await 300 said '.approved.apps.web.state == "failed" and .approved.apps.web.error == "deploy.start_failed"'
 [ "$(docker inspect -f '{{.Id}} {{.State.Running}} {{.Name}}' $web)" = "$id true /$web" ] || fail "the old one is not back"
@@ -179,7 +181,8 @@ echo "== restarted, the service still knows its containers; one removed by hand 
 systemctl restart porthmos-deploy
 grep -q '"app":"blog/dev/web","state":"running"' <<<"$(ask porthmos '{"operation":"report"}')" || fail "report"
 app $hub/nginx:1.27-alpine two
-await 60 said '.pending.apps_changed.web != null'
+planned
+said '.pending.apps_changed.web != null'
 node control "$db" approve "$(pending)" >/dev/null
 await 300 said '.approved.apps.web.state == "applied"'
 docker rm -f $web >/dev/null
@@ -195,7 +198,8 @@ await 60 pending
 node control "$db" approve "$(pending)" >/dev/null
 await 300 said '.approved.apps.web.state == "applied"'
 commit env/dev.toml ''
-await 60 said '.pending.apps_removed == ["web"]'
+planned
+said '.pending.apps_removed == ["web"]'
 docker inspect $web >/dev/null || fail "removed without approval"
 node control "$db" approve "$(pending)" >/dev/null
 gone() { ! docker inspect $web; }
