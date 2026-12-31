@@ -145,7 +145,7 @@ echo '{"url":"ssh://git@github.com/you/shop.git","branch":"main","host_key":"ssh
 
 ## Reconcile
 
-The routes of a manifest repository are applied to this server, one approval at a time. Add to the `repo` entry which environment and which of the manifest's `hosts` this server is; both are set here, so the repository cannot choose them:
+The routes and [apps](#deploy) of a manifest repository are applied to this server, one approval at a time. Add to the `repo` entry which environment and which of the manifest's `hosts` this server is; both are set here, so the repository cannot choose them:
 
 ```bash
 echo '{"url":"ssh://git@github.com/you/shop.git","branch":"main","host_key":"ssh-ed25519 AAAA...","key":"secret://node/repo/shop",
@@ -158,8 +158,41 @@ sudo -u porthmos porthmos-node control $db approve 3f9a0c1d2e4b5a69
 - **Plan:** the routes to apps on `host` are compared with those of the desired entry `<project>/<environment>`. The plan lists what is added, changed and removed; read every host name and port, as each publishes a port of the server. It fails, instead of being offered, when another entry serves one of its hosts, the proxy would refuse it, or the manifest does not have the environment or host.
 - **Approve:** every plan, whatever `apply` in the repository says: commits are not signed yet, so a push proves nothing about who made it. The id covers the commit and the entry before and after. A newer commit, or a change to the entry or the `repo` entry, gives another id, and the old one approves nothing. `approve` is for the server only, not the socket.
 - **Applied:** the entry's `routes` are replaced (its other keys stay), and `applied` is said once the proxy says Caddy serves them. If it cannot, the plan is `failed`; the desired entry keeps the new routes and the proxy keeps trying them, so **no route change of any project is served** until that is put right by a new commit and approval, or `control set desired`. Without the [caddy blueprint](#routes) it stays `applying`.
-- **Not applied by this version:** apps and blueprints for this host are named in the plan under `not_applied`. Nothing undoes a change made by hand; `drifted` says that the entry's routes are no longer the approved ones.
+- **Not applied by this version:** blueprints for this host, and apps that need what [deploy](#deploy) lacks, are named in the plan under `not_applied`. Nothing undoes a change made by hand; `drifted` says that the entry's routes or apps are no longer the approved ones.
 - **Events:** `reconcile.pending`, `reconcile.applied` and `reconcile.failed` go to [notification](#notifications) channels. Removing the `repo` entry stops polling and leaves the routes.
+
+## Deploy
+
+An app of the manifest for this host runs as a Docker container once its plan is approved. It needs Docker (the `docker-host` blueprint).
+
+```toml
+[apps.web]
+image = "ghcr.io/acme/shop:1.4.2"
+hosts = ["web1"]
+ports = ["8080:80"]            # 127.0.0.1:8080 to the app's port 80; a route names 8080
+env = { LOG_LEVEL = "info" }
+```
+
+- **Plan:** the same plan and id as the routes, under `apps_added`, `apps_changed` and `apps_removed`, with every image, port and variable name; `warnings` names images without a digest. Only a change of the manifest's text is a change: a tag that moves in the registry is not noticed. Values are kept in the desired entry, where whoever reads `status` sees them.
+- **Order:** apps first, then the routes, so a route does not appear before its app. A route to an app that failed stays as it was. An app that leaves the manifest is taken away, after the rest unless a new app needs its port.
+- **Replacing:** the image is pulled, the old container stopped and the new one started. It counts as applied when it still runs 10 seconds later; otherwise it is removed and the old one started again. A few seconds of downtime.
+- **One try for each approval:** an app that failed, or whose container is gone (`deploy.missing`), is in the next plan under `apps_changed`. While the service or Docker cannot be had, the Node asks again.
+- **State:** `status` shows each approved app as `pending`, `pulling`, `applied` or `failed` (with a code), what Docker calls it now and the image digest it runs. Events: `deploy.applied` and `deploy.failed`.
+- **What cannot be deployed yet** is listed under `not_applied` and never partly run; an app that already runs is left as it is: secrets, files, a host port below 1024 or 2019, images that declare a volume, private registries. No health checks, limits of its own, Compose or logs in the desktop.
+- **Running:** Docker starts apps again after a reboot (`unless-stopped`); they run with the Node stopped. Removing the `repo` entry leaves them. Old images are not pruned, so disk use grows.
+
+### porthmos-deploy
+
+A second root service (`porthmos-node deploy`, units `porthmos-deploy.socket` and `.service`), apart from the read-only helper, is all that changes Docker.
+
+- **Who:** `/run/porthmos-deploy.sock` is mode 0600 and the Node's user's; the kernel's peer user id is checked again. No module reaches it.
+- **What:** `apply` (project, environment, app name, image, ports, variables), `remove` and `report`, one line of at most 64 KiB. An unknown operation or field is refused. It builds every Docker request itself: there is no way to ask for a mount, device, capability, host network, privileged mode or command.
+- **Refused:** names other than a-z, 0-9 and `-` (at most 63); an image that is not a plain reference, or whose registry has a port, no dot, is an address or ends in `localhost`, `local`, `internal`, `lan`, `home` or `arpa`; host ports below 1024, 2019, or one twice; more than 16 ports, 64 variables or 16 KiB of them, or a `secret://` value; more than 32 apps; images that declare a volume; a name held by a container it did not make.
+- **Every container:** bridge network, ports on 127.0.0.1, `no-new-privileges`, 512 processes, 512 MiB of memory without swap, the label `porthmos.app`. Pulls are without a login.
+- **Audit:** each change is written to `/var/lib/porthmos-deploy/audit.jsonl` before it is made (variable names, not values), and refusals too.
+- **Trust:** the approval is checked by the Node, not here. A compromised Node can run any image in this shape without approval, but gets no root through it. An image is untrusted code: it has outbound network, the cloud metadata address included, and reaches what listens on Docker's bridge. A public registry name that resolves to a private address is not caught.
+
+`sudo scripts/deploy-check.sh` checks this against a real Docker and systemd. CI runs it in the Debian and Ubuntu virtual machines.
 
 ## Log search
 
@@ -216,7 +249,7 @@ To add one: its crate, a `src/bin/porthmos-module-<name>.rs` in `porthmos-node` 
 
 ## Privileged helper
 
-Docker's socket is as good as root, so only a small helper of its own (`porthmos-node helper`, units `porthmos-helper.socket` and `.service`) touches it. It answers five questions:
+Docker's socket is as good as root. A small helper of its own (`porthmos-node helper`, units `porthmos-helper.socket` and `.service`) reads it for the modules; only [porthmos-deploy](#porthmos-deploy) changes anything. It answers five questions:
 
 ```
 -> {"operation":"containers.list"}

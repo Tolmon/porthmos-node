@@ -287,7 +287,9 @@ fn an_entry_can_say_nothing_but_a_repository() {
     assert!(project_name("shop") && !project_name("node") && !project_name("..") && !project_name("a/b"));
 }
 
-const ROUTED: &str = "[apps.web]\nimage = \"nginx:1\"\nhosts = [\"web1\"]\n\n[apps.other]\nimage = \"nginx:1\"\n\
+const ROUTED: &str = "[apps.web]\nimage = \"nginx:1\"\nhosts = [\"web1\"]\nports = [\"8080:80\"]\n\n\
+     [apps.web.env]\nLOG = \"info\"\nKEY = { plain = \"public\" }\n\n\
+     [apps.db]\nimage = \"db:1\"\nhosts = [\"web1\"]\nfiles = { password = \"secret://shop/dev/db\" }\n\n[apps.other]\nimage = \"nginx:1\"\n\
      hosts = [\"web2\"]\n\n[routes.\"a.example.com\"]\napp = \"web\"\nport = 8080\n\n\
      [routes.\"b.example.com\"]\napp = \"other\"\nport = 81\n";
 
@@ -316,7 +318,12 @@ async fn a_poll_fetches_only_a_moved_branch_and_reports_this_hosts_routes() {
     let first = server.poll(&named, &mut state).await;
     assert_eq!(first.error, None);
     assert_eq!(first.routes.as_ref().unwrap().keys().collect::<Vec<_>>(), ["a.example.com"]);
-    assert_eq!(first.not_applied, ["app/web"]);
+    assert_eq!(first.not_applied, ["app/db secrets"]);
+    assert_eq!(first.apps.keys().collect::<Vec<_>>(), ["db", "web"]);
+    assert_eq!(first.apps["db"], None);
+    let web = first.apps["web"].as_ref().unwrap();
+    assert_eq!((web.ports[0].host.get(), web.ports[0].container.get()), (8080, 80));
+    assert_eq!((web.env["LOG"].as_str(), web.env["KEY"].as_str()), ("info", "public"));
     assert!(first.commit.is_some());
     assert_eq!(state.wait(&named.repo), Duration::from_secs(60));
 

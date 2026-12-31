@@ -109,7 +109,8 @@ commit() {
 }
 # `routes <host name>...`: each to the app.
 routes() {
-    local text='[apps.web]\nimage = "nginx:1"\nhosts = ["web1"]\n' name
+    # A file of secrets keeps the app out of `deploy`: the routes are to the one run by hand here.
+    local text='[apps.web]\nimage = "nginx:1"\nhosts = ["web1"]\nfiles = { key = "secret://blog/dev/key" }\n' name
     for name in "$@"; do
         text+='[routes."'$name'"]\napp = "web"\nport = '$app_port'\ntls = "off"\n'
     done
@@ -127,7 +128,7 @@ echo "== a commit becomes a plan, and nothing is applied, whatever the repositor
 await 60 pending
 first=$(pending)
 said '.pending.added["a.reconcile.test"].port == '$app_port
-said '.pending.not_applied == ["app/web"]'
+said '.pending.not_applied == ["app/web secrets"]'
 sleep 8
 [ "$(pending)" = "$first" ] || fail "another poll gave another plan"
 node control "$db" status | jq -e '.desired["blog/dev"] == null' >/dev/null || fail "applied without approval"

@@ -1,0 +1,347 @@
+//! The apps of an approved plan, brought to the server through `porthmos-deploy` (see `deploy`).
+//!
+//! Only what is in an approved row is ever started or taken away: a `desired` entry, which an operator can
+//! write, is never read from here. Each app is tried once for each approval. One that fails or is found gone
+//! is in the next plan again.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use porthmos_audit::AuditLog;
+use porthmos_error::Error;
+use porthmos_module_repo::App;
+use porthmos_ops::Subject;
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use tokio::time::{Instant, sleep};
+
+use super::{Stage, State, begin, conflicts, failed, load, routes_of, save};
+use crate::{
+    bus::{Bus, Event},
+    control::{self, Kind},
+    deploy::{self, Reply, Request, Running},
+};
+
+const EVERY: Duration = Duration::from_secs(2);
+/// How often what runs is looked at.
+const LOOK: Duration = Duration::from_secs(10);
+/// How long to wait when the service or Docker cannot be had, which changes nothing.
+const AGAIN: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Step {
+    Pending,
+    /// Asked of the service, which pulls and replaces.
+    Pulling,
+    /// It was still running 10 s after its start.
+    Applied,
+    Failed,
+}
+
+/// One approved app and what became of it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Deployed {
+    pub app: App,
+    pub state: Step,
+    pub error: Option<String>,
+    /// Docker's word for it now, and the digest of the image it runs.
+    pub running: Option<String>,
+    pub digest: Option<String>,
+}
+
+impl Deployed {
+    pub fn new(app: App) -> Self {
+        Self { app, state: Step::Pending, error: None, running: None, digest: None }
+    }
+}
+
+/// The desired entry that is written once the apps are there, so a route never comes before its app.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Waiting {
+    pub by: Subject,
+    pub before: Option<String>,
+    pub after: String,
+}
+
+enum Work {
+    Apply { environment: String, name: String, app: App },
+    Remove { environment: String, name: String },
+    Routes,
+}
+
+/// What an approval asked for and is not done, and which project's it is.
+struct Found {
+    project: String,
+    plan: String,
+    work: Work,
+}
+
+fn projects(db: &Connection) -> Result<Vec<String>, Error> {
+    let mut query = db.prepare("SELECT project FROM reconcile ORDER BY project").map_err(failed)?;
+    let rows = query.query_map([], |row| row.get(0)).map_err(failed)?;
+    rows.collect::<Result<_, _>>().map_err(failed)
+}
+
+/// The next thing to do, skipping what is in `later`. First the removals that hold a port a new app needs,
+/// then the apps, then the routes, then the other removals.
+fn next(db: &Connection, later: &BTreeSet<String>) -> Result<Option<Found>, Error> {
+    for project in projects(db)? {
+        let Some(approved) = load(db, &project)?.and_then(|state| state.approved) else { continue };
+        let apps = approved.apps.iter().flatten();
+        let mut pending = apps.filter(|(_, app)| matches!(app.state, Step::Pending | Step::Pulling)).peekable();
+        let needed: BTreeSet<u16> =
+            pending.clone().flat_map(|(_, one)| one.app.ports.iter().map(|port| port.host.get())).collect();
+        let remove = |key: &String| {
+            let (environment, name) = key.split_once('/').unwrap_or_default();
+            Work::Remove { environment: environment.into(), name: name.into() }
+        };
+        let free = |key: &&String| !later.contains(&format!("{project}/{key}"));
+        let first = approved.remove.iter().filter(|(_, ports)| ports.iter().any(|port| needed.contains(port)));
+        let work = if let Some(key) = first.map(|(key, _)| key).find(free) {
+            Some(remove(key))
+        } else if let Some((name, one)) = pending.next() {
+            Some(Work::Apply { environment: approved.environment.clone(), name: name.clone(), app: one.app.clone() })
+        } else if approved.waiting.is_some() {
+            Some(Work::Routes)
+        } else {
+            approved.remove.keys().find(free).map(remove)
+        };
+        if let Some(work) = work {
+            return Ok(Some(Found { project, plan: approved.plan, work }));
+        }
+    }
+    Ok(None)
+}
+
+/// Writes the desired entry the approval stands for, but for the routes to an app that failed, which stay as
+/// they were.
+fn write_routes(db: &mut Connection, log: &AuditLog, project: &str) -> Result<Vec<Event>, Error> {
+    let change = begin(db)?;
+    let Some(mut state) = load(&change, project)? else { return Ok(Vec::new()) };
+    let old = state.clone();
+    let Some(approved) = &mut state.approved else { return Ok(Vec::new()) };
+    let Some(waiting) = approved.waiting.take() else { return Ok(Vec::new()) };
+    let name = format!("{project}/{}", approved.environment);
+    let query = "SELECT body FROM item WHERE kind = 'desired' AND name = ?1";
+    let now: Option<String> = change.query_row(query, [&name], |row| row.get(0)).optional().map_err(failed)?;
+    let parsed = |text: &str| serde_json::from_str::<Map<String, Value>>(text).map_err(failed);
+    let before = waiting.before.as_deref().map(parsed).transpose()?.unwrap_or_default();
+    let mut after = parsed(&waiting.after)?;
+
+    let broken = |app: &str| approved.apps.iter().flatten().any(|(name, one)| name == app && one.state == Step::Failed);
+    let had = routes_of(&before).unwrap_or_default();
+    let mut routes = routes_of(&after).unwrap_or_default();
+    routes = routes
+        .into_iter()
+        .filter_map(|(host, route)| match had.get(&host) {
+            Some(old) if *old != route && broken(&route.app) => Some((host, old.clone())),
+            None if broken(&route.app) => None,
+            _ => Some((host, route)),
+        })
+        .collect();
+    if routes.is_empty() {
+        after.remove("routes");
+    } else {
+        after.insert("routes".into(), serde_json::to_value(&routes).map_err(failed)?);
+    }
+    approved.routes = routes;
+
+    let code = approved.apps.iter().flatten().find_map(|(_, one)| one.error.clone());
+    // Changed by hand, or another project has taken a host, while the apps were pulled.
+    let stale = now != waiting.before || conflicts(&change, &name, &approved.routes).is_err();
+    if stale {
+        (approved.state, approved.error) = (Stage::Failed, Some("reconcile.stale".into()));
+    } else {
+        control::change_in(&change, log, &waiting.by, Kind::Desired, &name, Some(&Value::Object(after).to_string()))?;
+        if let Some(code) = code {
+            (approved.state, approved.error) = (Stage::Failed, Some(code));
+        }
+    }
+    let mut events = Vec::new();
+    super::tell(project, Some(&old), &state, &mut events);
+    save(&change, project, &state)?;
+    change.commit().map_err(failed)?;
+    Ok(events)
+}
+
+/// Changes the row of `project` if it still is that approval's.
+fn record(db: &mut Connection, project: &str, plan: &str, what: impl FnOnce(&mut State)) -> Result<(), Error> {
+    let change = begin(db)?;
+    if let Some(mut state) = load(&change, project)?
+        && state.approved.as_ref().is_some_and(|approved| approved.plan == plan)
+    {
+        what(&mut state);
+        save(&change, project, &state)?;
+        change.commit().map_err(failed)?;
+    }
+    Ok(())
+}
+
+fn event(kind: &str, about: String) -> Event {
+    Event { source: "node".into(), kind: kind.into(), about: about.chars().take(200).collect() }
+}
+
+/// Takes in what runs: an applied app that is gone, or runs as something else, has failed.
+fn looked(db: &mut Connection, running: &[Running]) -> Result<Vec<Event>, Error> {
+    let change = begin(db)?;
+    let mut events = Vec::new();
+    for project in projects(&change)? {
+        let Some(mut state) = load(&change, &project)? else { continue };
+        let old = state.clone();
+        let Some(approved) = &mut state.approved else { continue };
+        let environment = approved.environment.clone();
+        for (name, one) in approved.apps.iter_mut().flatten() {
+            if one.state != Step::Applied {
+                continue;
+            }
+            let id = format!("{project}/{environment}/{name}");
+            match running.iter().find(|running| running.app == id && running.spec == deploy::spec(&one.app)) {
+                Some(found) => (one.running, one.digest) = (Some(found.state.clone()), Some(found.digest.clone())),
+                None => {
+                    (one.state, one.error, one.running) = (Step::Failed, Some("deploy.missing".into()), None);
+                    events.push(event("deploy.failed", format!("{project} {name} deploy.missing")));
+                }
+            }
+        }
+        if state != old {
+            save(&change, &project, &state)?;
+        }
+    }
+    change.commit().map_err(failed)?;
+    Ok(events)
+}
+
+fn deployed(db: &Connection) -> Result<bool, Error> {
+    for project in projects(db)? {
+        let approved = load(db, &project)?.and_then(|state| state.approved);
+        if approved.and_then(|approved| approved.apps).is_some_and(|apps| !apps.is_empty()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What the loop remembers between two turns.
+#[derive(Default)]
+pub(super) struct Driver {
+    /// Removals the service would not do, until the next start.
+    later: BTreeSet<String>,
+}
+
+impl Driver {
+    /// Does one thing, asking the service at `socket`. `Ok(true)` when there may be more at once.
+    pub(super) async fn turn(
+        &mut self, database: &Mutex<Connection>, log: &AuditLog, socket: &Path, send: &(dyn Fn(Event) + Send + Sync),
+    ) -> Result<bool, Failure> {
+        let locked = || database.lock().expect("no holder of the lock panics");
+        let found = next(&locked(), &self.later)?;
+        let Some(Found { project, plan, work }) = found else { return Ok(false) };
+        match work {
+            Work::Routes => write_routes(&mut locked(), log, &project)?.into_iter().for_each(send),
+            Work::Apply { environment, name, app } => {
+                let mark = |state: &mut State, step, error: Option<String>| {
+                    let apps = state.approved.as_mut().and_then(|approved| approved.apps.as_mut());
+                    if let Some(one) = apps.and_then(|apps| apps.get_mut(&name)) {
+                        (one.state, one.error) = (step, error);
+                    }
+                };
+                record(&mut locked(), &project, &plan, |state| mark(state, Step::Pulling, None))?;
+                let request = Request::Apply { project: project.clone(), environment, name: name.clone(), app };
+                let reply = deploy::ask(socket, &request).await;
+                let (step, error) = match reply {
+                    Ok(Reply::Done(_)) => (Step::Applied, None),
+                    Ok(Reply::Error(code)) if code != "deploy.docker_unavailable" => (Step::Failed, Some(code)),
+                    // Asked again later, and said why meanwhile; the service does nothing twice.
+                    other => {
+                        let why = match other {
+                            Ok(Reply::Error(code)) => code,
+                            _ => "deploy.unavailable".into(),
+                        };
+                        record(&mut locked(), &project, &plan, |state| mark(state, Step::Pending, Some(why)))?;
+                        return Err(Failure::Away);
+                    }
+                };
+                record(&mut locked(), &project, &plan, |state| mark(state, step, error.clone()))?;
+                send(match &error {
+                    None => event("deploy.applied", format!("{project} {name}")),
+                    Some(code) => event("deploy.failed", format!("{project} {name} {code}")),
+                });
+            }
+            Work::Remove { environment, name } => {
+                let key = format!("{environment}/{name}");
+                let request = Request::Remove { project: project.clone(), environment, name };
+                match deploy::ask(socket, &request).await {
+                    Ok(Reply::Done(_)) => record(&mut locked(), &project, &plan, |state| {
+                        state.approved.iter_mut().for_each(|approved| drop(approved.remove.remove(&key)));
+                    })?,
+                    Ok(Reply::Error(code)) if code != "deploy.docker_unavailable" => {
+                        send(event("deploy.failed", format!("{project} {key} {code}")));
+                        self.later.insert(format!("{project}/{key}"));
+                    }
+                    _ => return Err(Failure::Away),
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Runs for as long as the Node does.
+pub async fn run(database: Arc<Mutex<Connection>>, log: AuditLog, bus: Bus, socket: PathBuf) {
+    let send = {
+        let bus = bus.clone();
+        // Nobody listening is not a failure.
+        move |event| drop(bus.send(event))
+    };
+    let mut driver = Driver::default();
+    let mut look = Instant::now();
+    loop {
+        match driver.turn(&database, &log, &socket, &send).await {
+            Ok(true) => continue,
+            Ok(false) => sleep(EVERY).await,
+            Err(Failure::Away) => sleep(AGAIN).await,
+            Err(Failure::Store(error)) => {
+                tracing::warn!("cannot deploy: {error}");
+                sleep(AGAIN).await;
+            }
+        }
+        let any = || deployed(&database.lock().expect("no holder of the lock panics")).unwrap_or(false);
+        if Instant::now() >= look && any() {
+            look = Instant::now() + LOOK;
+            if let Ok(Reply::Apps(running)) = deploy::ask(&socket, &Request::Report {}).await {
+                match looked(&mut database.lock().expect("no holder of the lock panics"), &running) {
+                    Ok(events) => events.into_iter().for_each(&send),
+                    Err(error) => tracing::warn!("cannot deploy: {error}"),
+                }
+            }
+        }
+    }
+}
+
+/// Why a turn did nothing.
+pub(super) enum Failure {
+    /// The service or Docker cannot be had.
+    Away,
+    Store(Error),
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// Of a row: whether it holds nothing that a removed repository entry would leave behind.
+pub(super) fn idle(state: &State) -> bool {
+    state.approved.as_ref().is_none_or(|approved| {
+        approved.apps.as_ref().is_none_or(BTreeMap::is_empty)
+            && approved.remove.is_empty()
+            && approved.waiting.is_none()
+    })
+}

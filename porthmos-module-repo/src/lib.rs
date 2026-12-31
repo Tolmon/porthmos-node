@@ -19,12 +19,13 @@ use std::{
     time::Duration,
 };
 
+use porthmos_manifest::EnvValue;
 use tokio::{
     sync::watch,
     time::{Instant, sleep_until},
 };
 
-pub use entry::{Config, MAX_REPOS, Named, Polled, Repo, Route, SECRETS, Tls, project_name};
+pub use entry::{App, Config, MAX_REPOS, Named, Polled, Port, Repo, Route, SECRETS, Tls, project_name};
 pub use fetch::{Fetcher, LIMITS, Limits, Users};
 
 /// How the module announces `repo.read` and `repo.failed`, with the project's name.
@@ -252,10 +253,10 @@ async fn poll(fetcher: &Fetcher, named: &Named, state: &mut Poll, publish: &Publ
     state.failures = if reached { 0 } else { state.failures.saturating_add(1) };
     let environment = repo.environment.clone().unwrap_or_default();
     let host = repo.host.clone().unwrap_or_default();
-    let (mut routes, mut not_applied) = (None, Vec::new());
+    let (mut routes, mut apps, mut not_applied) = (None, BTreeMap::new(), Vec::new());
     if bad.is_none() && have.is_some() {
         match read_host(&fetcher.checkout(Path::new(&named.name)), &environment, &host) {
-            Ok(read) => (routes, not_applied) = (Some(read.0), read.1),
+            Ok(read) => (routes, apps, not_applied) = (Some(read.routes), read.apps, read.not_applied),
             Err(code) => error = error.or(Some(code.into())),
         }
     }
@@ -275,14 +276,19 @@ async fn poll(fetcher: &Fetcher, named: &Named, state: &mut Poll, publish: &Publ
         host,
         commit: bad.or(have),
         routes,
+        apps,
         not_applied,
         error,
     }
 }
 
-type ForHost = (BTreeMap<String, Route>, Vec<String>);
+struct ForHost {
+    routes: BTreeMap<String, Route>,
+    apps: BTreeMap<String, Option<App>>,
+    not_applied: Vec<String>,
+}
 
-/// From the checkout: the routes to the apps on `host`, and the names of what else is meant for it.
+/// From the checkout: the routes and apps on `host`, and the names of what else is meant for it.
 fn read_host(checkout: &Path, environment: &str, host: &str) -> Result<ForHost, &'static str> {
     let manifest = porthmos_manifest::load(checkout).map_err(|_| "repo.invalid")?;
     // A mistyped name must not read as "no routes", which would take every route away.
@@ -306,15 +312,37 @@ fn read_host(checkout: &Path, environment: &str, host: &str) -> Result<ForHost, 
     if serde_json::to_vec(&routes).map_or(true, |text| text.len() > MAX_ROUTES_BYTES) {
         return Err("repo.too_large");
     }
-    let apps = environment.apps.iter().filter(|(_, app)| here(&app.hosts)).map(|(name, _)| format!("app/{name}"));
+    let apps: BTreeMap<String, Option<App>> = environment
+        .apps
+        .iter()
+        .filter(|(_, app)| here(&app.hosts))
+        .map(|(name, app)| (name.clone(), deployable(app)))
+        .collect();
+    if apps.len() > MAX_APPS || serde_json::to_vec(&apps).map_or(true, |text| text.len() > MAX_APPS_BYTES) {
+        return Err("repo.too_large");
+    }
+    let secret = apps.iter().filter(|(_, app)| app.is_none()).map(|(name, _)| format!("app/{name} secrets"));
     let blueprints = environment.blueprints.iter().filter(|(_, blueprint)| here(&blueprint.hosts));
-    let mut not_applied: Vec<String> = apps.chain(blueprints.map(|(name, _)| format!("blueprint/{name}"))).collect();
+    let mut not_applied: Vec<String> = secret.chain(blueprints.map(|(name, _)| format!("blueprint/{name}"))).collect();
     if not_applied.len() > MAX_NOT_APPLIED {
         let more = not_applied.len() - MAX_NOT_APPLIED;
         not_applied.truncate(MAX_NOT_APPLIED);
         not_applied.push(format!("and {more} more"));
     }
-    Ok((routes, not_applied))
+    Ok(ForHost { routes, apps, not_applied })
+}
+
+/// The app as it is deployed, or `None` when it needs a secret.
+fn deployable(app: &porthmos_manifest::App) -> Option<App> {
+    if !app.files.is_empty() {
+        return None;
+    }
+    let env = app.env.iter().map(|(name, value)| match value {
+        EnvValue::Plain(plain) => Some((name.clone(), plain.plain.clone())),
+        EnvValue::Text(text) => (!text.starts_with("secret://")).then(|| (name.clone(), text.clone())),
+    });
+    let ports = app.ports.iter().map(|port| Port { host: port.host, container: port.container });
+    Some(App { image: app.image.clone(), ports: ports.collect(), env: env.collect::<Option<_>>()? })
 }
 
 /// The longest a failed poll waits, in seconds, unless `every` is longer.
@@ -322,6 +350,9 @@ const MAX_WAIT: u64 = 900;
 /// So that the routes still fit in a desired body, and the report in one line.
 const MAX_ROUTES_BYTES: usize = 30 * 1024;
 const MAX_NOT_APPLIED: usize = 64;
+/// As many as one server takes, and so that they fit in a desired body beside the routes.
+const MAX_APPS: usize = 32;
+const MAX_APPS_BYTES: usize = 24 * 1024;
 
 #[cfg(test)]
 mod tests;

@@ -7,6 +7,7 @@ pub mod bridge;
 pub mod bus;
 pub mod checks;
 pub mod control;
+pub mod deploy;
 pub mod handler;
 pub mod helper;
 pub mod logs;

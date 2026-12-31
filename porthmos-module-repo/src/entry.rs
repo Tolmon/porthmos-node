@@ -54,9 +54,35 @@ pub struct Polled {
     pub commit: Option<String>,
     /// This host's routes, by public host name; `None` when the commit cannot be used.
     pub routes: Option<BTreeMap<String, Route>>,
+    /// Every app for this host, by name; `None` for one that needs something this version cannot deploy, which
+    /// is neither started nor, if it runs already, taken away.
+    #[serde(default)]
+    pub apps: BTreeMap<String, Option<App>>,
     /// The apps and blueprints for this host, which this version does not apply.
     pub not_applied: Vec<String>,
     pub error: Option<String>,
+}
+
+/// An app as it is deployed: all that may be said of a container. The Node passes it to `porthmos-deploy` as
+/// it is, so a field added here is one the root service takes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct App {
+    pub image: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<Port>,
+    /// Plain values only.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Port {
+    /// On the server's loopback address.
+    pub host: NonZeroU16,
+    /// The one the app listens on.
+    pub container: NonZeroU16,
 }
 
 /// A route as a desired body holds it.

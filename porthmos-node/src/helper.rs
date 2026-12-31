@@ -265,11 +265,11 @@ pub struct Callers {
 }
 
 /// The `count` descriptors systemd passed to this process.
-fn passed() -> io::Result<Vec<OwnedFd>> {
+pub(crate) fn passed() -> io::Result<Vec<OwnedFd>> {
     let number = |name| std::env::var(name).ok().and_then(|value| value.parse::<u32>().ok());
     let count = match (number("LISTEN_PID"), number("LISTEN_FDS")) {
         (Some(pid), Some(count @ 1..=2)) if pid == std::process::id() => count,
-        _ => return Err(io::Error::other("no socket was passed: the helper is started by systemd")),
+        _ => return Err(io::Error::other("no socket was passed: this is started by systemd")),
     };
     // SAFETY: systemd opened these for this process alone, and this is called once, at its start.
     Ok((0..count).map(|at| unsafe { OwnedFd::from_raw_fd(PASSED + at as RawFd) }).collect())

@@ -1,0 +1,332 @@
+//! porthmos-deploy on a socket of our own, with a stand-in for Docker: what it asks of Docker, and what it refuses.
+//! `scripts/deploy-check.sh` does it again with a real one.
+
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use porthmos_audit::AuditLog;
+use porthmos_module_repo::{App, Port};
+use porthmos_node::deploy::{self, Docker, Reply, Request};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+};
+
+/// What a stand-in Docker holds. An image whose name says so fails to pull, declares a volume or exits at once.
+#[derive(Default)]
+struct Host {
+    containers: BTreeMap<String, Value>,
+    /// Every request that changes something.
+    asked: Vec<String>,
+    created: Vec<Value>,
+}
+
+impl Host {
+    fn answer(&mut self, method: &str, path: &str, body: &str) -> (u16, String) {
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        if method != "GET" {
+            self.asked.push(format!("{method} {path}"));
+        }
+        let parts: Vec<&str> = path.split('/').skip(1).collect();
+        match (method, &parts[..]) {
+            ("GET", ["containers", "json"]) => {
+                let listed = self.containers.iter().map(|(name, one)| {
+                    let state = if one["State"]["Running"] == true { "running" } else { "exited" };
+                    json!({ "Names": [format!("/{name}")], "State": state, "Labels": one["Config"]["Labels"] })
+                });
+                (200, Value::from(listed.collect::<Vec<_>>()).to_string())
+            }
+            ("POST", ["images", "create"]) if query.contains("missing") => {
+                (200, "{\"status\":\"Pulling\"}\r\n{\"error\":\"no such image\"}\r\n".into())
+            }
+            ("POST", ["images", "create"]) => (200, "{\"status\":\"Pulled\"}\r\n".into()),
+            ("GET", ["images", .., "json"]) => {
+                let volumes = path.contains("volume").then(|| json!({ "/data": {} }));
+                (
+                    200,
+                    json!({ "Id": "sha256:1", "RepoDigests": ["a@sha256:2"], "Config": { "Volumes": volumes } })
+                        .to_string(),
+                )
+            }
+            ("POST", ["containers", "create"]) => {
+                let name = query.strip_prefix("name=").unwrap().to_owned();
+                if self.containers.contains_key(&name) {
+                    return (409, String::new());
+                }
+                let asked: Value = serde_json::from_str(body).unwrap();
+                self.created.push(asked.clone());
+                let one = json!({
+                    "Config": { "Labels": asked["Labels"], "Image": asked["Image"] },
+                    "State": { "Running": false }, "HostConfig": asked["HostConfig"], "Mounts": [],
+                });
+                self.containers.insert(name, one);
+                (201, "{}".into())
+            }
+            (_, ["containers", name, rest @ ..]) => {
+                let Some(one) = self.containers.get_mut(*name) else { return (404, String::new()) };
+                match (method, rest) {
+                    ("GET", ["json"]) => return (200, one.to_string()),
+                    ("POST", ["start"]) => {
+                        let exits = one["Config"]["Image"].as_str().unwrap().contains("exits");
+                        one["State"]["Running"] = (!exits).into();
+                    }
+                    ("POST", ["stop"]) => one["State"]["Running"] = false.into(),
+                    ("POST", ["update"]) => {
+                        let asked: Value = serde_json::from_str(body).unwrap();
+                        one["HostConfig"]["RestartPolicy"] = asked["RestartPolicy"].clone();
+                    }
+                    ("POST", ["rename"]) => {
+                        let to = query.strip_prefix("name=").unwrap().to_owned();
+                        let one = self.containers.remove(*name).unwrap();
+                        self.containers.insert(to, one);
+                    }
+                    ("DELETE", []) => {
+                        self.containers.remove(*name);
+                    }
+                    _ => return (400, String::new()),
+                }
+                (204, String::new())
+            }
+            _ => (400, String::new()),
+        }
+    }
+}
+
+struct Service {
+    dir: tempfile::TempDir,
+    host: Arc<Mutex<Host>>,
+}
+
+impl Service {
+    fn start(caller: u32) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(Mutex::new(Host::default()));
+        let docker = UnixListener::bind(dir.path().join("docker.sock")).unwrap();
+        let held = host.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = docker.accept().await.unwrap();
+                let (mut request, mut chunk) = (Vec::new(), [0; 4096]);
+                let (head, body) = loop {
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    request.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                    let length = head.lines().find_map(|line| line.strip_prefix("Content-Length: "));
+                    if body.len() >= length.unwrap().parse::<usize>().unwrap() {
+                        break (head.to_owned(), body.to_owned());
+                    }
+                };
+                let mut line = head.split(' ');
+                let (method, path) = (line.next().unwrap(), line.next().unwrap());
+                let (status, answer) = held.lock().unwrap().answer(method, path, &body);
+                let answer = format!("HTTP/1.0 {status} x\r\n\r\n{answer}");
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let log = AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
+        let docker = Docker { socket: dir.path().join("docker.sock"), settle: Duration::from_millis(1) };
+        let listener = UnixListener::bind(dir.path().join("deploy.sock")).unwrap();
+        tokio::spawn(deploy::serve::<()>(listener, caller, docker, log));
+        Self { dir, host }
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.dir.path().join("deploy.sock")
+    }
+
+    async fn ask(&self, request: Request) -> Reply {
+        deploy::ask(&self.socket(), &request).await.unwrap()
+    }
+
+    async fn apply(&self, app: App) -> Reply {
+        let (project, environment, name) = ("shop".into(), "prod".into(), "web".into());
+        self.ask(Request::Apply { project, environment, name, app }).await
+    }
+
+    async fn remove(&self) -> Reply {
+        let (project, environment, name) = ("shop".into(), "prod".into(), "web".into());
+        self.ask(Request::Remove { project, environment, name }).await
+    }
+
+    /// Sends a line as it is, and gives what comes back.
+    async fn send(&self, line: &[u8]) -> String {
+        let mut stream = UnixStream::connect(self.socket()).await.unwrap();
+        let _ = stream.write_all(line).await;
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer).await;
+        answer
+    }
+
+    fn audit(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("audit.jsonl")).unwrap_or_default()
+    }
+
+    fn containers(&self) -> Vec<(String, bool, String)> {
+        let host = self.host.lock().unwrap();
+        let one = |(name, one): (&String, &Value)| {
+            let image = one["Config"]["Image"].as_str().unwrap_or_default().to_owned();
+            (name.clone(), one["State"]["Running"] == true, image)
+        };
+        host.containers.iter().map(one).collect()
+    }
+}
+
+fn me() -> u32 {
+    nix::unistd::Uid::effective().as_raw()
+}
+
+fn app(image: &str) -> App {
+    let port = Port { host: 8080.try_into().unwrap(), container: 80.try_into().unwrap() };
+    App { image: image.into(), ports: vec![port], env: [("TOKEN".to_owned(), "hunter2".to_owned())].into() }
+}
+
+const NAME: &str = "porthmos-shop.prod.web";
+
+#[tokio::test]
+async fn an_app_is_created_replaced_and_removed_in_one_shape() {
+    let service = Service::start(me());
+    assert_eq!(service.apply(app("nginx:1")).await, Reply::Done(true));
+    assert_eq!(service.containers(), [(NAME.to_owned(), true, "nginx:1".to_owned())]);
+    let asked = service.host.lock().unwrap().created[0].clone();
+    assert_eq!(
+        asked,
+        json!({
+            "Image": "nginx:1", "Env": ["TOKEN=hunter2"], "ExposedPorts": { "80/tcp": {} },
+            "Labels": {
+                "porthmos.app": "shop/prod/web", "porthmos.spec": deploy::spec(&app("nginx:1")),
+                "porthmos.image": "nginx:1", "porthmos.digest": "sha256:2",
+            },
+            "HostConfig": {
+                "NetworkMode": "bridge", "PortBindings": { "80/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "8080" }] },
+                "SecurityOpt": ["no-new-privileges"], "PidsLimit": 512, "Memory": 536870912, "MemorySwap": 536870912,
+                "RestartPolicy": { "Name": "no" },
+            },
+        })
+    );
+    assert_eq!(service.host.lock().unwrap().containers[NAME]["HostConfig"]["RestartPolicy"]["Name"], "unless-stopped");
+
+    // The same again touches nothing.
+    let changes = service.host.lock().unwrap().asked.len();
+    assert_eq!(service.apply(app("nginx:1")).await, Reply::Done(true));
+    assert_eq!(service.host.lock().unwrap().asked.len(), changes);
+
+    assert_eq!(service.apply(app("nginx:2")).await, Reply::Done(true));
+    assert_eq!(service.containers(), [(NAME.to_owned(), true, "nginx:2".to_owned())]);
+    let Reply::Apps(apps) = service.ask(Request::Report {}).await else { panic!("no report") };
+    assert_eq!(
+        (apps[0].app.as_str(), apps[0].state.as_str(), apps[0].image.as_str()),
+        ("shop/prod/web", "running", "nginx:2")
+    );
+
+    assert_eq!(service.remove().await, Reply::Done(true));
+    assert_eq!(service.containers(), []);
+    assert_eq!(service.remove().await, Reply::Done(true), "gone already");
+    let audit = service.audit();
+    assert!(audit.contains("nginx:2") && audit.contains("TOKEN") && !audit.contains("hunter2"), "{audit}");
+}
+
+#[tokio::test]
+async fn what_cannot_be_started_leaves_the_old_one_running() {
+    let service = Service::start(me());
+    assert_eq!(service.apply(app("nginx:1")).await, Reply::Done(true));
+    for (image, code) in
+        [("missing:1", "deploy.pull_failed"), ("volume:1", "deploy.image_volumes"), ("exits:1", "deploy.start_failed")]
+    {
+        assert_eq!(service.apply(app(image)).await, Reply::Error(code.into()));
+        assert_eq!(service.containers(), [(NAME.to_owned(), true, "nginx:1".to_owned())], "{image}");
+    }
+    assert!(service.audit().contains("deploy.start_failed"));
+    // A first start that fails leaves nothing.
+    service.remove().await;
+    assert_eq!(service.apply(app("exits:1")).await, Reply::Error("deploy.start_failed".into()));
+    assert_eq!(service.containers(), []);
+}
+
+#[tokio::test]
+async fn a_change_that_was_cut_off_is_put_back() {
+    let service = Service::start(me());
+    assert_eq!(service.apply(app("nginx:1")).await, Reply::Done(true));
+    {
+        // As a stop between the start of the new one and its acceptance leaves it.
+        let mut host = service.host.lock().unwrap();
+        let old = host.containers.remove(NAME).unwrap();
+        let mut new = old.clone();
+        new["Config"]["Image"] = "half:1".into();
+        new["HostConfig"]["RestartPolicy"]["Name"] = "no".into();
+        host.containers.insert(format!("{NAME}.old"), old);
+        host.containers.insert(NAME.into(), new);
+    }
+    let docker = Docker { socket: service.dir.path().join("docker.sock"), settle: Duration::ZERO };
+    docker.recover_all().await.unwrap();
+    assert_eq!(service.containers(), [(NAME.to_owned(), true, "nginx:1".to_owned())]);
+}
+
+#[tokio::test]
+async fn a_container_made_by_hand_is_never_touched() {
+    let service = Service::start(me());
+    let hand = json!({
+        "Config": { "Labels": {}, "Image": "mine" }, "State": { "Running": true },
+        "HostConfig": { "RestartPolicy": { "Name": "no" } },
+    });
+    service.host.lock().unwrap().containers.insert(NAME.into(), hand);
+    assert_eq!(service.apply(app("nginx:1")).await, Reply::Error("deploy.name_taken".into()));
+    assert_eq!(service.remove().await, Reply::Error("deploy.name_taken".into()));
+    assert!(service.host.lock().unwrap().asked.is_empty());
+}
+
+#[tokio::test]
+async fn anything_but_an_app_description_is_refused_before_docker_is_asked() {
+    let service = Service::start(me());
+    let apply = |app: &str| {
+        format!(
+            "{{\"operation\":\"apply\",\"project\":\"shop\",\"environment\":\"prod\",\"name\":\"web\",\"app\":{app}}}\n"
+        )
+    };
+    for extra in [
+        "\"privileged\":true",
+        "\"Binds\":[\"/:/host\"]",
+        "\"mounts\":[]",
+        "\"network\":\"host\"",
+        "\"command\":[\"sh\"]",
+        "\"cap_add\":[\"SYS_ADMIN\"]",
+    ] {
+        let line = apply(&format!("{{\"image\":\"nginx\",{extra}}}"));
+        assert_eq!(service.send(line.as_bytes()).await, "{\"error\":\"deploy.bad_request\"}\n", "{extra}");
+    }
+    let port = apply("{\"image\":\"nginx\",\"ports\":[{\"host\":8080,\"container\":80,\"ip\":\"0.0.0.0\"}]}");
+    for line in [
+        port.as_bytes(),
+        b"{\"operation\":\"report\",\"all\":true}\n",
+        b"{\"operation\":\"exec\"}\n",
+        b"POST /containers/create HTTP/1.0\n",
+        &[&[b'x'; 70 * 1024][..], b"\n"].concat(),
+    ] {
+        let answer = service.send(line).await;
+        // A line past the limit may be cut off by the close before the answer is read.
+        assert!(answer.is_empty() && line.len() > 64 * 1024 || answer.contains("deploy.bad_request"), "{answer}");
+    }
+    for (app, code) in [
+        ("{\"image\":\"localhost:5000/a\"}", "deploy.image_refused"),
+        ("{\"image\":\"nginx\",\"ports\":[{\"host\":80,\"container\":80}]}", "deploy.port_refused"),
+        ("{\"image\":\"nginx\",\"env\":{\"A\":\"secret://a/b/c\"}}", "deploy.env_refused"),
+    ] {
+        assert_eq!(service.send(apply(app).as_bytes()).await, format!("{{\"error\":\"{code}\"}}\n"));
+    }
+    let name = apply("{\"image\":\"nginx\"}").replace("\"web\"", "\"../web\"");
+    assert_eq!(service.send(name.as_bytes()).await, "{\"error\":\"deploy.name_invalid\"}\n");
+    assert!(service.host.lock().unwrap().asked.is_empty());
+    assert!(service.audit().contains("deploy.bad_request"));
+}
+
+#[tokio::test]
+async fn another_user_is_not_heard() {
+    let service = Service::start(me() + 1);
+    assert_eq!(service.send(b"{\"operation\":\"report\"}\n").await, "");
+    assert!(service.audit().contains("deploy.caller_refused"));
+}

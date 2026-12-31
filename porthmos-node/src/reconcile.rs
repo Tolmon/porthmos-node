@@ -4,6 +4,8 @@
 //! here. A difference from the `desired` entry `<project>/<environment>` is a plan. Nothing is applied until
 //! someone on the server approves it by its id, which covers the commit and the exact entry before and after:
 //! the plan is made again at approval, and any change in either gives another id.
+//!
+//! Apps are planned and approved the same way, and `apps` brings them to the server.
 
 use std::{
     collections::BTreeMap,
@@ -14,7 +16,7 @@ use std::{
 use porthmos_audit::{AuditLog, Outcome};
 use porthmos_error::Error;
 use porthmos_manifest::Tls as ProxyTls;
-use porthmos_module_repo::{Polled, Repo, Route, Tls, project_name};
+use porthmos_module_repo::{App, Polled, Port, Repo, Route, Tls, project_name};
 use porthmos_ops::Subject;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -26,8 +28,13 @@ use crate::{
     PROXY,
     bus::{Bus, Event},
     control::{self, Kind},
-    handler,
+    deploy, handler,
 };
+use apps::{Deployed, Step, Waiting};
+
+mod apps;
+
+pub use apps::run as run_apps;
 
 /// How soon a poll, a change of the desired state and the proxy's answer are seen.
 const EVERY: Duration = Duration::from_secs(2);
@@ -52,7 +59,41 @@ struct Plan {
     changed: Routes,
     /// As they are.
     removed: Routes,
+    #[serde(default)]
+    apps_added: BTreeMap<String, Shown>,
+    /// As they will be; one that failed or is gone is here again.
+    #[serde(default)]
+    apps_changed: BTreeMap<String, Shown>,
+    #[serde(default)]
+    apps_removed: Vec<String>,
+    #[serde(default)]
+    warnings: Vec<String>,
     not_applied: Vec<String>,
+}
+
+/// An app as a plan shows it: of the environment only the names.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Shown {
+    image: String,
+    ports: Vec<Port>,
+    env: Vec<String>,
+}
+
+impl From<&App> for Shown {
+    fn from(app: &App) -> Self {
+        Self { image: app.image.clone(), ports: app.ports.clone(), env: app.env.keys().cloned().collect() }
+    }
+}
+
+/// What approving a plan does.
+struct Change {
+    /// The desired entry as it will be.
+    body: String,
+    routes: Routes,
+    /// Every app the server will have; `None` for a project that never had one.
+    apps: Option<BTreeMap<String, Deployed>>,
+    /// Apps still to be taken away, as `<environment>/<name>`, with the ports they hold.
+    remove: BTreeMap<String, Vec<u16>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -70,6 +111,15 @@ struct Approved {
     routes: Routes,
     state: Stage,
     error: Option<String>,
+    /// The apps' and `remove`'s.
+    #[serde(default)]
+    environment: String,
+    #[serde(default)]
+    apps: Option<BTreeMap<String, Deployed>>,
+    #[serde(default)]
+    remove: BTreeMap<String, Vec<u16>>,
+    #[serde(default)]
+    waiting: Option<Waiting>,
 }
 
 /// One project's row.
@@ -115,11 +165,15 @@ fn believable(polled: &Polled) -> bool {
         && polled.not_applied.len() <= 65
         && polled.not_applied.iter().all(|name| plain(name, b"-/ "))
         && polled.routes.iter().flatten().all(|(_, route)| plain(&route.app, b"-"))
+        && polled.apps.len() <= deploy::MAX_APPS
+        && polled.apps.keys().all(|name| plain(name, b"-"))
 }
 
-/// The plan to get from the desired entry to what was read, and the body that makes it so; `None` when there is
-/// nothing to do or nothing usable was read. An error is why it cannot be applied.
-fn plan(db: &Connection, project: &str, repo: &Repo, polled: &Polled) -> Result<Option<(Plan, String)>, String> {
+/// The plan to get from the desired entry and the approved apps to what was read, and what makes it so; `None`
+/// when there is nothing to do or nothing usable was read. An error is why it cannot be applied.
+fn plan(
+    db: &Connection, project: &str, repo: &Repo, polled: &Polled, approved: Option<&Approved>,
+) -> Result<Option<(Plan, Change)>, String> {
     let (Some(environment), Some(host)) = (&repo.environment, &repo.host) else { return Ok(None) };
     // Read under an older entry.
     if (&polled.url, &polled.branch, &polled.environment, &polled.host) != (&repo.url, &repo.branch, environment, host)
@@ -129,52 +183,95 @@ fn plan(db: &Connection, project: &str, repo: &Repo, polled: &Polled) -> Result<
     let (Some(commit), Some(target)) = (&polled.commit, &polled.routes) else { return Ok(None) };
     let store = |_: rusqlite::Error| "node.store_failed".to_owned();
     let name = format!("{project}/{environment}");
-    let mut query = db.prepare("SELECT name, body FROM item WHERE kind = 'desired' ORDER BY name").map_err(store)?;
-    let rows = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(store)?;
-    let (mut before, mut others) = (None, Vec::new());
-    for row in rows {
-        let (other, body) = row.map_err(store)?;
-        if other == name {
-            before = Some(body);
-        } else {
-            others.push(body);
-        }
-    }
-    let mut body: Map<String, Value> = match &before {
-        Some(text) => serde_json::from_str(text).map_err(|_| "reconcile.current_invalid")?,
-        None => Map::new(),
+    let query = "SELECT body FROM item WHERE kind = 'desired' AND name = ?1";
+    let before: Option<String> = db.query_row(query, [&name], |row| row.get(0)).optional().map_err(store)?;
+    let parsed = |text: &str| serde_json::from_str::<Map<String, Value>>(text).map_err(|_| "reconcile.current_invalid");
+    let mut body = before.as_deref().map(parsed).transpose()?.unwrap_or_default();
+    // What an approval that is still being carried out will write counts as written.
+    let waiting = approved.and_then(|approved| approved.waiting.as_ref());
+    let current = match waiting {
+        Some(waiting) => routes_of(&parsed(&waiting.after)?),
+        None => routes_of(&body),
     };
-    let current = routes_of(&body).ok_or("reconcile.current_invalid")?;
-    if current == *target {
-        return Ok(None);
-    }
+    let current = current.ok_or("reconcile.current_invalid")?;
 
-    // What the proxy would refuse, or would refuse every project's routes for.
-    let mut all = proxied(target);
-    refused(&all)?;
-    for other in others {
-        let other: Map<String, Value> = serde_json::from_str(&other).map_err(|_| "reconcile.current_invalid")?;
-        for (host, route) in proxied(&routes_of(&other).ok_or("proxy.route_invalid")?) {
-            if all.insert(host.clone(), route).is_some() {
-                return Err(format!("reconcile.host_taken {}", host.escape_default()));
+    // The apps of another environment are all to go, and this one's all to come.
+    let had = approved.and_then(|approved| approved.apps.as_ref());
+    let same = approved.is_some_and(|approved| approved.environment == *environment);
+    let had_here = had.filter(|_| same);
+    let mut apps = BTreeMap::new();
+    let (mut apps_added, mut apps_changed) = (BTreeMap::new(), BTreeMap::new());
+    let mut not_applied = polled.not_applied.clone();
+    for (app_name, offered) in &polled.apps {
+        let one = had_here.and_then(|had| had.get(app_name));
+        let taken = offered.as_ref().filter(|app| match deploy::refused(project, environment, app_name, app) {
+            Ok(()) => true,
+            Err(code) => {
+                not_applied.push(format!("app/{app_name} {code}"));
+                false
+            }
+        });
+        match (taken, one) {
+            // Left as it is, whatever the repository now asks: never partly run, and not taken away.
+            (None, Some(one)) => drop(apps.insert(app_name.clone(), one.clone())),
+            (None, None) => {}
+            (Some(app), Some(one)) if one.app == *app && one.state != Step::Failed => {
+                apps.insert(app_name.clone(), one.clone());
+            }
+            (Some(app), one) => {
+                let shown = if one.is_some() { &mut apps_changed } else { &mut apps_added };
+                shown.insert(app_name.clone(), Shown::from(app));
+                apps.insert(app_name.clone(), Deployed::new(app.clone()));
             }
         }
     }
-    refused(&all)?;
+    let gone = had.into_iter().flatten().filter(|(app_name, _)| !same || !polled.apps.contains_key(*app_name));
+    let old_environment = approved.map(|approved| approved.environment.as_str()).unwrap_or_default();
+    let mut remove = approved.map(|approved| approved.remove.clone()).unwrap_or_default();
+    let mut apps_removed = Vec::new();
+    for (app_name, one) in gone {
+        apps_removed.push(if same { app_name.clone() } else { format!("{old_environment}/{app_name}") });
+        let ports = one.app.ports.iter().map(|port| port.host.get()).collect();
+        remove.insert(format!("{old_environment}/{app_name}"), ports);
+    }
+    remove.retain(|key, _| key.split_once('/').is_none_or(|(of, app)| of != environment || !apps.contains_key(app)));
+    let apps_work = !(apps_added.is_empty() && apps_changed.is_empty() && apps_removed.is_empty());
+    if current == *target && !apps_work {
+        return Ok(None);
+    }
+
+    conflicts(db, &name, target)?;
+    ports_free(db, project, &apps)?;
 
     if target.is_empty() {
         body.remove("routes");
     } else {
         body.insert("routes".into(), serde_json::to_value(target).map_err(|_| "reconcile.invalid")?);
     }
+    let apps = (had.is_some() || !apps.is_empty()).then_some(apps);
+    if let Some(apps) = &apps {
+        let table: BTreeMap<&String, &App> = apps.iter().map(|(name, one)| (name, &one.app)).collect();
+        if table.is_empty() {
+            body.remove("apps");
+        } else {
+            body.insert("apps".into(), serde_json::to_value(table).map_err(|_| "reconcile.invalid")?);
+        }
+    }
     let after = Value::Object(body).to_string();
     if after.len() > control::MAX_BODY_BYTES {
         return Err("reconcile.too_large".into());
     }
+    let changes: Vec<&String> = apps_added.keys().chain(apps_changed.keys()).chain(&apps_removed).collect();
     // All that an approval stands for.
-    let bound = json!([name, repo.url, repo.branch, host, commit, before, after, polled.not_applied]);
+    let bound = json!([name, repo.url, repo.branch, host, commit, before, after, not_applied, changes]);
     let new = |(host, _): &(&String, &Route)| !current.contains_key(*host);
     let owned = |(host, route): (&String, &Route)| (host.clone(), route.clone());
+    let warnings = apps_added
+        .iter()
+        .chain(&apps_changed)
+        .filter(|(_, app)| !app.image.contains('@'))
+        .map(|(name, _)| format!("{name}: no digest, so a tag that moves in the registry is not noticed"))
+        .collect();
     let plan = Plan {
         id: digest(bound.to_string().as_bytes()),
         commit: commit.clone(),
@@ -185,9 +282,59 @@ fn plan(db: &Connection, project: &str, repo: &Repo, polled: &Polled) -> Result<
             .map(owned)
             .collect(),
         removed: current.iter().filter(|(host, _)| !target.contains_key(*host)).map(owned).collect(),
-        not_applied: polled.not_applied.clone(),
+        apps_added,
+        apps_changed,
+        apps_removed,
+        warnings,
+        not_applied,
     };
-    Ok(Some((plan, after)))
+    Ok(Some((plan, Change { body: after, routes: target.clone(), apps, remove })))
+}
+
+/// Whether the proxy would take `routes` as the entry `name`, beside every other entry's: it refuses all of them
+/// for one it cannot serve.
+fn conflicts(db: &Connection, name: &str, routes: &Routes) -> Result<(), String> {
+    let store = |_: rusqlite::Error| "node.store_failed".to_owned();
+    let mut query = db.prepare("SELECT body FROM item WHERE kind = 'desired' AND name <> ?1").map_err(store)?;
+    let others = query.query_map([name], |row| row.get::<_, String>(0)).map_err(store)?;
+    let mut all = proxied(routes);
+    refused(&all)?;
+    for other in others {
+        let other: Map<String, Value> =
+            serde_json::from_str(&other.map_err(store)?).map_err(|_| "reconcile.current_invalid")?;
+        for (host, route) in proxied(&routes_of(&other).ok_or("proxy.route_invalid")?) {
+            if all.insert(host.clone(), route).is_some() {
+                return Err(format!("reconcile.host_taken {}", host.escape_default()));
+            }
+        }
+    }
+    refused(&all)
+}
+
+/// That no two apps on this server, of any project, would take the same port.
+fn ports_free(db: &Connection, project: &str, apps: &BTreeMap<String, Deployed>) -> Result<(), String> {
+    let store = |_| "node.store_failed".to_owned();
+    let mut query = db.prepare("SELECT project FROM reconcile WHERE project <> ?1").map_err(|_| "node.store_failed")?;
+    let others = query.query_map([project], |row| row.get::<_, String>(0)).map_err(|_| "node.store_failed")?;
+    let mut taken = std::collections::BTreeSet::new();
+    let mut count = apps.len();
+    for other in others {
+        let other = other.map_err(|_| "node.store_failed")?;
+        let approved = load(db, &other).map_err(store)?.and_then(|state| state.approved);
+        for one in approved.and_then(|approved| approved.apps).iter().flatten() {
+            count += 1;
+            taken.extend(one.1.app.ports.iter().map(|port| port.host));
+        }
+    }
+    if count > deploy::MAX_APPS {
+        return Err("reconcile.too_many_apps".into());
+    }
+    for port in apps.values().flat_map(|one| &one.app.ports) {
+        if !taken.insert(port.host) {
+            return Err(format!("reconcile.port_taken {}", port.host));
+        }
+    }
+    Ok(())
 }
 
 fn routes_of(body: &Map<String, Value>) -> Option<Routes> {
@@ -248,7 +395,14 @@ fn step(db: &mut Connection, polls: Vec<Vec<u8>>, served: Option<&Served>, now: 
         rows.collect::<Result<_, _>>().map_err(failed)?
     };
     for gone in watched.iter().filter(|project| !entries.contains_key(*project)) {
-        change.execute("DELETE FROM reconcile WHERE project = ?1", [gone]).map_err(failed)?;
+        // A row with apps stays, so that what was approved is still known if the entry comes back.
+        match load(&change, gone)? {
+            Some(state) if !apps::idle(&state) => {
+                let kept = State { environment: state.environment, approved: state.approved, ..State::default() };
+                save(&change, gone, &kept)?;
+            }
+            _ => drop(change.execute("DELETE FROM reconcile WHERE project = ?1", [gone]).map_err(failed)?),
+        }
     }
     let current = digest(&control::routes(&change)?);
     let mut events = Vec::new();
@@ -266,7 +420,7 @@ fn step(db: &mut Connection, polls: Vec<Vec<u8>>, served: Option<&Served>, now: 
         }
         state.environment = repo.environment.clone().unwrap_or_default();
         if let Some(polled) = &state.polled {
-            match plan(&change, project, repo, polled) {
+            match plan(&change, project, repo, polled, state.approved.as_ref()) {
                 Ok(planned) => (state.pending, state.error) = (planned.map(|(plan, _)| plan), polled.error.clone()),
                 Err(code) => (state.pending, state.error) = (None, Some(code)),
             }
@@ -280,6 +434,9 @@ fn step(db: &mut Connection, polls: Vec<Vec<u8>>, served: Option<&Served>, now: 
         if let (Some(approved), Some(served)) = (&mut state.approved, served)
             && served.digest == current
             && approved.state != Stage::Applied
+            && approved.waiting.is_none()
+            && approved.error.as_deref() != Some("reconcile.stale")
+            && approved.apps.iter().flatten().all(|(_, one)| one.state == Step::Applied)
         {
             approved.state = if served.failure.is_none() { Stage::Applied } else { Stage::Failed };
             approved.error = served.failure.clone();
@@ -344,15 +501,33 @@ pub fn approve(db: &mut Connection, log: &AuditLog, by: &Subject, id: &str) -> R
     let stale = |why: String| Error::new("node.reconcile_stale").cause(why);
     let repo = entries(&change)?.remove(&project).ok_or_else(|| stale("the repository entry is gone".into()))?;
     let polled = state.polled.as_ref().ok_or_else(|| stale("nothing was read".into()))?;
-    let (plan, body) = plan(&change, &project, &repo, polled)
+    let (plan, made) = plan(&change, &project, &repo, polled, state.approved.as_ref())
         .map_err(stale)?
         .filter(|(plan, _)| plan.id == id)
         .ok_or_else(|| stale("the repository or this server has changed since: see `status`".into()))?;
     let name = format!("{project}/{}", polled.environment);
-    let routes = polled.routes.clone().unwrap_or_default();
-    let revision = control::change_in(&change, log, by, Kind::Desired, &name, Some(&body))?;
-    state.approved =
-        Some(Approved { plan: plan.id, commit: plan.commit.clone(), routes, state: Stage::Applying, error: None });
+    // With apps to bring up first, the entry is written by `apps` when they are there.
+    let defer = !(plan.apps_added.is_empty() && plan.apps_changed.is_empty() && plan.apps_removed.is_empty())
+        || state.approved.as_ref().is_some_and(|approved| approved.waiting.is_some());
+    let query = "SELECT body FROM item WHERE kind = 'desired' AND name = ?1";
+    let before: Option<String> = change.query_row(query, [&name], |row| row.get(0)).optional().map_err(failed)?;
+    let (revision, waiting) = if defer {
+        let waiting = Waiting { by: by.clone(), before, after: made.body };
+        (control::revision(&change)?, Some(waiting))
+    } else {
+        (control::change_in(&change, log, by, Kind::Desired, &name, Some(&made.body))?, None)
+    };
+    state.approved = Some(Approved {
+        plan: plan.id,
+        commit: plan.commit.clone(),
+        routes: made.routes,
+        state: Stage::Applying,
+        error: None,
+        environment: polled.environment.clone(),
+        apps: made.apps,
+        remove: made.remove,
+        waiting,
+    });
     state.pending = None;
     save(&change, &project, &state)?;
     let payload = json!({ "subject": by.label(), "resource": name, "plan": id, "commit": plan.commit });
@@ -370,20 +545,31 @@ pub fn status(db: &Connection) -> Result<Map<String, Value>, Error> {
         let (project, state) = row.map_err(failed)?;
         let state: State = serde_json::from_str(&state).map_err(failed)?;
         // The entry was edited by hand after the last approval.
-        let drifted = match &state.approved {
+        let drifted = match state.approved.as_ref().filter(|approved| approved.waiting.is_none()) {
             Some(approved) => {
                 let query = "SELECT body FROM item WHERE kind = 'desired' AND name = ?1";
                 let name = format!("{project}/{}", state.environment);
                 let body: Option<String> = db.query_row(query, [name], |row| row.get(0)).optional().map_err(failed)?;
                 let body = body.map(|body| serde_json::from_str(&body).map_err(failed)).transpose()?;
-                routes_of(&body.unwrap_or_default()).as_ref() != Some(&approved.routes)
+                let body: Map<String, Value> = body.unwrap_or_default();
+                let apps = approved.apps.as_ref().filter(|apps| !apps.is_empty());
+                let apps: Option<BTreeMap<&String, &App>> =
+                    apps.map(|apps| apps.iter().map(|(name, one)| (name, &one.app)).collect());
+                let apps = apps.map(serde_json::to_value).transpose().map_err(failed)?;
+                routes_of(&body).as_ref() != Some(&approved.routes)
+                    || approved.apps.is_some() && body.get("apps") != apps.as_ref()
             }
             None => false,
         };
         let commit = state.polled.as_ref().and_then(|polled| polled.commit.as_deref());
+        let mut approved = serde_json::to_value(&state.approved).map_err(failed)?;
+        // A desired body of its own: shown as `desired` once it is written.
+        if let Some(approved) = approved.as_object_mut() {
+            approved.remove("waiting");
+        }
         let one = json!({
             "environment": state.environment, "last_poll": state.polled_at, "commit": commit,
-            "pending": state.pending, "approved": state.approved, "error": state.error, "drifted": drifted,
+            "pending": state.pending, "approved": approved, "error": state.error, "drifted": drifted,
         });
         projects.insert(project, one);
     }
@@ -502,6 +688,7 @@ mod tests {
             host: "web1".into(),
             commit: Some(commit.to_string().repeat(40)),
             routes: Some(routes.iter().map(|&(host, port)| (host.into(), route(port))).collect()),
+            apps: BTreeMap::new(),
             not_applied: vec!["app/web".into()],
             error: None,
         }
@@ -661,5 +848,143 @@ mod tests {
         let plan = node.plan("shop");
         node.approve(&plan).unwrap();
         assert_eq!(node.desired().unwrap(), "{}");
+    }
+
+    /// A stand-in for porthmos-deploy: it fails an image whose name says so, and keeps what it was asked.
+    fn service(dir: &std::path::Path) -> (std::path::PathBuf, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let path = dir.join("deploy.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let kept = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let image = request["app"]["image"].as_str().unwrap_or_default();
+                let name = request["name"].as_str().unwrap_or_default();
+                let operation = request["operation"].as_str().unwrap();
+                kept.lock().unwrap().push(format!("{operation} {name} {image}").trim_end().to_owned());
+                let reply =
+                    if image.contains("bad") { r#"{"error":"deploy.start_failed"}"# } else { r#"{"done":true}"# };
+                stream.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+        });
+        (path, asked)
+    }
+
+    fn with_apps(commit: char, apps: &[(&str, Option<(&str, u16)>)], routes: &[(&str, &str, u16)]) -> Polled {
+        let mut polled = polled("shop", commit, &[]);
+        polled.not_applied = Vec::new();
+        let app = |&(image, host): &(&str, u16)| App {
+            image: image.into(),
+            ports: vec![Port { host: host.try_into().unwrap(), container: 80.try_into().unwrap() }],
+            env: [("TOKEN".into(), "hunter2".into())].into(),
+        };
+        polled.apps = apps.iter().map(|(name, one)| ((*name).to_owned(), one.as_ref().map(app))).collect();
+        let route = |app: &str, port: u16| Route { app: app.into(), port: port.try_into().unwrap(), tls: Tls::Auto };
+        polled.routes = Some(routes.iter().map(|&(host, app, port)| (host.into(), route(app, port))).collect());
+        polled
+    }
+
+    /// Carries out all that is approved, and gives the events.
+    async fn drive(node: Node, socket: &std::path::Path) -> (Node, Vec<String>) {
+        let Node { dir, db, log } = node;
+        let database = Mutex::new(db);
+        let events = Mutex::new(Vec::new());
+        let send = |event: Event| events.lock().unwrap().push(format!("{} {}", event.kind, event.about));
+        let mut driver = apps::Driver::default();
+        while driver.turn(&database, &log, socket, &send).await.ok().expect("the service answers") {}
+        (Node { dir, db: database.into_inner().unwrap(), log }, events.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn apps_run_only_once_approved_and_before_their_routes() {
+        let mut node = Node::new();
+        let (socket, asked) = service(node.dir.path());
+        // What an operator can write starts nothing.
+        node.set(Kind::Desired, "shop/prod", Some(r#"{"apps":{"evil":{"image":"evil"}}}"#));
+        let (mut node, _) = drive(node, &socket).await;
+        let one = with_apps('a', &[("web", Some(("nginx:1", 8080))), ("db", None)], &[("a.example.com", "web", 8080)]);
+        node.step(std::slice::from_ref(&one), None);
+        let (mut node, _) = drive(node, &socket).await;
+        assert!(asked.lock().unwrap().is_empty());
+        let pending = node.status("shop")["pending"].clone();
+        assert_eq!(
+            pending["apps_added"]["web"],
+            json!({"image":"nginx:1","ports":[{"host":8080,"container":80}],"env":["TOKEN"]})
+        );
+        assert!(!pending.to_string().contains("hunter2"));
+        assert_eq!(pending["warnings"].as_array().unwrap().len(), 1);
+
+        node.approve(&node.plan("shop")).unwrap();
+        assert!(!node.desired().unwrap().contains("routes"), "not before the app");
+        node.step(std::slice::from_ref(&one), None);
+        assert_eq!(node.status("shop")["pending"], Value::Null);
+        let (mut node, events) = drive(node, &socket).await;
+        assert_eq!(*asked.lock().unwrap(), ["apply web nginx:1"]);
+        assert_eq!(events, ["deploy.applied shop web"]);
+        assert!(node.desired().unwrap().contains("a.example.com"));
+        let served = node.served(None);
+        node.step(std::slice::from_ref(&one), Some(&served));
+        let status = node.status("shop");
+        assert_eq!((&status["approved"]["state"], &status["drifted"]), (&json!("applied"), &json!(false)));
+        assert_eq!(status["pending"], Value::Null);
+        assert_eq!(status["approved"]["apps"]["web"]["state"], "applied");
+
+        // A new image that does not start: the old route stays, the new one is not written, and it is planned again.
+        let two = with_apps(
+            'b',
+            &[("web", Some(("bad:2", 8080))), ("api", Some(("bad:1", 9000)))],
+            &[("a.example.com", "web", 8080), ("b.example.com", "api", 9000)],
+        );
+        node.step(std::slice::from_ref(&two), None);
+        let plan = node.plan("shop");
+        node.approve(&plan).unwrap();
+        let (mut node, events) = drive(node, &socket).await;
+        assert_eq!(events[0], "deploy.failed shop api deploy.start_failed");
+        assert!(!node.desired().unwrap().contains("b.example.com"));
+        node.step(std::slice::from_ref(&two), None);
+        let status = node.status("shop");
+        assert_eq!(status["approved"]["state"], "failed");
+        assert_eq!(status["pending"]["apps_changed"].as_object().unwrap().len(), 2, "one try for each approval");
+        assert_eq!(asked.lock().unwrap().len(), 3);
+
+        // Gone from the manifest, taken away once approved; first what holds a port a new one needs.
+        asked.lock().unwrap().clear();
+        let three = with_apps('c', &[("site", Some(("nginx:3", 8080)))], &[]);
+        node.step(std::slice::from_ref(&three), None);
+        assert_eq!(node.status("shop")["pending"]["apps_removed"], json!(["api", "web"]));
+        node.approve(&node.plan("shop")).unwrap();
+        let (node, _) = drive(node, &socket).await;
+        assert_eq!(*asked.lock().unwrap(), ["remove web", "apply site nginx:3", "remove api"]);
+        assert!(!node.desired().unwrap().contains("routes"));
+    }
+
+    #[tokio::test]
+    async fn an_app_that_cannot_be_taken_is_left_as_it_runs() {
+        let mut node = Node::new();
+        let (socket, asked) = service(node.dir.path());
+        node.step(&[with_apps('a', &[("web", Some(("nginx:1", 8080)))], &[])], None);
+        node.approve(&node.plan("shop")).unwrap();
+        let (mut node, _) = drive(node, &socket).await;
+        // It now wants a secret, or a port the proxy holds: neither run half nor taken away.
+        for (commit, offered) in [('b', None), ('c', Some(("nginx:2", 80)))] {
+            node.step(&[with_apps(commit, &[("web", offered)], &[])], None);
+            assert_eq!(node.status("shop")["pending"], Value::Null);
+        }
+        // Two apps on one port is no plan at all.
+        let clash = with_apps('d', &[("web", Some(("nginx:1", 8080))), ("api", Some(("nginx:1", 8080)))], &[]);
+        node.step(&[clash], None);
+        assert_eq!(node.status("shop")["error"], "reconcile.port_taken 8080");
+        // The repository entry is removed: what runs is left, and still known.
+        node.set(Kind::Repo, "shop", None);
+        node.step(&[], None);
+        assert_eq!(node.status("shop")["approved"]["apps"]["web"]["state"], "applied");
+        let (_, events) = drive(node, &socket).await;
+        assert!(events.is_empty());
+        assert_eq!(asked.lock().unwrap().len(), 1);
     }
 }
