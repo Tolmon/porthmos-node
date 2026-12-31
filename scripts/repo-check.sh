@@ -206,7 +206,8 @@ if grep -raFf "$tmp/needles" "$tmp/journal" "$tmp/events" "$tmp/status" "$tmp/ss
     fail "a key was written down"
 fi
 grep -q 'porthmos-module-repo' /var/lib/porthmos-node/audit.jsonl || fail "the reads are not audited"
-grep node.secret_read /var/lib/porthmos-node/audit.jsonl | grep -m1 repo
+# Read to the end: `grep -m1` would break the pipe, which `pipefail` takes for a failure.
+grep node.secret_read /var/lib/porthmos-node/audit.jsonl | grep repo | sed -n 1p
 systemctl show -p User -p MemoryPeak "$unit"
 
 echo "== an entry taken away takes its checkout"
