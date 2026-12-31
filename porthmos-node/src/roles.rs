@@ -11,7 +11,7 @@ use std::{
 use nix::unistd::{Group, User, getgrouplist};
 use porthmos_audit::AuditLog;
 use porthmos_error::Error;
-use tokio::{sync::Semaphore, time::Instant};
+use tokio::{sync::Semaphore, task::spawn_blocking, time::Instant};
 
 use crate::{refusals::Refusals, secrets::Secrets};
 
@@ -86,6 +86,10 @@ const WINDOW: Duration = Duration::from_secs(60 * 60);
 /// The most log searches of one user in `WINDOW`, a page each, counted apart from writes: every one is audited.
 pub const MAX_SEARCHES: usize = 300;
 
+/// Account lookups running at once. One that hangs keeps its thread after its connection has gone, so they are
+/// counted apart from connections, well within the unit's `TasksMax`.
+const MAX_LOOKUPS: usize = 4;
+
 type Taken = HashMap<u32, VecDeque<Instant>>;
 
 /// Takes one of the `most` that `uid` has in `WINDOW`.
@@ -114,13 +118,15 @@ pub struct Gate {
     searches: Arc<Mutex<Taken>>,
     /// One search at a time, for all: the module works on one.
     pub(crate) searching: Arc<Semaphore>,
+    lookups: Arc<Semaphore>,
     secrets: Option<Arc<Secrets>>,
 }
 
 impl Gate {
     pub fn new(log: AuditLog, groups: Groups) -> Self {
         let (writes, searches, searching) = (Arc::default(), Arc::default(), Arc::new(Semaphore::new(1)));
-        Self { groups, refusals: Refusals::new(log.clone()), log, writes, searches, searching, secrets: None }
+        let lookups = Arc::new(Semaphore::new(MAX_LOOKUPS));
+        Self { groups, refusals: Refusals::new(log.clone()), log, writes, searches, searching, lookups, secrets: None }
     }
 
     /// Lets owners change `secrets`, which must hold the database the socket is served from.
@@ -132,8 +138,22 @@ impl Gate {
         self.secrets.as_deref()
     }
 
-    pub(crate) fn role(&self, user: &User) -> Result<Option<Role>, Error> {
-        self.groups.role(user)
+    pub(crate) async fn role(&self, user: User) -> Result<Option<Role>, Error> {
+        let groups = self.groups.clone();
+        self.look_up(move || groups.role(&user)).await?
+    }
+
+    /// Runs an account lookup, which can wait on the network, off the runtime's thread. Only for reads: a
+    /// connection that times out stops waiting while the work goes on.
+    pub(crate) async fn look_up<T: Send + 'static>(
+        &self, work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, Error> {
+        let slot = self.lookups.clone().acquire_owned().await.expect("the semaphore is never closed");
+        let done = spawn_blocking(move || {
+            let _slot = slot;
+            work()
+        });
+        done.await.map_err(|error| Error::new("node.role_unknown").cause(error))
     }
 
     /// Takes one of `uid`'s writes, or refuses when the last hour used them all.
@@ -144,5 +164,32 @@ impl Gate {
     /// As `take_write`, for a log search.
     pub(crate) fn take_search(&self, uid: u32) -> Result<(), Error> {
         take(&self.searches, uid, MAX_SEARCHES, "node.search_limit")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use tokio::time::timeout;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn hung_lookups_hold_their_places_and_not_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
+        let gate = Gate::new(log, Groups::default());
+        let wait = Duration::from_millis(50);
+        let mut hung = Vec::new();
+        for _ in 0..MAX_LOOKUPS {
+            let (release, held) = mpsc::channel::<()>();
+            // The caller gives up, as a connection does at its limit; the lookup goes on.
+            assert!(timeout(wait, gate.look_up(move || held.recv())).await.is_err());
+            hung.push(release);
+        }
+        assert!(timeout(wait, gate.look_up(|| ())).await.is_err());
+        drop(hung);
+        gate.look_up(|| ()).await.unwrap();
     }
 }
