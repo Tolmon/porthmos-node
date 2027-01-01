@@ -51,8 +51,14 @@ fn reading_the_host_changes_only_what_it_says() {
         let others: Vec<&str> = not_in.lines().collect();
         of.lines().filter(|line| !line.starts_with('#') && !others.contains(line)).map(String::from).collect::<Vec<_>>()
     };
-    assert_eq!(only(&own, &host), ["PrivateNetwork=yes", "ProtectHome=yes", "ProtectHostname=yes", "ProtectProc=invisible", "ProcSubset=pid"]);
-    assert_eq!(only(&host, &own), ["ProtectHome=read-only", "ProtectHostname=no", "ProtectProc=default", "ProcSubset=all"]);
+    assert_eq!(
+        only(&own, &host),
+        ["PrivateNetwork=yes", "ProtectHome=yes", "ProtectHostname=yes", "ProtectProc=invisible", "ProcSubset=pid"]
+    );
+    assert_eq!(
+        only(&host, &own),
+        ["ProtectHome=read-only", "ProtectHostname=no", "ProtectProc=default", "ProcSubset=all"]
+    );
 }
 
 #[test]
