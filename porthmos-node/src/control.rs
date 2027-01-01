@@ -128,6 +128,11 @@ pub(crate) fn change_in(
         return Err(Role::Owner.missing());
     }
     let body = body.map(object).transpose()?;
+    if kind == Kind::Desired
+        && let Some(body) = &body
+    {
+        whole_env(body)?;
+    }
     if kind == Kind::Channel
         && let Some(body) = &body
     {
@@ -208,6 +213,24 @@ pub(crate) fn env_names(app: Option<&mut Value>) {
     let Some(env) = app.and_then(|app| app.get_mut("env")) else { return };
     let names = env.as_object().map(|env| env.keys().cloned().collect::<Vec<_>>());
     *env = json!(names);
+}
+
+/// `env_names` for every app of a desired body: what anyone who reads one is shown.
+fn redacted(body: &mut Value) {
+    let apps = body.get_mut("apps").and_then(Value::as_object_mut);
+    apps.into_iter().flat_map(|apps| apps.values_mut()).for_each(|app| env_names(Some(app)));
+}
+
+/// Refuses a body whose environment is not a map, such as one that was read with its values left out: writing it
+/// back would lose them.
+fn whole_env(body: &str) -> Result<(), Error> {
+    let body: Value = serde_json::from_str(body).map_err(failed)?;
+    let apps = body.get("apps").and_then(Value::as_object);
+    let mut envs = apps.into_iter().flat_map(|apps| apps.values()).filter_map(|app| app.get("env"));
+    if envs.any(|env| !env.is_object()) {
+        return Err(invalid("an app's env maps names to values; the names that reading shows cannot be written"));
+    }
+    Ok(())
 }
 
 /// The `routes` of a stored body, as `routes` below hands them to the proxy module.
@@ -301,8 +324,7 @@ pub fn status(db: &mut Connection) -> Result<Value, Error> {
         let body: String = row.get(2).map_err(failed)?;
         let mut body: Value = serde_json::from_str(&body).map_err(failed)?;
         if kind == "desired" {
-            let apps = body.get_mut("apps").and_then(Value::as_object_mut);
-            apps.into_iter().flat_map(|apps| apps.values_mut()).for_each(|app| env_names(Some(app)));
+            redacted(&mut body);
         }
         let item = json!({ "revision": row.get::<_, i64>(3).map_err(failed)?, "body": body });
         let list = match kind.as_str() {
@@ -374,11 +396,15 @@ pub fn page(
             _ => ItemKind::Desired,
         };
         let body: String = row.get(2).map_err(failed)?;
+        let mut body: Value = serde_json::from_str(&body).map_err(failed)?;
+        if kind == ItemKind::Desired {
+            redacted(&mut body);
+        }
         let item = Item {
             kind,
             name: row.get(1).map_err(failed)?,
             revision: row.get::<_, i64>(3).map_err(failed)? as u64,
-            body: serde_json::from_str(&body).map_err(failed)?,
+            body: serde_json::from_value(body).map_err(failed)?,
         };
         used += serde_json::to_vec(&item).map_err(failed)?.len() + 1;
         if items.len() == MAX_PER_PAGE || (used > budget && !items.is_empty()) {
@@ -524,6 +550,29 @@ mod tests {
             set("1", None).unwrap();
             set("one more", Some("{}")).unwrap();
         }
+    }
+
+    #[test]
+    fn a_read_shows_env_names_only_and_cannot_be_written_back() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let mut db = store::open(&dir.path().join("node.db"), store::MIGRATIONS).unwrap();
+        let log = AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
+        let by = Subject::new(SubjectKind::System, "test");
+        let whole = r#"{"apps":{"web":{"env":{"TOKEN":"plain-value"},"image":"nginx"}}}"#;
+        change(&mut db, &log, &by, Kind::Desired, "shop/prod", Some(whole)).unwrap();
+
+        let (_, items, _) = page(&mut db, None, 1 << 20).unwrap();
+        assert_eq!(items[0].body["apps"]["web"]["env"], json!(["TOKEN"]));
+        assert_eq!(items[0].body["apps"]["web"]["image"], "nginx");
+
+        let read = serde_json::to_string(&items[0].body).unwrap();
+        for lossy in [&read, r#"{"apps":{"web":{"env":null}}}"#] {
+            let refused = change(&mut db, &log, &by, Kind::Desired, "shop/prod", Some(lossy));
+            assert_eq!(refused.unwrap_err().code, "node.control_invalid");
+        }
+        let kept: String = db.query_row("SELECT body FROM item", [], |row| row.get(0)).unwrap();
+        assert!(kept.contains("plain-value"));
     }
 
     #[test]
