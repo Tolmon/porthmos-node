@@ -11,13 +11,13 @@ publish = false
 repository = "https://github.com/Tolmon/porthmos-node"
 
 [workspace.dependencies]
-porthmos-api = { git = "https://github.com/Tolmon/porthmos-common", rev = "881fb2bf4e10b0673e3dc7c25a923ca8afbd605e" }
-porthmos-manifest = { git = "https://github.com/Tolmon/porthmos-common", rev = "881fb2bf4e10b0673e3dc7c25a923ca8afbd605e" }
-porthmos-error = { git = "https://github.com/Tolmon/porthmos-common", rev = "881fb2bf4e10b0673e3dc7c25a923ca8afbd605e", features = ["audit"] }
-porthmos-audit = { git = "https://github.com/Tolmon/porthmos-common", rev = "881fb2bf4e10b0673e3dc7c25a923ca8afbd605e" }
-porthmos-ops = { git = "https://github.com/Tolmon/porthmos-common", rev = "881fb2bf4e10b0673e3dc7c25a923ca8afbd605e" }
-porthmos-log = { git = "https://github.com/Tolmon/porthmos-common", rev = "881fb2bf4e10b0673e3dc7c25a923ca8afbd605e" }
-porthmos-redact = { git = "https://github.com/Tolmon/porthmos-common", rev = "881fb2bf4e10b0673e3dc7c25a923ca8afbd605e" }
+porthmos-api = { git = "https://github.com/Tolmon/porthmos-common", rev = "af435d299d98166bfbdfc4ad8340264b60d4cf19" }
+porthmos-manifest = { git = "https://github.com/Tolmon/porthmos-common", rev = "af435d299d98166bfbdfc4ad8340264b60d4cf19" }
+porthmos-error = { git = "https://github.com/Tolmon/porthmos-common", rev = "af435d299d98166bfbdfc4ad8340264b60d4cf19", features = ["audit"] }
+porthmos-audit = { git = "https://github.com/Tolmon/porthmos-common", rev = "af435d299d98166bfbdfc4ad8340264b60d4cf19" }
+porthmos-ops = { git = "https://github.com/Tolmon/porthmos-common", rev = "af435d299d98166bfbdfc4ad8340264b60d4cf19" }
+porthmos-log = { git = "https://github.com/Tolmon/porthmos-common", rev = "af435d299d98166bfbdfc4ad8340264b60d4cf19" }
+porthmos-redact = { git = "https://github.com/Tolmon/porthmos-common", rev = "af435d299d98166bfbdfc4ad8340264b60d4cf19" }
 porthmos-monitor = { git = "https://github.com/Tolmon/porthmos-monitor", tag = "v0.2.0" }
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 getrandom = "0.4"
