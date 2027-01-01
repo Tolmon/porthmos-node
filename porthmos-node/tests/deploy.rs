@@ -28,6 +28,8 @@ struct Host {
     images: BTreeMap<String, BTreeSet<String>>,
     /// Docker's logging driver; `json-file` if empty.
     driver: &'static str,
+    /// Another process has the port: nothing starts.
+    port_taken: bool,
 }
 
 impl Host {
@@ -109,6 +111,7 @@ impl Host {
                 let Some(one) = self.containers.get_mut(*name) else { return (404, String::new()) };
                 match (method, rest) {
                     ("GET", ["json"]) => return (200, one.to_string()),
+                    ("POST", ["start"]) if self.port_taken => return (500, String::new()),
                     ("POST", ["start"]) => {
                         let exits = one["Config"]["Image"].as_str().unwrap().contains("exits");
                         one["State"]["Running"] = (!exits).into();
@@ -291,6 +294,16 @@ async fn what_cannot_be_started_leaves_the_old_one_running() {
     service.remove().await;
     assert_eq!(service.apply(app("exits:1")).await, Reply::Error("deploy.start_failed".into()));
     assert_eq!(service.containers(), []);
+}
+
+/// Not `docker_unavailable`, which the Node asks again for ever, ahead of every other app.
+#[tokio::test]
+async fn an_old_container_that_cannot_be_started_again_has_its_own_code() {
+    let service = Service::start(me());
+    assert_eq!(service.apply(app("nginx:1")).await, Reply::Done(true));
+    service.host.lock().unwrap().port_taken = true;
+    assert_eq!(service.apply(app("nginx:2")).await, Reply::Error("deploy.recover_failed".into()));
+    assert_eq!(service.containers(), [(NAME.to_owned(), false, "nginx:1".to_owned())], "the old one is kept");
 }
 
 #[tokio::test]

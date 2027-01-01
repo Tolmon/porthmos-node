@@ -594,7 +594,14 @@ impl Docker {
         match new {
             None => {
                 self.rename(&old, &id.container).await?;
-                self.must("POST", &format!("/containers/{}/start", id.container), None).await.map(drop)
+                match self.call("POST", &format!("/containers/{}/start", id.container), None).await?.0 {
+                    204 | 304 => Ok(()),
+                    // Docker answers and will not: not `docker_unavailable`, which the Node asks again for ever.
+                    status => {
+                        tracing::warn!("Docker: {status} starting {} again", id.container);
+                        Err("deploy.recover_failed")
+                    }
+                }
             }
             Some(new) if new.ours(id) => self.delete(&old).await,
             // Somebody else's has the name now.
