@@ -37,9 +37,15 @@ The running Node runs queued tasks one at a time, whether or not a client is con
 
 ## Discovery
 
-`porthmos-module-discovery` reads the server every 5 seconds with the same scripts and parser the desktop uses over SSH ([`porthmos-monitor`](https://github.com/Tolmon/porthmos-monitor)). A client reads the newest report with `discovery` (the capability `discovery` in `hello`): OS, kernel, uptime, CPU, load, memory, disks, network interfaces, listening sockets, and, as the [privileged helper](#privileged-helper) lists them, interface addresses, systemd's services (merged by the desktop's parser) and Docker's containers. Every account with a role can read it.
+`porthmos-module-discovery` reads the server every 5 seconds with the same scripts and parser the desktop uses over SSH ([`porthmos-monitor`](https://github.com/Tolmon/porthmos-monitor)). A client reads the newest report with `discovery` (the capability `discovery` in `hello`): OS, kernel, uptime, CPU, load, memory, disks, network interfaces, listening sockets, and, as the [privileged helper](#privileged-helper) lists them, interface addresses, systemd's services (merged by the desktop's parser) and Docker's containers. Every account with a role can read it. The process list is [read apart](#processes).
 
-It does not report **which process owns a socket**, which would need more than these requests. Established connections and processes are left out too. A report holds at most 64 disks, 64 interfaces (64 addresses each), 256 listening sockets, 256 containers and 2000 services, and must fit in one message of 64 KiB: if it does not, services that are not running (`inactive`) go first, then half of the sockets, containers or services at a time, and `truncated` is set. What the helper cannot list is named in `problems` (`containers`, `services` or `addresses`) and asked for again a minute later. If the module loses the helper it ends, and systemd starts it again.
+It does not report **which process owns a socket**, which would need more than these requests. Established connections are left out too. A report holds at most 64 disks, 64 interfaces (64 addresses each), 256 listening sockets, 256 containers and 2000 services, and must fit in one message of 64 KiB: if it does not, services that are not running (`inactive`) go first, then half of the sockets, containers or services at a time, and `truncated` is set. What the helper cannot list is named in `problems` (`containers`, `services` or `addresses`) and asked for again a minute later. If the module loses the helper it ends, and systemd starts it again.
+
+### Processes
+
+`processes` (the capability `processes`) answers **operators and above** with what the module last read of the server's processes, as the desktop's parser picks them: the 200 that use the most CPU and the 200 that use the most memory, over as many `processes_page` messages as it takes. The Node puts the user names to them from `/etc/passwd`, which the module may not read.
+
+Command lines can hold secrets. Before they leave the module they lose what the log search's patterns see, and everything after a password-like flag (`--password`, `--token=`, `PGPASSWORD=`, `mysql -p`, `sshpass -p`, `redis-cli -a`, `docker login -p`, `curl -u name:`); such a process has `redacted` set. The patterns miss some: a secret given as a plain argument is sent as it is, which is why viewers get none of the list.
 
 ## Metrics
 
