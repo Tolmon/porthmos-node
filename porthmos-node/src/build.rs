@@ -2,7 +2,7 @@
 //!
 //! systemd starts it for one connection from the Node's user and it ends with that build. So the time limit, a
 //! crash and a stop all take the whole unit with them: Docker, BuildKit and every build step. The cache stays in
-//! the unit's state folder.
+//! the unit's state folder, a Docker data root for each build name.
 //!
 //! A build runs what the repository says, so it is held by the unit, not by this code: no address of a private
 //! or link-local network, none of the server's loopback, none of the Node's files, and no Docker but its own.
@@ -11,7 +11,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use porthmos_audit::{AuditLog, Outcome};
@@ -32,6 +32,10 @@ const DOCKERD: &str = "/usr/share/docker.io/contrib/dockerd-rootless.sh";
 const READY: Duration = Duration::from_secs(60);
 const SEND_TIME: Duration = Duration::from_secs(10);
 const REQUEST_BYTES: u64 = 4 * 1024;
+/// In the state folder, a data root for each build name: what one name's build caches, no other's reads or writes.
+const ROOTS: &str = "roots";
+/// The one data root that all names shared before.
+const SHARED: &str = "docker";
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "lowercase", deny_unknown_fields)]
@@ -126,6 +130,35 @@ impl Builder {
         docker
     }
 
+    /// The data root of `name`, with half of the folder's limit left for its build if the others' caches can give
+    /// it: they are removed, the longest unused first.
+    fn data_root(&self, name: &str) -> Result<PathBuf, &'static str> {
+        let shared = self.state.join(SHARED);
+        if shared.exists() {
+            remove(&[&shared]).map_err(unavailable)?;
+        }
+        let roots = self.state.join(ROOTS);
+        let own = roots.join(name);
+        fs::create_dir_all(&own).map_err(unavailable)?;
+        // Its time of last use: what Docker writes is further down and does not move it.
+        fs::File::open(&own).and_then(|root| root.set_modified(SystemTime::now())).map_err(unavailable)?;
+        let mut others = Vec::new();
+        for entry in fs::read_dir(&roots).map_err(unavailable)? {
+            let path = entry.map_err(unavailable)?.path();
+            if path != own {
+                others.push((fs::metadata(&path).and_then(|about| about.modified()).map_err(unavailable)?, path));
+            }
+        }
+        others.sort();
+        for (_, path) in others {
+            if too_big(&self.state, self.limits.disk_kib / 2) != Some(true) {
+                break;
+            }
+            remove(&[&path]).map_err(unavailable)?;
+        }
+        Ok(own)
+    }
+
     /// Why a running child has to be given up, if it has to.
     fn over(&self, deadline: Instant, measure: bool) -> Option<&'static str> {
         if Instant::now() >= deadline {
@@ -154,13 +187,14 @@ impl Builder {
     async fn build(&self, name: &str, source: &str) -> Result<String, &'static str> {
         let deadline = Instant::now() + self.limits.time;
         let config = self.runtime.join("daemon.json");
+        let root = self.data_root(name)?;
         // The cache is kept to half of what the folder may hold, so that a build has the other half.
         let keep = format!("{}MB", self.limits.disk_kib / 2048);
         let settings = json!({ "builder": { "gc": { "enabled": true, "defaultKeepStorage": keep } } });
         fs::write(&config, settings.to_string()).map_err(unavailable)?;
         let mut daemon = Command::new(DOCKERD)
             .arg(format!("--config-file={}", config.display()))
-            .arg(format!("--data-root={}", self.state.join("docker").display()))
+            .arg(format!("--data-root={}", root.display()))
             .stdin(Stdio::null())
             .spawn()
             .map_err(unavailable)?;
@@ -311,15 +345,20 @@ async fn answer_with(stream: &mut (impl AsyncWriteExt + Unpin), reply: &Reply) -
     Ok(())
 }
 
-/// Run by the unit after it has stopped, whatever stopped it: a folder over its size loses the cache.
+/// A data root's files belong to subordinate ids, as in [`du`].
+fn remove(folders: &[&Path]) -> io::Result<()> {
+    let status = Command::new("rootlesskit").args(["rm", "-rf"]).args(folders).status()?;
+    status.success().then_some(()).ok_or_else(|| io::Error::other("the cache could not be removed"))
+}
+
+/// Run by the unit after it has stopped, whatever stopped it: a folder over its size loses every cache.
 pub fn clean(state: &Path) -> io::Result<()> {
     let limits = Limits::from_env()?;
     if too_big(state, limits.disk_kib) == Some(false) {
         return Ok(());
     }
     tracing::warn!("the build folder is over its size, or cannot be measured: the cache is removed");
-    let status = Command::new("rootlesskit").args(["rm", "-rf"]).arg(state.join("docker")).status()?;
-    status.success().then_some(()).ok_or_else(|| io::Error::other("the cache could not be removed"))
+    remove(&[&state.join(ROOTS), &state.join(SHARED)])
 }
 
 #[cfg(test)]

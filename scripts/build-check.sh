@@ -1,6 +1,6 @@
 #!/bin/bash
 # porthmos-build under real systemd with a real rootless Docker: who it answers, what it builds, that a second
-# build uses the cache, that a build cannot reach private addresses or the server's loopback, and that its limits
+# build uses the cache and another name's does not, that a build cannot reach private addresses or the server's loopback, and that its limits
 # stop it. Adds addresses, a certificate authority and a Git server of its own, and pulls a public image: only
 # for a throwaway machine with the Node, docker.io, docker-buildx, uidmap, slirp4netns, rootlesskit and jq
 # and nftables installed, and nothing on port 443 (see vm-check.sh).
@@ -134,6 +134,10 @@ case_ memory 'RUN awk '\''BEGIN { s = "x"; while (1) s = s s }'\''\n'
 case_ time 'RUN sleep 600\n'
 case_ disk 'RUN dd if=/dev/zero of=/big bs=1M count=1500 && sleep 600\n'
 case_ files 'RUN mkdir /many && cd /many && seq 300000 | xargs touch && sleep 600\n'
+# What one build leaves in a cache mount, for another to find.
+case_ plant 'RUN --mount=type=cache,id=mark,target=/c touch /c/mark\n'
+case_ probe 'RUN --mount=type=cache,id=mark,target=/c test ! -e /c/mark\n'
+case_ big 'RUN dd if=/dev/zero of=/big bs=1M count=600\n'
 "${git[@]}" add -A
 "${git[@]}" commit -qm check
 git clone -q --bare "$work" "$tmp/repo.git"
@@ -186,8 +190,8 @@ for address in $public $own $private $link 127.0.0.1; do
     curl -fsS -m 2 "http://$address:8080/" >/dev/null || fail "no server at $address"
 done
 
-# `build <folder>`: the answer.
-build() { ask porthmos "{\"operation\":\"build\",\"name\":\"web\",\"source\":\"https://git.example.com/repo.git#main:$1\"}"; }
+# `build <folder> [name]`: the answer.
+build() { ask porthmos "{\"operation\":\"build\",\"name\":\"${2:-web}\",\"source\":\"https://git.example.com/repo.git#main:$1\"}"; }
 
 echo "== a build runs, reaching public addresses and no others"
 first=$(build web)
@@ -208,6 +212,31 @@ limits() {
     printf '%s\n' "$@" >>"$dropin/check.conf"
     systemctl daemon-reload
 }
+# `built <folder> <name>`
+built() {
+    answer=$(build "$1" "$2")
+    jq -e .done.image <<<"$answer" >/dev/null || fail "$1 as $2: $answer"
+    idle
+}
+
+echo "== another name has none of that cache"
+built web api
+grep -A1 ' RUN ' "$state/build.log" | grep -q CACHED && fail "another name's layers"
+built plant web
+answer=$(build probe web)
+[ "$answer" = '{"error":"build.failed"}' ] || fail "the same name lost its cache mount: $answer"
+idle
+built probe api
+
+echo "== with the folder more than half full, the longest unused name's cache goes first"
+built big big
+built web web
+limits Environment=PORTHMOS_BUILD_DISK_MB=1000
+# `api` was used before `big`, and `web` after it: `api` and `big` go, `web` is not needed.
+built web new
+[ "$(ls "$state/roots" | paste -sd' ')" = "new web" ] || fail "kept: $(ls "$state/roots")"
+rm -rf "$dropin"
+systemctl daemon-reload
 # Nothing of the build user is left, and its Docker with it.
 nothing_left() { ! pgrep -u porthmos-build >/dev/null || fail "left running: $(ps -u porthmos-build -o pid,args)"; }
 
