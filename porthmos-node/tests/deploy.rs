@@ -9,7 +9,7 @@ use std::{
 };
 
 use porthmos_audit::AuditLog;
-use porthmos_module_repo::{App, Port};
+use porthmos_module_repo::{App, Build, Port};
 use porthmos_node::deploy::{self, Docker, Reply, Request};
 use serde_json::{Value, json};
 use tokio::{
@@ -80,6 +80,17 @@ impl Host {
                 let name = format!("{from}:{tag}");
                 self.images.entry(id(&name)).or_default().insert(name);
                 (200, "{\"status\":\"Pulled\"}\r\n".into())
+            }
+            ("POST", ["images", "load"]) => {
+                let start = body.find("porthmos.invalid/").unwrap();
+                let name = body[start..].split('"').next().unwrap().to_owned();
+                self.images.entry(id(&name)).or_default().insert(name);
+                (200, "{\"stream\":\"Loaded\"}\r\n".into())
+            }
+            ("GET", ["images", name @ .., "json"])
+                if name[0] == "porthmos.invalid" && !self.images.contains_key(&id(&name.join("/"))) =>
+            {
+                (404, String::new())
             }
             ("GET", ["images", name @ .., "json"]) => {
                 let found = id(&name.join("/"));
@@ -228,7 +239,12 @@ fn me() -> u32 {
 
 fn app(image: &str) -> App {
     let port = Port { host: 8080.try_into().unwrap(), container: 80.try_into().unwrap() };
-    App { image: image.into(), ports: vec![port], env: [("TOKEN".to_owned(), "hunter2".to_owned())].into() }
+    App {
+        image: image.into(),
+        ports: vec![port],
+        env: [("TOKEN".to_owned(), "hunter2".to_owned())].into(),
+        ..App::default()
+    }
 }
 
 const NAME: &str = "porthmos-shop.prod.web";
@@ -304,6 +320,55 @@ async fn an_old_container_that_cannot_be_started_again_has_its_own_code() {
     service.host.lock().unwrap().port_taken = true;
     assert_eq!(service.apply(app("nginx:2")).await, Reply::Error("deploy.recover_failed".into()));
     assert_eq!(service.containers(), [(NAME.to_owned(), false, "nginx:1".to_owned())], "the old one is kept");
+}
+
+/// A `docker save` of no layers that calls itself `busybox:1.36`.
+fn archive() -> Vec<u8> {
+    let config = format!("blobs/sha256/{}", "a".repeat(64));
+    let manifest = json!([{ "Config": config, "RepoTags": ["busybox:1.36"], "Layers": [] }]).to_string();
+    let mut out = Vec::new();
+    for (name, data) in [(config.as_str(), "{}"), ("manifest.json", manifest.as_str())] {
+        let mut header = [0; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        out.extend_from_slice(&header);
+        out.extend_from_slice(data.as_bytes());
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    }
+    out.resize(out.len() + 1024, 0);
+    out
+}
+
+#[tokio::test]
+async fn a_built_image_is_loaded_under_our_name_and_kept_until_its_app_has_had_it() {
+    let service = Service::start(me());
+    let build = Build { git: "https://github.com/acme/shop.git".into(), commit: "c".repeat(40), folder: None };
+    let built = App { build: Some(build.clone()), ..App::default() };
+    assert_eq!(service.apply(built.clone()).await, Reply::Error("deploy.image_missing".into()));
+    assert_eq!(service.containers(), []);
+
+    let load = |name: &str, body: Vec<u8>| {
+        let (project, environment, name) = ("shop".into(), "prod".into(), name.into());
+        let request = Request::Load { project, environment, name, build: build.clone(), bytes: body.len() as u64 };
+        let socket = service.socket();
+        async move { deploy::send(&socket, &request, &mut &body[..]).await.unwrap() }
+    };
+    assert_eq!(load("web", vec![b'x'; 2048]).await, Reply::Error("deploy.archive_refused".into()));
+    assert_eq!(load("web", archive()).await, Reply::Done(true));
+    let images = || service.host.lock().unwrap().images.values().flatten().cloned().collect::<Vec<_>>();
+    let loaded = images();
+    assert!(loaded.len() == 1 && loaded[0].starts_with(&format!("porthmos.invalid/shop/prod/web:{}-", build.commit)));
+    // Another app's change cleans up in between.
+    let other = Request::Remove { project: "shop".into(), environment: "prod".into(), name: "other".into() };
+    assert_eq!(service.ask(other).await, Reply::Done(true));
+    assert_eq!(images(), loaded);
+    assert_eq!(service.apply(built).await, Reply::Done(true));
+    assert_eq!(service.containers(), [(NAME.to_owned(), true, loaded[0].clone())]);
+    assert_eq!(service.remove().await, Reply::Done(true));
+    assert!(images().is_empty());
+    assert!(service.audit().contains("\"load\""));
 }
 
 #[tokio::test]

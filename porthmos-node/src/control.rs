@@ -426,14 +426,14 @@ pub(crate) fn summary(db: &Connection) -> Result<Value, Error> {
 }
 
 /// `porthmos-node control <database> status | set <server|desired|channel|check|repo|logs> <name> | remove <server|desired|channel|check|repo|logs> <name>
-/// | approve <plan> | queue <operation>`, run on the server as the Node's own user; `set` reads the body from stdin, which keeps it out of the
+/// | approve <plan> | build-log <project> <app> | queue <operation>`, run on the server as the Node's own user; `set` reads the body from stdin, which keeps it out of the
 /// process list and shell history. Returns what to print.
 pub fn command(args: Vec<OsString>) -> Result<String, Error> {
     let usage = || {
         invalid(
             "usage: control <database> status | set <server|desired|channel|check|repo|logs> <name> \
              | remove <server|desired|channel|check|repo|logs> <name> \
-             | approve <plan> | queue <operation>",
+             | approve <plan> | build-log <project> <app> | queue <operation>",
         )
     };
     let mut args = args.into_iter();
@@ -455,6 +455,10 @@ pub fn command(args: Vec<OsString>) -> Result<String, Error> {
             let mut db = open(database)?;
             let revision = reconcile::approve(&mut db, &audit(database)?, &operator()?, plan)?;
             return Ok(json!({ "revision": revision }).to_string());
+        }
+        ["build-log", project, app] => {
+            let log = reconcile::build_log(&database.with_file_name("builds"), project, app);
+            return log.ok_or_else(|| invalid("no log of a build of that app is kept"));
         }
         ["queue", operation] => {
             let mut db = open(database)?;

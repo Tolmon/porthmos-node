@@ -50,4 +50,5 @@ NoExecPaths=/
 ExecPaths=/usr/bin/porthmos-node /usr/lib
 MemoryMax=64M
 TasksMax=16
-CPUQuota=25%
+# A built image, up to 4 GiB, is read, written down and handed to Docker.
+CPUQuota=100%

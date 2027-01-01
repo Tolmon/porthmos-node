@@ -206,6 +206,18 @@ ports = ["8080:80"]            # 127.0.0.1:8080 to the app's port 80; a route na
 env = { LOG_LEVEL = "info", DATABASE_URL = "secret://shop/prod/database-url" }
 ```
 
+In place of `image`, an app may be built on the server from a Dockerfile (see [builds](#builds) for what that needs):
+
+```toml
+build = { git = "https://github.com/acme/shop.git", commit = "0123456789abcdef0123456789abcdef01234567", folder = "web" }
+```
+
+`git` is a public repository over HTTPS, `commit` the full hash (a branch or tag is refused), `folder` the one that holds the `Dockerfile`, if not the top one. **Approval covers the source, not the image:** `FROM`, `apt` or `npm` fetch what is there on the day, so the same commit built later may differ; pin `FROM` by digest where that matters. An approved app is `building` before it is `pulling`; a change of ports or variables alone builds nothing, as long as the image is still here. Builds run one at a time and hold up no other project, removal or route of one; the routes of the same approval wait. A failed build fails the app with its `build.*` code; without Docker on the server the Node asks again. The last 5 logs of each app are kept, and the newest is printed, control characters removed, by:
+
+```bash
+sudo -u porthmos porthmos-node control $db build-log shop web
+```
+
 The value of a secret is set on the server or by an owner, and is never in the repository:
 
 ```bash
@@ -227,28 +239,30 @@ read -rs value; printf %s "$value" | sudo -u porthmos porthmos-node secret set $
 A second root service (`porthmos-node deploy`, units `porthmos-deploy.socket` and `.service`), apart from the read-only helper, is all that changes Docker.
 
 - **Who:** `/run/porthmos-deploy.sock` is mode 0600 and the Node's user's; the kernel's peer user id is checked again. No module reaches it.
-- **What:** `apply` (project, environment, app name, image, ports, variables, and the values of those that are secrets), `remove` and `report`, one line of at most 64 KiB. An unknown operation or field is refused. It builds every Docker request itself: there is no way to ask for a mount, device, capability, host network, privileged mode or command.
-- **Refused:** names other than a-z, 0-9 and `-` (at most 63); an image that is not a plain reference, or whose registry has a port, no dot, is an address or ends in `localhost`, `local`, `internal`, `lan`, `home` or `arpa`; host ports below 1024, 2019, or one twice; more than 16 ports, 64 variables or 16 KiB of them, or a `secret://` value left without one; more than 32 apps; images that declare a volume; a name held by a container it did not make.
+- **What:** `apply` (project, environment, app name, image, ports, variables, and the values of those that are secrets), `remove`, `report` and `load`, one line of at most 64 KiB; only `load` has something after its line, the archive of an image that was built. An unknown operation or field is refused. It builds every Docker request itself: there is no way to ask for a mount, device, capability, host network, privileged mode or command.
+- **Refused:** names other than a-z, 0-9 and `-` (at most 63); an image that is not a plain reference, or whose registry has a port, no dot, is an address or ends in `localhost`, `local`, `internal`, `lan`, `home` or `arpa` or `invalid`; host ports below 1024, 2019, or one twice; more than 16 ports, 64 variables or 16 KiB of them, or a `secret://` value left without one; more than 32 apps; images that declare a volume; a name held by a container it did not make.
+- **Built images:** `docker load` takes an image's names from its archive, which here comes from a build that ran a stranger's code. So the archive is never passed on: the service reads it, keeps the configuration and the layers, and writes a new one that names them `porthmos.invalid/<project>/<environment>/<app>:<commit>-<hash of the build>` and nothing else. No manifest may name `porthmos.invalid`, so no app runs another's build. Refused: over 4 GiB or 128 layers, less free disk than twice the archive and 1 GiB, a link or any path `docker save` does not write, a declared volume. These images are removed like pulled ones once unused.
 - **Every container:** bridge network, ports on 127.0.0.1, `no-new-privileges`, 512 processes, 512 MiB of memory without swap, of Linux capabilities only `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `KILL`, `NET_BIND_SERVICE`, `SETGID` and `SETUID` (no raw sockets, device nodes or `chroot`), the label `porthmos.app`. Pulls are without a login.
 - **Audit:** each change is written to `/var/lib/porthmos-deploy/audit.jsonl` before it is made (variable names, not values), and refusals too. A secret's value goes to Docker and nowhere else.
-- **Trust:** the approval is checked by the Node, not here. A compromised Node can run any image in this shape without approval, but gets no root through it. An image is untrusted code: it has outbound network, the cloud metadata address included, and reaches what listens on Docker's bridge. A public registry name that resolves to a private address is not caught: the service has no network, and a lookup of its own would not bind Docker's, which resolves again and follows the registry's redirects.
+- **Trust:** the approval is checked by the Node, not here. A compromised Node can run any image in this shape without approval, one of its own making included, but gets no root through it and names nothing outside `porthmos.invalid`. The reader of archives is root's code that reads hostile input: a flaw in it would be root's. An image is untrusted code: it has outbound network, the cloud metadata address included, and reaches what listens on Docker's bridge. A public registry name that resolves to a private address is not caught: the service has no network, and a lookup of its own would not bind Docker's, which resolves again and follows the registry's redirects.
 
 `sudo scripts/deploy-check.sh` checks this against a real Docker and systemd. CI runs it in the Debian and Ubuntu virtual machines.
 
 ## Builds
 
-`porthmos-build` builds an image from a Dockerfile in a public Git repository, with a rootless Docker of its own. Nothing asks it yet: a manifest cannot name a build, and what it builds stays in its own Docker. It needs the distribution's packages, which the Node's package only suggests:
+`porthmos-build` builds an image from a Dockerfile in a public Git repository, with a rootless Docker of its own, for an [app](#deploy) that names one. The Node carries the image to `porthmos-deploy`. It needs the distribution's packages, which the Node's package only suggests:
 
 ```sh
 sudo apt install docker.io docker-buildx uidmap slirp4netns rootlesskit   # Debian: also docker-cli
 ```
 
-- **Request:** one connection to `/run/porthmos-build.sock` (mode 0600, the Node's user's; the peer is checked again), one line, one answer: `{"operation":"build","name":"web","source":"https://host/path.git#ref:folder"}` gives `{"done":{"image":"sha256:…"}}` or `{"error":"build.…"}`. Only public repositories over HTTPS, without a login or a port. One build at a time; the next waits.
+- **Request:** one connection to `/run/porthmos-build.sock` (mode 0600, the Node's user's; the peer is checked again), one line naming project, environment, app, repository, commit and folder, each checked again. The answer is a line (`{"log":N,"image":M}` or `{"error":"build.…","log":N}`), the end of the log (at most 1 MiB) and the image as `docker save` writes it. One build at a time; the next waits. The Node takes nothing of the answer as a name or a path.
+- **`# syntax=` is ignored:** every Dockerfile is read by the frontend in `PORTHMOS_BUILD_SYNTAX` (`docker/dockerfile:1`, pulled from Docker Hub like a base image; `sudo systemctl edit porthmos-build` names a mirror's).
 - **Where it runs:** systemd starts the unit for that one build and everything ends with it: Docker, BuildKit, every step. It runs as `porthmos-build`, which the package gives one range of 65536 subordinate ids in `/etc/subuid` and `/etc/subgid`; a build step is never root on the server. The Node's folders and the other services' sockets are hidden from it.
 - **Network:** public addresses only. Private, link-local (cloud metadata) and carrier-grade NAT ranges are denied to the whole unit, and so are the server's loopback and every address the server itself holds, public ones included: an nftables rule for the build user (`inet porthmos_build`, loaded before each build; the build does not start without it) rejects them, except port 53 on loopback. A `nft flush ruleset` during a build removes the rule until the next one. Names are resolved through the server's `systemd-resolved` stub, a resolver on loopback or a public one; a resolver on a private address, or on another address of the server, is denied and builds fail.
-- **Limits:** 30 minutes (`build.time_limit`), 2 GiB of memory without swap (`build.memory_limit`), one CPU, 10 GiB for everything in `/var/lib/porthmos-build`, and one file for each 4 KiB of that (`build.disk_limit`, also when the folder cannot be measured after a build). The folder is measured every 5 seconds, so a fast write can pass the limit by what it writes in between. `sudo systemctl edit porthmos-build` changes them.
-- **Cache:** kept between builds, one Docker data root for each name in `roots/`, so one name's build cannot read or change what another's cached, and each pulls its base images itself. Each keeps up to about half of the folder's limit. Before a build, while the folder is more than half full, the other names' roots are removed, the longest unused first, with the images built in them. A folder over the limit loses every root.
-- **Log:** the last build's output is in `/var/lib/porthmos-build/build.log`; requests are in `audit.jsonl` beside it. A build runs as the user that owns both, so one that broke out of Docker could change them.
+- **Limits:** 30 minutes (`build.time_limit`), an image of 4 GiB (`build.image_too_large`), 2 GiB of memory without swap (`build.memory_limit`), one CPU, 10 GiB for everything in `/var/lib/porthmos-build`, and one file for each 4 KiB of that (`build.disk_limit`, also when the folder cannot be measured after a build). The folder is measured every 5 seconds, so a fast write can pass the limit by what it writes in between. `sudo systemctl edit porthmos-build` changes them.
+- **Cache:** kept between builds, one Docker data root for each app in `roots/`, so one app's build cannot read or change what another's cached, and each pulls its base images itself. Each keeps up to about half of the folder's limit. Before a build, while the folder is more than half full, the other names' roots are removed, the longest unused first, A built image is removed once it is sent. A folder over the limit loses every root.
+- **Log:** the Node keeps each app's (see [deploy](#deploy)); the last build's whole output is also in `/var/lib/porthmos-build/build.log`; requests are in `audit.jsonl` beside it. A build runs as the user that owns both, so one that broke out of Docker could change them.
 - **Less shut in than our other units.** Rootless Docker needs the setuid `newuidmap`, so this one unit has `NoNewPrivileges=no`, may make namespaces and has no system call filter. A hole in `newuidmap` or in the kernel's user namespaces is within reach of Docker's daemon here, not of a build step.
 
 `sudo scripts/build-check.sh` checks this against a real Docker and systemd. CI runs it in the Debian and Ubuntu virtual machines.

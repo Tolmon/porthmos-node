@@ -176,7 +176,7 @@ fn only_the_build_unit_may_gain_privileges_and_it_reaches_no_private_network() {
         "NoNewPrivileges=no",
         "MemoryMax=2G",
         "CPUQuota=100%",
-        "RuntimeMaxSec=35min",
+        "RuntimeMaxSec=45min",
         "KillMode=mixed",
         "IPAddressAllow=10.0.2.3",
         "ProtectSystem=strict",

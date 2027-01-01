@@ -1,7 +1,8 @@
 //! `porthmos-deploy`: it runs as root and changes Docker for exactly one user, the Node's.
 //!
-//! It is asked three things, one line each: run this app (`apply`), take it away (`remove`), and say what runs
-//! (`report`). An app is a name, an image, ports and environment variables, with the values of those that are
+//! It is asked four things, one line each: run this app (`apply`), take it away (`remove`), say what runs
+//! (`report`), and take an image that was built for an app (`load`), whose archive follows the line. That archive
+//! is rewritten before Docker sees it (`archive`), so that it names nothing but that app's build. An app is a name, an image, ports and environment variables, with the values of those that are
 //! secret references beside it, and there is no field for anything else: it builds every request to Docker itself. No mount, device, capability, host network,
 //! privileged mode or command can be asked for, and an image that declares a volume is refused. Ports are
 //! published on 127.0.0.1 only. It changes only the containers it made, by their name and label, and removes only
@@ -21,19 +22,19 @@ use std::{
 };
 
 use porthmos_audit::{AuditLog, Outcome};
-use porthmos_module_repo::App;
+use porthmos_module_repo::{App, Build};
 use porthmos_ops::{Subject, SubjectKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::{Mutex, Semaphore},
     time::{sleep, timeout},
 };
 
-use crate::{handler, refusals::Refusals};
+use crate::{archive, build, handler, refusals::Refusals};
 
 /// Where the service listens.
 pub const SOCKET: &str = "/run/porthmos-deploy.sock";
@@ -75,6 +76,12 @@ const DOCKER_TIME: Duration = Duration::from_secs(60);
 const PULL_TIME: Duration = Duration::from_secs(600);
 /// How long a new container has to keep running.
 pub const SETTLE: Duration = Duration::from_secs(10);
+/// The most of an image's archive.
+pub const IMAGE_BYTES: u64 = 4 << 30;
+/// What stays free beside an image's archive and what Docker makes of it.
+const SPARE_BYTES: u64 = 1 << 30;
+/// The registry of what was built here. There is none: no pull can fill such a name, and no manifest may say it.
+const BUILT: &str = "porthmos.invalid";
 /// The longest one request takes, for who waits for the answer.
 const ASK_TIME: Duration = Duration::from_secs(15 * 60);
 
@@ -96,6 +103,14 @@ pub enum Request {
         name: String,
     },
     Report {},
+    /// `bytes` of `docker save` follow the line.
+    Load {
+        project: String,
+        environment: String,
+        name: String,
+        build: Build,
+        bytes: u64,
+    },
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -188,7 +203,7 @@ pub(crate) fn image(text: &str) -> Option<(&str, &str)> {
     if !others.is_empty() && (first.contains('.') || first == "localhost") {
         let last = first.rsplit('.').next().unwrap_or_default();
         // A public name: not this machine, not an address, not a name of a private network.
-        let private = ["localhost", "local", "internal", "lan", "home", "arpa"].contains(&last);
+        let private = ["localhost", "local", "internal", "lan", "home", "arpa", "invalid"].contains(&last);
         // A top-level name starts with a letter; `0x7f.0x1` is an address to some resolvers.
         if !first.contains('.') || private || !last.starts_with(|first: char| first.is_ascii_lowercase()) {
             return None;
@@ -227,7 +242,11 @@ pub fn refused(project: &str, environment: &str, app_name: &str, app: &App) -> R
     if ![project, environment, app_name].into_iter().all(name) {
         return Err("deploy.name_invalid");
     }
-    if image(&app.image).is_none() {
+    let named = match &app.build {
+        Some(source) => app.image.is_empty() && build::git_source(source).is_some(),
+        None => image(&app.image).is_some(),
+    };
+    if !named {
         return Err("deploy.image_refused");
     }
     let mut taken = BTreeSet::new();
@@ -248,6 +267,14 @@ pub fn refused(project: &str, environment: &str, app_name: &str, app: &App) -> R
         return Err("deploy.env_refused");
     }
     Ok(())
+}
+
+/// The name of what was built from `source` for `app` (`<project>/<environment>/<app>`). Another repository,
+/// commit or folder is another name.
+fn built(app: &str, source: &Build) -> String {
+    let text = serde_json::to_vec(source).expect("text always serializes");
+    let short: String = Sha256::digest(text).iter().take(8).map(|byte| format!("{byte:02x}")).collect();
+    format!("{BUILT}/{app}:{}-{short}", source.commit)
 }
 
 /// The names of the three parts, once they are known to be names.
@@ -502,6 +529,45 @@ impl Docker {
         serde_json::from_slice(&self.must("GET", "/images/json?all=true", None).await?).map_err(unavailable)
     }
 
+    /// Puts `image` into Docker under `reference`, and nothing else.
+    async fn load(&self, image: &archive::Image, reference: &str) -> Result<String, &'static str> {
+        let before = self.images().await?;
+        let length = image.length(reference).map_err(unavailable)?;
+        let load = async {
+            let request = format!(
+                "POST /images/load?quiet=1 HTTP/1.0\r\nHost: docker\r\nContent-Type: application/x-tar\r\n\
+                 Content-Length: {length}\r\n\r\n"
+            );
+            let mut stream = UnixStream::connect(&self.socket).await?;
+            stream.write_all(request.as_bytes()).await?;
+            // Docker may answer why it will not have it before all is sent.
+            if let Err(why) = image.write(reference, &mut stream).await {
+                tracing::warn!("Docker did not take all of {reference}: {why}");
+            }
+            let mut answer = Vec::new();
+            stream.take(ANSWER_BYTES as u64).read_to_end(&mut answer).await?;
+            Ok::<_, io::Error>(answer)
+        };
+        // Taking too long is this image's failure: asked again by itself, it would be built again for ever.
+        let answer = timeout(PULL_TIME, load).await.map_err(|_| "deploy.load_failed")?.map_err(unavailable)?;
+        // Docker says 200 and then, in the stream, that it failed.
+        let said = String::from_utf8_lossy(&answer);
+        if status(&answer) != Some(200) || said.contains("\"error\"") {
+            tracing::warn!("Docker: cannot load {reference}: {}", said.escape_debug());
+            return Err("deploy.load_failed");
+        }
+        let (200, found) = self.call("GET", &format!("/images/{reference}/json"), None).await? else {
+            return Err("deploy.load_failed");
+        };
+        let found: Image = serde_json::from_slice(&found).map_err(unavailable)?;
+        self.note(before, &found);
+        // As Docker reads the configuration, whatever another reader of it would make of it.
+        if found.config.and_then(|config| config.volumes).is_some_and(|volumes| !volumes.is_empty()) {
+            return Err("deploy.image_volumes");
+        }
+        Ok(found.id)
+    }
+
     /// What cannot be read counts as nothing, so that no image is removed on a guess.
     fn pulled(&self) -> Pulled {
         std::fs::read(&self.pulled).ok().and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default()
@@ -530,10 +596,11 @@ impl Docker {
     }
 
     /// Removes the images written down that no container uses, whoever made it and running or not. One that has a
-    /// name no pull of this service gave it is somebody else's from then on. Nothing is forced.
+    /// name no pull or load of this service gave it is somebody else's from then on. Nothing is forced. `held` are
+    /// names that were loaded for an app that is still to be applied.
     // shortcut: a `docker pull` by hand of the very name this service pulled cannot be told apart, so such an
     // image goes too once no container uses it.
-    async fn prune(&self) -> Result<(), &'static str> {
+    async fn prune(&self, held: &BTreeSet<String>) -> Result<(), &'static str> {
         let mut pulled = self.pulled();
         if pulled.is_empty() {
             return Ok(());
@@ -547,7 +614,7 @@ impl Docker {
             if !has.is_subset(&ours) {
                 continue;
             }
-            if used.iter().any(|one| one.image == id) {
+            if used.iter().any(|one| one.image == id) || !has.is_disjoint(held) {
                 pulled.insert(id, ours);
                 continue;
             }
@@ -621,6 +688,7 @@ impl Docker {
 
     /// Creates and starts `app` under `id`'s name, which is free, and watches it.
     async fn start(&self, id: &Id, app: &App, spec: &str, image: &str, digest: &str) -> Result<(), &'static str> {
+        let named = if app.build.is_some() { image } else { &app.image };
         let env: Vec<String> = app.env.iter().map(|(key, value)| format!("{key}={value}")).collect();
         let (mut exposed, mut bindings) = (serde_json::Map::new(), BTreeMap::<String, Vec<Value>>::new());
         for port in &app.ports {
@@ -636,7 +704,7 @@ impl Docker {
             "Image": image,
             "Env": env,
             "ExposedPorts": exposed,
-            "Labels": { APP: id.app, SPEC: spec, IMAGE: app.image, DIGEST: digest },
+            "Labels": { APP: id.app, SPEC: spec, IMAGE: named, DIGEST: digest },
             "HostConfig": {
                 "NetworkMode": "bridge",
                 "PortBindings": bindings,
@@ -678,9 +746,31 @@ impl Docker {
         self.must("POST", &format!("/containers/{}/update", id.container), Some(&policy)).await.map(drop)
     }
 
-    /// Pulls, then replaces what runs; if the new one does not keep running, the old one is back.
-    async fn apply(&self, id: &Id, app: &App, spec: &str) -> Result<(), &'static str> {
+    /// Pulls `app`'s image and gives its name here.
+    async fn pulled_image(&self, app: &App) -> Result<(String, Image), &'static str> {
         let (repository, version) = image(&app.image).ok_or("deploy.image_refused")?;
+        let at = if version.starts_with("sha256:") { '@' } else { ':' };
+        let reference = format!("{repository}{at}{version}");
+        let before = self.images().await?;
+        self.pull(repository, version).await?;
+        let found = self.must("GET", &format!("/images/{reference}/json"), None).await?;
+        let found: Image = serde_json::from_slice(&found).map_err(unavailable)?;
+        self.note(before, &found);
+        Ok((reference, found))
+    }
+
+    /// The image that was loaded for this build; `deploy.image_missing` when it is not here.
+    async fn built_image(&self, id: &Id, source: &Build) -> Result<(String, Image), &'static str> {
+        let reference = built(&id.app, source);
+        match self.call("GET", &format!("/images/{reference}/json"), None).await? {
+            (404, _) => Err("deploy.image_missing"),
+            (200, body) => Ok((reference, serde_json::from_slice(&body).map_err(unavailable)?)),
+            (status, _) => Err(unavailable(status)),
+        }
+    }
+
+    /// Gets the image, then replaces what runs; if the new one does not keep running, the old one is back.
+    async fn apply(&self, id: &Id, app: &App, spec: &str) -> Result<(), &'static str> {
         self.recover(id).await?;
         let current = self.inspect(&id.container).await?;
         match &current {
@@ -692,13 +782,10 @@ impl Docker {
             None if self.apps().await?.len() >= MAX_APPS => return Err("deploy.too_many"),
             None => {}
         }
-        let at = if version.starts_with("sha256:") { '@' } else { ':' };
-        let reference = format!("{repository}{at}{version}");
-        let before = self.images().await?;
-        self.pull(repository, version).await?;
-        let found = self.must("GET", &format!("/images/{reference}/json"), None).await?;
-        let found: Image = serde_json::from_slice(&found).map_err(unavailable)?;
-        self.note(before, &found);
+        let (reference, found) = match &app.build {
+            Some(source) => self.built_image(id, source).await?,
+            None => self.pulled_image(app).await?,
+        };
         if found.config.and_then(|config| config.volumes).is_some_and(|volumes| !volumes.is_empty()) {
             return Err("deploy.image_volumes");
         }
@@ -757,8 +844,10 @@ struct Service {
     docker: Docker,
     log: AuditLog,
     refusals: Refusals,
-    /// One change at a time.
-    changing: Mutex<()>,
+    /// One change at a time. Holds, by app, the name of what was loaded for it and not applied yet.
+    changing: Mutex<BTreeMap<String, String>>,
+    /// One archive is read at a time.
+    loading: Mutex<()>,
 }
 
 impl Service {
@@ -770,6 +859,8 @@ impl Service {
                 ("apply", [project, environment, name], Some((app, secrets)))
             }
             Request::Remove { project, environment, name } => ("remove", [project, environment, name], None),
+            // Its archive is still to be read: `load`.
+            Request::Load { .. } => return error("deploy.bad_request"),
         };
         let [project, environment, name] = parts;
         // With the values in place, and what it is known by without them.
@@ -790,10 +881,13 @@ impl Service {
         let mut payload = json!({ "uid": uid, "operation": operation, "app": id.app });
         if let Some((app, _)) = &app {
             payload["image"] = json!(app.image);
+            if let Some(source) = &app.build {
+                payload["build"] = json!(source);
+            }
             payload["ports"] = json!(app.ports);
             payload["env"] = json!(app.env.keys().collect::<Vec<_>>());
         }
-        let _turn = self.changing.lock().await;
+        let mut held = self.changing.lock().await;
         let subject = Subject::new(SubjectKind::System, format!("uid:{uid}"));
         let write = |outcome, payload: Value| {
             let written = handler::append(&self.log, &subject, "deploy.request", outcome, payload);
@@ -807,10 +901,12 @@ impl Service {
             Some((app, spec)) => self.docker.apply(&id, &app, &spec).await,
             None => self.docker.remove(&id).await,
         };
-        // After a failure too: what was pulled for it is not needed. What stays behind is not the request's failure.
-        if let Err(code) = self.docker.prune().await {
-            tracing::warn!("cannot remove unused images: {code}");
+        // Used now, or not wanted any more; unless Docker could not be asked, in which case it is asked again.
+        if done != Err("deploy.docker_unavailable") {
+            held.remove(&id.app);
         }
+        // After a failure too: what was pulled for it is not needed.
+        self.prune(&held).await;
         match done {
             Ok(()) => Reply::Done(true),
             Err(code) => {
@@ -820,6 +916,80 @@ impl Service {
                 error(code)
             }
         }
+    }
+}
+
+impl Service {
+    /// What stays behind is not the request's failure.
+    async fn prune(&self, held: &BTreeMap<String, String>) {
+        if let Err(code) = self.docker.prune(&held.values().cloned().collect()).await {
+            tracing::warn!("cannot remove unused images: {code}");
+        }
+    }
+
+    /// Reads the archive that follows a `load` line, and reads past what is refused: a caller that is still writing
+    /// would otherwise not get to the answer.
+    async fn load(
+        &self, uid: u32, parts: [&str; 3], source: &Build, bytes: u64, input: &mut (impl AsyncRead + Unpin),
+    ) -> Reply {
+        let [project, environment, name] = parts;
+        let mut archive = input.take(bytes.min(IMAGE_BYTES));
+        let reply = self.take(uid, [project, environment, name], source, bytes, &mut archive).await;
+        let _ = timeout(PULL_TIME, tokio::io::copy(&mut archive, &mut tokio::io::sink())).await;
+        reply.map_or_else(error, |()| Reply::Done(true))
+    }
+
+    async fn take(
+        &self, uid: u32, parts: [&str; 3], source: &Build, bytes: u64, input: &mut (impl AsyncRead + Unpin),
+    ) -> Result<(), &'static str> {
+        let [project, environment, name] = parts;
+        let checked = Id::new(project, environment, name).and_then(|id| {
+            let known = build::git_source(source).is_some() && (1..=IMAGE_BYTES).contains(&bytes);
+            known.then_some(id).ok_or("deploy.image_refused")
+        });
+        let id = checked.inspect_err(|code| refuse(&self.refusals, Some(uid), code))?;
+        let reference = built(&id.app, source);
+        let subject = Subject::new(SubjectKind::System, format!("uid:{uid}"));
+        let mut payload =
+            json!({ "uid": uid, "operation": "load", "app": id.app, "image": reference, "build": source });
+        let write = |outcome, payload: Value| {
+            let written = handler::append(&self.log, &subject, "deploy.request", outcome, payload);
+            written.inspect_err(|error| tracing::error!("audit of a change failed: {}", error.code))
+        };
+        write(Outcome::Ok, payload.clone()).map_err(|_| "deploy.audit_failed")?;
+        let _one = self.loading.lock().await;
+        let folder = self.docker.pulled.with_file_name("load");
+        let done = async {
+            // Also what a stop in the middle of one left.
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir(&folder).map_err(unavailable)?;
+            // Once beside Docker here, and again in Docker's own folder, which is taken to be on the same disk.
+            let space = nix::sys::statvfs::statvfs(&folder).map_err(unavailable)?;
+            #[allow(clippy::useless_conversion, reason = "the fields are narrower on 32-bit")]
+            let free = u64::from(space.blocks_available()).saturating_mul(u64::from(space.fragment_size()));
+            if free < 2 * bytes + SPARE_BYTES {
+                return Err("deploy.disk_low");
+            }
+            let image = archive::unpack(input, &folder).await?;
+            let mut held = self.changing.lock().await;
+            let loaded = self.docker.load(&image, &reference).await;
+            if let Ok(image_id) = &loaded {
+                held.insert(id.app.clone(), reference.clone());
+                // What was built cannot be seen before it is approved; which it was is written down.
+                let mut payload = payload.clone();
+                payload["id"] = json!(image_id);
+                let _ = write(Outcome::Ok, payload);
+            }
+            self.prune(&held).await;
+            loaded.map(drop)
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&folder);
+        if let Err(code) = done {
+            payload["code"] = json!(code);
+            let _ = write(Outcome::Failed, payload);
+        }
+        done
     }
 }
 
@@ -839,7 +1009,7 @@ fn refuse(log: &Refusals, uid: Option<u32>, code: &str) {
 /// Answers `caller` over `docker`, and refuses everyone else.
 pub async fn serve<T>(listener: UnixListener, caller: u32, docker: Docker, log: AuditLog) -> T {
     let refusals = Refusals::new(log.clone());
-    let service = Arc::new(Service { docker, log, refusals, changing: Mutex::new(()) });
+    let service = Arc::new(Service { docker, log, refusals, changing: Mutex::default(), loading: Mutex::new(()) });
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let stream = match listener.accept().await {
@@ -880,6 +1050,9 @@ async fn converse(stream: UnixStream, uid: u32, service: &Service) {
     // `take` leaves a longer line without its end. Serde's words are not kept: they can repeat a value.
     let request = serde_json::from_slice::<Request>(&line).ok().filter(|_| line.last() == Some(&b'\n'));
     let reply = match request {
+        Some(Request::Load { project, environment, name, build, bytes }) => {
+            service.load(uid, [&project, &environment, &name], &build, bytes, &mut stream).await
+        }
         Some(request) => service.answer(uid, request).await,
         None => {
             refuse(&service.refusals, Some(uid), "deploy.bad_request");
@@ -910,11 +1083,24 @@ pub async fn run(audit: &Path) -> io::Result<std::convert::Infallible> {
 /// One request on a connection of its own. `deploy.unavailable` when the service cannot be had, in which case
 /// nothing says whether it was done.
 pub async fn ask(socket: &Path, request: &Request) -> Result<Reply, &'static str> {
+    send(socket, request, &mut tokio::io::empty()).await
+}
+
+/// `ask` with what follows the line, which only `load` has: exactly as many bytes as it says.
+pub async fn send(
+    socket: &Path, request: &Request, body: &mut (impl AsyncRead + Unpin),
+) -> Result<Reply, &'static str> {
     let exchange = async {
         let mut stream = BufReader::new(UnixStream::connect(socket).await?);
         let mut line = serde_json::to_vec(request)?;
         line.push(b'\n');
         stream.write_all(&line).await?;
+        // A refusal may come before all of it is taken: the answer says why.
+        if let Err(why) = tokio::io::copy(body, &mut stream).await {
+            tracing::warn!("porthmos-deploy did not take all that was sent: {why}");
+        }
+        // A body that came up short ends here, not at the service's time limit.
+        let _ = stream.shutdown().await;
         line.clear();
         (&mut stream).take(ANSWER_BYTES as u64).read_until(b'\n', &mut line).await?;
         Ok::<Reply, io::Error>(serde_json::from_slice(&line)?)
@@ -969,6 +1155,7 @@ mod tests {
             "user@ghcr.io/a",
             "nginx@sha256:abc",
             "nginx@md5:abc",
+            "porthmos.invalid/shop/prod/web:1",
         ] {
             assert_eq!(image(text), None, "{text}");
         }
@@ -977,7 +1164,7 @@ mod tests {
     #[test]
     fn a_secret_value_takes_the_place_of_its_reference_only() {
         let env = [("TOKEN".into(), "secret://s/p/token".into()), ("MODE".into(), "x".into())].into();
-        let app = App { image: "nginx".into(), ports: Vec::new(), env };
+        let app = App { image: "nginx".into(), ports: Vec::new(), env, ..App::default() };
         let value = |key: &str| Values::from([(key.into(), Secret { version: 1, value: "hunter2".into() })]);
         assert_eq!(filled(&app, &value("TOKEN")).unwrap().env["TOKEN"], "hunter2");
         for key in ["MODE", "OTHER"] {
@@ -999,6 +1186,7 @@ mod tests {
             image: "nginx".into(),
             ports: ports.iter().map(|&host| port(host)).collect(),
             env: env.iter().map(|&(key, value)| (key.into(), value.into())).collect(),
+            ..App::default()
         };
         assert_eq!(refused("shop", "prod", "web", &app(&[8080, 9000], &[("A_1", "x")])), Ok(()));
         for bad in ["", "a.b", "a/b", "A", "a b", "a?x", &"a".repeat(64)] {

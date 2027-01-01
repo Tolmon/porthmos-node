@@ -79,7 +79,8 @@ fn add_approved(apps: &mut BTreeMap<String, wire::App>, project: &str, approved:
         let shown = app(apps, project, name);
         shown.state = Some(match one.state {
             Step::Pending => wire::State::Pending,
-            Step::Pulling => wire::State::Pulling,
+            // The protocol has no word of its own for a build.
+            Step::Building | Step::Pulling => wire::State::Pulling,
             Step::Applied => wire::State::Applied,
             Step::Failed => wire::State::Failed,
         });

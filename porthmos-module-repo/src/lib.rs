@@ -25,7 +25,9 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-pub use entry::{App, Blueprint, Config, MAX_REPOS, Named, Polled, Port, Repo, Route, SECRETS, Tls, project_name};
+pub use entry::{
+    App, Blueprint, Build, Config, MAX_REPOS, Named, Polled, Port, Repo, Route, SECRETS, Tls, project_name,
+};
 pub use fetch::{Fetcher, LIMITS, Limits, Users};
 
 /// How the module announces `repo.read` and `repo.failed`, with the project's name.
@@ -357,7 +359,12 @@ fn deployable(app: &porthmos_manifest::App) -> Option<App> {
         EnvValue::Text(text) => (name.clone(), text.clone()),
     });
     let ports = app.ports.iter().map(|port| Port { host: port.host, container: port.container });
-    Some(App { image: app.image.clone(), ports: ports.collect(), env: env.collect() })
+    let build = app.build.as_ref().map(|build| Build {
+        git: build.git.clone(),
+        commit: build.commit.clone(),
+        folder: build.folder.clone(),
+    });
+    Some(App { image: app.image.clone().unwrap_or_default(), build, ports: ports.collect(), env: env.collect() })
 }
 
 /// The longest a failed poll waits, in seconds, unless `every` is longer.
