@@ -427,6 +427,13 @@ fn unavailable(why: impl std::fmt::Display) -> &'static str {
     "deploy.docker_unavailable"
 }
 
+/// Docker answered and will not do it to this one: not `docker_unavailable`, which the Node asks again for ever,
+/// ahead of every other app.
+fn refusal(why: impl std::fmt::Display) -> &'static str {
+    tracing::warn!("Docker: {why}");
+    "deploy.docker_refused"
+}
+
 impl Docker {
     async fn open(&self, method: &str, path: &str, body: Option<&Value>) -> io::Result<UnixStream> {
         let body = body.map(Value::to_string).unwrap_or_default();
@@ -461,7 +468,9 @@ impl Docker {
     async fn must(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Vec<u8>, &'static str> {
         match self.call(method, path, body).await? {
             (200..=299 | 304, body) => Ok(body),
-            (status, _) => Err(unavailable(format!("{status} for {method} {path}"))),
+            // A read that fails is of Docker as a whole, not of one app.
+            (status, _) if method == "GET" => Err(unavailable(format!("{status} for {method} {path}"))),
+            (status, _) => Err(refusal(format!("{status} for {method} {path}"))),
         }
     }
 
@@ -469,7 +478,7 @@ impl Docker {
         match self.call("GET", &format!("/containers/{container}/json"), None).await? {
             (404, _) => Ok(None),
             (200, body) => serde_json::from_slice(&body).map(Some).map_err(unavailable),
-            (status, _) => Err(unavailable(status)),
+            (status, _) => Err(refusal(format!("{status} inspecting {container}"))),
         }
     }
 
@@ -809,7 +818,7 @@ impl Docker {
                 // The old one is back: this was a try, which is not to be repeated by itself.
                 Ok(()) if code == "deploy.docker_unavailable" => Err("deploy.start_failed"),
                 Ok(()) => Err(code),
-                // Asked again, the first thing done is to bring the old one back.
+                // Whenever it is asked again, the first thing done is to bring the old one back.
                 Err(second) => {
                     tracing::error!("{}: {code}, then {second} while bringing the old container back", id.app);
                     Err(second)
