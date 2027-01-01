@@ -14,7 +14,8 @@ const ANSWER: Duration = Duration::from_secs(15);
 fn main() -> ExitCode {
     porthmos_log::init("info");
     // Its one permission is to read the host (`Access::ReadHost`); what needs root comes from the helper.
-    let done = module::run_discovery(|helper| porthmos_module_discovery::work(Helper(helper), bus::report));
+    let done =
+        module::run_discovery(|helper| porthmos_module_discovery::work(Helper(helper), bus::report, bus::processes));
     match done.and_then(|done| done) {
         Ok(never) => match never {},
         Err(error) => {

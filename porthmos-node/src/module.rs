@@ -149,6 +149,8 @@ pub fn units(name: &str, program: &str, access: Access) -> io::Result<Units> {
             "ProcSubset=all",
         ),
     };
+    // The process list is of every user's processes; no other module has one to give.
+    let others = if access == Access::ReadHost { "default" } else { "invisible" };
     let service = format!(
         "[Unit]
 Description=Porthmos module {name}
@@ -198,7 +200,7 @@ ProtectKernelLogs=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectHostname={hostname}
-ProtectProc=invisible
+ProtectProc={others}
 {processes}
 RestrictNamespaces=yes
 RestrictRealtime=yes

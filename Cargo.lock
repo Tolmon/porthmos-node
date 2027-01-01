@@ -741,6 +741,9 @@ dependencies = [
  "chrono",
  "porthmos-api",
  "porthmos-monitor",
+ "porthmos-redact",
+ "regex",
+ "serde_json",
  "tokio",
  "tracing",
 ]

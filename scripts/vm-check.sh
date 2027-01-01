@@ -72,7 +72,7 @@ cp "$probe" "$tmp/probe"
 cp "$discovery_probe" "$tmp/discovery_probe"
 scp "${options[@]}" -P "$port" "$tmp/node.deb" "$tmp/sandbox-test" "$tmp/probe" "$tmp/discovery_probe" \
     "$here/helper-check.sh" "$here/module-check.sh" "$here/sshd-check.sh" "$here/roles-check.sh" "$here/hello.py" \
-    "$here/discovery-check.py" "$here/metrics-check.py" "$here/notify-check.sh" "$here/notify-check.py" "$here/checks-check.sh" "$here/checks-check.py" "$here/repo-check.sh" "$here/scrape-check.sh" "$here/logs-check.sh" "$here/logs-search.py" "$here/certificate-check.sh" "$here/reconcile-check.sh" "$here/blueprint-check.sh" "$here/deploy-check.sh" "$here/build-check.sh" check@127.0.0.1:
+    "$here/discovery-check.py" "$here/processes-check.py" "$here/metrics-check.py" "$here/notify-check.sh" "$here/notify-check.py" "$here/checks-check.sh" "$here/checks-check.py" "$here/repo-check.sh" "$here/scrape-check.sh" "$here/logs-check.sh" "$here/logs-search.py" "$here/certificate-check.sh" "$here/reconcile-check.sh" "$here/blueprint-check.sh" "$here/deploy-check.sh" "$here/build-check.sh" check@127.0.0.1:
 guest 'sudo apt-get update -q && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./node.deb'
 guest 'sleep 2'
 
@@ -88,6 +88,9 @@ if [ "$expect" = supported ]; then
     }
     echo "== the discovery module reports the server, and that there is no Docker to ask"
     discovered
+    echo "== an operator gets the processes of every user, without their secrets"
+    guest 'sudo useradd --no-create-home --groups porthmos,porthmos-operator ps-check &&
+        sudo -u ps-check python3 - /run/porthmos-node/node.sock <processes-check.py'
     echo "== and reading it gets nothing killed by seccomp"
     # Two readings more. 1326 is the kernel's audit record of a seccomp kill.
     guest 'sleep 12; ! sudo journalctl -k --no-pager | grep -m3 type=1326'

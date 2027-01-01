@@ -6,7 +6,7 @@
 
 use std::{convert::Infallible, future::Future, path::PathBuf, time::Duration};
 
-use porthmos_api::discovery::MAX_REPORT_BYTES;
+use porthmos_api::{MAX_MESSAGE_BYTES, discovery::MAX_REPORT_BYTES, processes};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{
@@ -69,6 +69,9 @@ pub fn supervise(name: &str, socket: PathBuf, limits: Limits, bus: Bus) -> impl 
                     bus.unlink(name);
                     // Whatever it last read is not current any more.
                     bus.set_report(name, None);
+                    if name == DISCOVERY {
+                        bus.set_processes(Vec::new());
+                    }
                     if alive {
                         // Nobody listening is not a failure.
                         let _ =
@@ -91,6 +94,8 @@ pub fn supervise(name: &str, socket: PathBuf, limits: Limits, bus: Bus) -> impl 
 async fn listen(from: OwnedReadHalf, name: &str, silence: Duration, bus: &Bus, alive: &mut bool) -> &'static str {
     let mut from = BufReader::new(from);
     let mut line = Vec::new();
+    // The pages of the process list so far.
+    let mut pages = Vec::new();
     loop {
         line.clear();
         // As long as an event first; only a report or an answer may go on.
@@ -108,6 +113,8 @@ async fn listen(from: OwnedReadHalf, name: &str, silence: Duration, bus: &Bus, a
                 }
             } else if most == MAX_EVENT_BYTES && line.starts_with(bus::REPORT) {
                 most = bus::REPORT.len() + MAX_REPORT_BYTES + 1;
+            } else if most == MAX_EVENT_BYTES && line.starts_with(bus::PROCESSES) {
+                most = bus::PROCESSES.len() + MAX_MESSAGE_BYTES + 1;
             } else if most == MAX_EVENT_BYTES && line.starts_with(bus::ANSWER) {
                 most = MAX_ANSWER_BYTES;
             } else {
@@ -137,6 +144,12 @@ async fn listen(from: OwnedReadHalf, name: &str, silence: Duration, bus: &Bus, a
             }
             continue;
         }
+        if let Some(page) = line.strip_prefix(bus::PROCESSES) {
+            if name == DISCOVERY {
+                take_page(bus, &mut pages, page.trim_ascii_end());
+            }
+            continue;
+        }
         if let Some(answer) = line.strip_prefix(bus::ANSWER) {
             bus.answered(name, answer.strip_suffix(b"\n").unwrap_or(answer));
             continue;
@@ -147,6 +160,27 @@ async fn listen(from: OwnedReadHalf, name: &str, silence: Duration, bus: &Bus, a
             // Not the line itself: it could forge lines in our log.
             None => tracing::warn!("module {name}: ignored a line that is not an event"),
         }
+    }
+}
+
+/// The most pages of one process list: twice what the longest command lines need.
+const MAX_PROCESS_PAGES: usize = 64;
+
+/// Checked like a peer's. The list is kept once its last page is here.
+fn take_page(bus: &Bus, pages: &mut Vec<processes::Message>, page: &[u8]) {
+    let more = match processes::decode(page) {
+        Ok(page @ processes::Message::ProcessesPage { more, .. }) if pages.len() < MAX_PROCESS_PAGES => {
+            pages.push(page);
+            more
+        }
+        _ => {
+            tracing::warn!("module {DISCOVERY} sent a process list we cannot read");
+            pages.clear();
+            return;
+        }
+    };
+    if !more {
+        bus.set_processes(std::mem::take(pages));
     }
 }
 
