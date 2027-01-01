@@ -364,7 +364,7 @@ fn deployable(app: &porthmos_manifest::App) -> Option<App> {
         commit: build.commit.clone(),
         folder: build.folder.clone(),
     });
-    Some(App { image: app.image.clone().unwrap_or_default(), build, ports: ports.collect(), env: env.collect() })
+    Some(App { image: app.image.clone(), build, ports: ports.collect(), env: env.collect() })
 }
 
 /// The longest a failed poll waits, in seconds, unless `every` is longer.
