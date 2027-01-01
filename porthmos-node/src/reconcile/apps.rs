@@ -1,4 +1,5 @@
-//! The apps of an approved plan, brought to the server through `porthmos-deploy` (see `deploy`).
+//! The blueprints and apps of an approved plan, brought to the server through `porthmos-blueprints` and
+//! `porthmos-deploy` (see `blueprints` and `deploy`).
 //!
 //! Only what is in an approved row is ever started or taken away: a `desired` entry, which an operator can
 //! write, is never read from here. Each app is tried once for each approval. One that fails or is found gone
@@ -6,7 +7,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -22,6 +23,7 @@ use tokio::time::{Instant, sleep};
 
 use super::{Stage, State, begin, conflicts, failed, load, routes_of, save};
 use crate::{
+    blueprints::{self, NoReply},
     bus::{Bus, Event},
     control::{self, Kind},
     deploy::{self, Reply, Request, Running},
@@ -65,6 +67,23 @@ impl Deployed {
     }
 }
 
+/// One approved blueprint and what became of it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Built {
+    pub name: String,
+    pub version: u32,
+    pub state: Step,
+    pub error: Option<String>,
+    /// The ids of the steps that changed something.
+    pub changed: Vec<String>,
+}
+
+impl Built {
+    pub fn new(name: &str, version: u32) -> Self {
+        Self { name: name.into(), version, state: Step::Pending, error: None, changed: Vec::new() }
+    }
+}
+
 /// The desired entry that is written once the apps are there, so a route never comes before its app.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Waiting {
@@ -74,6 +93,7 @@ pub(super) struct Waiting {
 }
 
 enum Work {
+    Blueprint { entry: String, name: String, version: u32 },
     Apply { environment: String, name: String, app: App, versions: BTreeMap<String, u64> },
     Remove { environment: String, name: String },
     Routes,
@@ -92,11 +112,22 @@ pub(super) fn projects(db: &Connection) -> Result<Vec<String>, Error> {
     rows.collect::<Result<_, _>>().map_err(failed)
 }
 
-/// The next thing to do, skipping what is in `later`. First the removals that hold a port a new app needs,
+/// The next thing to do, skipping what is in `later`. First the blueprints, and nothing more of a project one of
+/// whose blueprints failed. Then the removals that hold a port a new app needs,
 /// then the apps, then the routes, then the other removals.
 fn next(db: &Connection, later: &BTreeSet<String>) -> Result<Option<Found>, Error> {
     for project in projects(db)? {
         let Some(approved) = load(db, &project)?.and_then(|state| state.approved) else { continue };
+        let unbuilt = approved.blueprints.iter().filter(|(_, one)| one.state == Step::Pending);
+        // In the order they need each other in.
+        let place = |one: &Built| blueprints::builtin(&one.name).map_or(usize::MAX, |(at, _)| at);
+        if let Some((entry, one)) = unbuilt.min_by_key(|(_, one)| place(one)) {
+            let work = Work::Blueprint { entry: entry.clone(), name: one.name.clone(), version: one.version };
+            return Ok(Some(Found { project, plan: approved.plan, work }));
+        }
+        if approved.blueprints.values().any(|one| one.state == Step::Failed) {
+            continue;
+        }
         let apps = approved.apps.iter().flatten();
         let mut pending = apps.filter(|(_, app)| matches!(app.state, Step::Pending | Step::Pulling)).peekable();
         let needed: BTreeSet<u16> =
@@ -155,6 +186,8 @@ fn write_routes(db: &mut Connection, log: &AuditLog, project: &str) -> Result<Ve
     } else {
         after.insert("routes".into(), serde_json::to_value(&routes).map_err(failed)?);
     }
+    // Blueprints and no routes: a server without Caddy would never hear from the proxy.
+    let unrouted = !approved.blueprints.is_empty() && had.is_empty() && routes.is_empty();
     approved.routes = routes;
 
     let code = approved.apps.iter().flatten().find_map(|(_, one)| one.error.clone());
@@ -166,12 +199,49 @@ fn write_routes(db: &mut Connection, log: &AuditLog, project: &str) -> Result<Ve
         control::change_in(&change, log, &waiting.by, Kind::Desired, &name, Some(&Value::Object(after).to_string()))?;
         if let Some(code) = code {
             (approved.state, approved.error) = (Stage::Failed, Some(code));
+        } else if unrouted {
+            approved.state = Stage::Applied;
         }
     }
     let mut events = Vec::new();
     super::tell(project, Some(&old), &state, &mut events);
     save(&change, project, &state)?;
     change.commit().map_err(failed)?;
+    Ok(events)
+}
+
+/// Takes in what a blueprint came to. One that failed stops its approval: nothing after it is run, and neither
+/// apps nor routes are touched. Nothing is reverted.
+fn built(
+    db: &mut Connection, project: &str, plan: &str, entry: &str, outcome: Result<Vec<String>, (String, Vec<String>)>,
+) -> Result<Vec<Event>, Error> {
+    let mut events = Vec::new();
+    record(db, project, plan, |state| {
+        let old = state.clone();
+        let Some(approved) = &mut state.approved else { return };
+        let Some(one) = approved.blueprints.get_mut(entry) else { return };
+        match outcome {
+            Ok(changed) => (one.state, one.changed) = (Step::Applied, changed),
+            Err((code, changed)) => {
+                (one.state, one.error, one.changed) = (Step::Failed, Some(code.clone()), changed);
+                (approved.state, approved.error) = (Stage::Failed, Some(code));
+                let not_run = || Some("reconcile.not_run".to_owned());
+                for one in approved.blueprints.values_mut().filter(|one| one.state == Step::Pending) {
+                    (one.state, one.error) = (Step::Failed, not_run());
+                }
+                for (_, app) in approved.apps.iter_mut().flatten() {
+                    if matches!(app.state, Step::Pending | Step::Pulling) {
+                        (app.state, app.error) = (Step::Failed, not_run());
+                    }
+                }
+                // The routes stay as they are, which is what is now approved of them.
+                let before = approved.waiting.take().and_then(|waiting| waiting.before);
+                let before = before.and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok());
+                approved.routes = before.as_ref().and_then(routes_of).unwrap_or_default();
+            }
+        }
+        super::tell(project, Some(&old), state, &mut events);
+    })?;
     Ok(events)
 }
 
@@ -262,6 +332,13 @@ fn values(
     Ok(Ok(values))
 }
 
+/// Where the two root services listen.
+#[derive(Clone)]
+pub struct Sockets {
+    pub deploy: PathBuf,
+    pub blueprints: PathBuf,
+}
+
 /// What the loop remembers between two turns.
 #[derive(Default)]
 pub(super) struct Driver {
@@ -270,15 +347,33 @@ pub(super) struct Driver {
 }
 
 impl Driver {
-    /// Does one thing, asking the service at `socket`. `Ok(true)` when there may be more at once.
+    /// Does one thing, asking the service at its socket. `Ok(true)` when there may be more at once.
     pub(super) async fn turn(
-        &mut self, store: &Arc<Secrets>, log: &AuditLog, socket: &Path, send: &(dyn Fn(Event) + Send + Sync),
+        &mut self, store: &Arc<Secrets>, log: &AuditLog, sockets: &Sockets, send: &(dyn Fn(Event) + Send + Sync),
     ) -> Result<bool, Failure> {
+        let socket = sockets.deploy.as_path();
         let database = store.database();
         let locked = || database.lock().expect("no holder of the lock panics");
         let found = next(&locked(), &self.later)?;
         let Some(Found { project, plan, work }) = found else { return Ok(false) };
         match work {
+            Work::Blueprint { entry, name, version } => {
+                let request = blueprints::Request { name, version, plan: plan.clone() };
+                let outcome = match blueprints::ask(&sockets.blueprints, &request).await {
+                    Ok(blueprints::Reply::Done(changed)) => Ok(changed),
+                    Ok(blueprints::Reply::Failed { code, changed }) => Err((code, changed)),
+                    // Part of it may have run, so it is not tried again without a new approval.
+                    Err(NoReply::Lost) => Err(("blueprint.interrupted".into(), Vec::new())),
+                    Err(NoReply::Away) => {
+                        record(&mut locked(), &project, &plan, |state| {
+                            let one = state.approved.as_mut().and_then(|approved| approved.blueprints.get_mut(&entry));
+                            one.into_iter().for_each(|one| one.error = Some("blueprint.unavailable".into()));
+                        })?;
+                        return Err(Failure::Away);
+                    }
+                };
+                built(&mut locked(), &project, &plan, &entry, outcome)?.into_iter().for_each(send);
+            }
             Work::Routes => write_routes(&mut locked(), log, &project)?.into_iter().for_each(send),
             Work::Apply { environment, name, app, versions } => {
                 let mark = |state: &mut State, step, error: Option<String>| {
@@ -334,7 +429,7 @@ impl Driver {
 }
 
 /// Runs for as long as the Node does.
-pub async fn run(store: Arc<Secrets>, log: AuditLog, bus: Bus, socket: PathBuf) {
+pub async fn run(store: Arc<Secrets>, log: AuditLog, bus: Bus, sockets: Sockets) {
     let database = store.database();
     let send = {
         let bus = bus.clone();
@@ -344,7 +439,7 @@ pub async fn run(store: Arc<Secrets>, log: AuditLog, bus: Bus, socket: PathBuf) 
     let mut driver = Driver::default();
     let mut look = Instant::now();
     loop {
-        match driver.turn(&store, &log, &socket, &send).await {
+        match driver.turn(&store, &log, &sockets, &send).await {
             Ok(true) => continue,
             Ok(false) => sleep(EVERY).await,
             Err(Failure::Away) => sleep(AGAIN).await,
@@ -356,7 +451,7 @@ pub async fn run(store: Arc<Secrets>, log: AuditLog, bus: Bus, socket: PathBuf) 
         let any = || deployed(&database.lock().expect("no holder of the lock panics")).unwrap_or(false);
         if Instant::now() >= look && any() {
             look = Instant::now() + LOOK;
-            if let Ok(Reply::Apps(running)) = deploy::ask(&socket, &Request::Report {}).await {
+            if let Ok(Reply::Apps(running)) = deploy::ask(&sockets.deploy, &Request::Report {}).await {
                 match looked(&mut database.lock().expect("no holder of the lock panics"), &running) {
                     Ok(events) => events.into_iter().for_each(&send),
                     Err(error) => tracing::warn!("cannot deploy: {error}"),

@@ -312,13 +312,17 @@ impl Server {
 async fn a_poll_fetches_only_a_moved_branch_and_reports_this_hosts_routes() {
     let server = Server::new();
     server.commit("project.toml", &PROJECT.replace("\"web1\"", "\"web1\", \"web2\""));
-    server.commit("env/dev.toml", ROUTED);
+    let blueprints = "[blueprints.web]\nhosts = [\"web1\"]\nsource = \"builtin:caddy\"\nversion = 2\n\
+        [blueprints.elsewhere]\nhosts = [\"web2\"]\nsource = \"builtin:caddy\"\nversion = 2\n";
+    server.commit("env/dev.toml", &format!("{ROUTED}\n{blueprints}"));
     let (named, mut state) = (watched(&server), Poll::default());
 
     let first = server.poll(&named, &mut state).await;
     assert_eq!(first.error, None);
     assert_eq!(first.routes.as_ref().unwrap().keys().collect::<Vec<_>>(), ["a.example.com"]);
     assert_eq!(first.not_applied, ["app/db secret files"]);
+    assert_eq!(first.blueprints.keys().collect::<Vec<_>>(), ["web"], "this host's only");
+    assert_eq!((first.blueprints["web"].source.as_str(), first.blueprints["web"].version), ("builtin:caddy", 2));
     assert_eq!(first.apps.keys().collect::<Vec<_>>(), ["db", "web"]);
     assert_eq!(first.apps["db"], None);
     let web = first.apps["web"].as_ref().unwrap();

@@ -11,6 +11,9 @@ rust-version.workspace = true
 [dependencies]
 porthmos-api.workspace = true
 porthmos-audit.workspace = true
+async-trait.workspace = true
+porthmos-blueprint.workspace = true
+porthmos-exec.workspace = true
 chrono.workspace = true
 porthmos-manifest.workspace = true
 porthmos-module-checks = { path = "../porthmos-module-checks" }
@@ -66,6 +69,7 @@ systemd-units = [
     # Socket-activated: it serves on the socket systemd holds.
     { unit-name = "porthmos-helper", enable = true },
     { unit-name = "porthmos-deploy", enable = true },
+    { unit-name = "porthmos-blueprints", enable = true },
     # Socket-activated: one start for each build.
     { unit-name = "porthmos-build", enable = true },
 ]

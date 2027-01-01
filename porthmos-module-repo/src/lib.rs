@@ -25,7 +25,7 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-pub use entry::{App, Config, MAX_REPOS, Named, Polled, Port, Repo, Route, SECRETS, Tls, project_name};
+pub use entry::{App, Blueprint, Config, MAX_REPOS, Named, Polled, Port, Repo, Route, SECRETS, Tls, project_name};
 pub use fetch::{Fetcher, LIMITS, Limits, Users};
 
 /// How the module announces `repo.read` and `repo.failed`, with the project's name.
@@ -253,10 +253,13 @@ async fn poll(fetcher: &Fetcher, named: &Named, state: &mut Poll, publish: &Publ
     state.failures = if reached { 0 } else { state.failures.saturating_add(1) };
     let environment = repo.environment.clone().unwrap_or_default();
     let host = repo.host.clone().unwrap_or_default();
-    let (mut routes, mut apps, mut not_applied) = (None, BTreeMap::new(), Vec::new());
+    let (mut routes, mut apps, mut blueprints, mut not_applied) = (None, BTreeMap::new(), BTreeMap::new(), Vec::new());
     if bad.is_none() && have.is_some() {
         match read_host(&fetcher.checkout(Path::new(&named.name)), &environment, &host) {
-            Ok(read) => (routes, apps, not_applied) = (Some(read.routes), read.apps, read.not_applied),
+            Ok(read) => {
+                (routes, apps, blueprints) = (Some(read.routes), read.apps, read.blueprints);
+                not_applied = read.not_applied;
+            }
             Err(code) => error = error.or(Some(code.into())),
         }
     }
@@ -277,6 +280,7 @@ async fn poll(fetcher: &Fetcher, named: &Named, state: &mut Poll, publish: &Publ
         commit: bad.or(have),
         routes,
         apps,
+        blueprints,
         not_applied,
         error,
     }
@@ -285,10 +289,11 @@ async fn poll(fetcher: &Fetcher, named: &Named, state: &mut Poll, publish: &Publ
 struct ForHost {
     routes: BTreeMap<String, Route>,
     apps: BTreeMap<String, Option<App>>,
+    blueprints: BTreeMap<String, Blueprint>,
     not_applied: Vec<String>,
 }
 
-/// From the checkout: the routes and apps on `host`, and the names of what else is meant for it.
+/// From the checkout: the routes, apps and blueprints for `host`, and the names of what else is meant for it.
 fn read_host(checkout: &Path, environment: &str, host: &str) -> Result<ForHost, &'static str> {
     let manifest = porthmos_manifest::load(checkout).map_err(|_| "repo.invalid")?;
     // A mistyped name must not read as "no routes", which would take every route away.
@@ -322,14 +327,23 @@ fn read_host(checkout: &Path, environment: &str, host: &str) -> Result<ForHost, 
         return Err("repo.too_large");
     }
     let secret = apps.iter().filter(|(_, app)| app.is_none()).map(|(name, _)| format!("app/{name} secret files"));
-    let blueprints = environment.blueprints.iter().filter(|(_, blueprint)| here(&blueprint.hosts));
-    let mut not_applied: Vec<String> = secret.chain(blueprints.map(|(name, _)| format!("blueprint/{name}"))).collect();
+    // Only what each names: a file of the repository is never read for the Node.
+    let blueprints: BTreeMap<String, Blueprint> = environment
+        .blueprints
+        .iter()
+        .filter(|(_, blueprint)| here(&blueprint.hosts))
+        .map(|(name, one)| (name.clone(), Blueprint { source: one.source.clone(), version: one.version }))
+        .collect();
+    if blueprints.len() > MAX_BLUEPRINTS || blueprints.values().any(|one| one.source.len() > 80) {
+        return Err("repo.too_large");
+    }
+    let mut not_applied: Vec<String> = secret.collect();
     if not_applied.len() > MAX_NOT_APPLIED {
         let more = not_applied.len() - MAX_NOT_APPLIED;
         not_applied.truncate(MAX_NOT_APPLIED);
         not_applied.push(format!("and {more} more"));
     }
-    Ok(ForHost { routes, apps, not_applied })
+    Ok(ForHost { routes, apps, blueprints, not_applied })
 }
 
 /// The app as it is deployed, or `None` when it needs secret files. A secret variable stays a reference: the
@@ -351,6 +365,7 @@ const MAX_WAIT: u64 = 900;
 /// So that the routes still fit in a desired body, and the report in one line.
 const MAX_ROUTES_BYTES: usize = 30 * 1024;
 const MAX_NOT_APPLIED: usize = 64;
+const MAX_BLUEPRINTS: usize = 16;
 /// As many as one server takes, and so that they fit in a desired body beside the routes.
 const MAX_APPS: usize = 32;
 const MAX_APPS_BYTES: usize = 24 * 1024;
