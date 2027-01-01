@@ -206,6 +206,24 @@ A second root service (`porthmos-node deploy`, units `porthmos-deploy.socket` an
 
 `sudo scripts/deploy-check.sh` checks this against a real Docker and systemd. CI runs it in the Debian and Ubuntu virtual machines.
 
+## Builds
+
+`porthmos-build` builds an image from a Dockerfile in a public Git repository, with a rootless Docker of its own. Nothing asks it yet: a manifest cannot name a build, and what it builds stays in its own Docker. It needs the distribution's packages, which the Node's package only suggests:
+
+```sh
+sudo apt install docker.io docker-buildx uidmap slirp4netns rootlesskit   # Debian: also docker-cli
+```
+
+- **Request:** one connection to `/run/porthmos-build.sock` (mode 0600, the Node's user's; the peer is checked again), one line, one answer: `{"operation":"build","name":"web","source":"https://host/path.git#ref:folder"}` gives `{"done":{"image":"sha256:…"}}` or `{"error":"build.…"}`. Only public repositories over HTTPS, without a login or a port. One build at a time; the next waits.
+- **Where it runs:** systemd starts the unit for that one build and everything ends with it: Docker, BuildKit, every step. It runs as `porthmos-build`, which the package gives one range of 65536 subordinate ids in `/etc/subuid` and `/etc/subgid`; a build step is never root on the server. The Node's folders and the other services' sockets are hidden from it.
+- **Network:** public addresses only. Private, link-local (cloud metadata) and carrier-grade NAT ranges are denied to the whole unit, and so is the server's loopback from a step. **The server's own public address is not denied.** Names are resolved through the server's `systemd-resolved` stub or a public resolver; without the stub, a private one is denied too and builds fail.
+- **Limits:** 30 minutes (`build.time_limit`), 2 GiB of memory without swap (`build.memory_limit`), one CPU, 10 GiB for everything in `/var/lib/porthmos-build` (`build.disk_limit`). The folder is measured every 5 seconds, so a fast write can pass the limit by what it writes in between. `sudo systemctl edit porthmos-build` changes them.
+- **Cache:** kept between builds, up to about half of the folder's limit. A folder over the limit loses the whole cache.
+- **Log:** the last build's output is in `/var/lib/porthmos-build/build.log`; requests are in `audit.jsonl` beside it. A build runs as the user that owns both, so one that broke out of Docker could change them.
+- **Less shut in than our other units.** Rootless Docker needs the setuid `newuidmap`, so this one unit has `NoNewPrivileges=no`, may make namespaces and has no system call filter. A hole in `newuidmap` or in the kernel's user namespaces is within reach of Docker's daemon here, not of a build step.
+
+`sudo scripts/build-check.sh` checks this against a real Docker and systemd. CI runs it in the Debian and Ubuntu virtual machines.
+
 ## Log search
 
 `porthmos-module-logs` searches a server's logs when asked: the journal, the files its owner lists and Docker's containers. Nothing is copied, stored or indexed. A file is listed on the server:

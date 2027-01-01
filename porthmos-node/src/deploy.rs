@@ -141,13 +141,13 @@ pub fn spec(app: &App, versions: &BTreeMap<String, u64>) -> String {
 
 /// A name from the manifest: a-z, 0-9 and -, at most 63. No dot, so that the parts of a container's name stay
 /// apart.
-fn name(text: &str) -> bool {
+pub(crate) fn name(text: &str) -> bool {
     (1..=63).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// An image of a public registry, as `(repository, tag or digest)`. Nothing that passes means anything in a
 /// request line.
-fn image(text: &str) -> Option<(&str, &str)> {
+pub(crate) fn image(text: &str) -> Option<(&str, &str)> {
     let lower = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
     // Parts between `/`: starts and ends with a letter or digit, so neither `..` nor an option.
     let part = |part: &str, more: &[u8]| {

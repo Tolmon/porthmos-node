@@ -1,0 +1,61 @@
+[Unit]
+Description=Porthmos build (one build in a rootless Docker of its own)
+Requires=porthmos-build.socket
+After=porthmos-build.socket
+# Started once for each build, however quickly they follow.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/porthmos-node build /var/lib/porthmos-build
+# Whatever ended it: a folder over its size loses the cache.
+ExecStopPost=/usr/bin/porthmos-node build-clean /var/lib/porthmos-build
+# Its socket comes from porthmos-build.socket.
+StandardOutput=journal
+StandardError=journal
+
+User=porthmos-build
+StateDirectory=porthmos-build
+StateDirectoryMode=0700
+RuntimeDirectory=porthmos-build
+RuntimeDirectoryMode=0700
+UMask=0077
+Environment=HOME=/var/lib/porthmos-build XDG_RUNTIME_DIR=/run/porthmos-build
+Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_NET=slirp4netns DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=true
+
+# The limits of a build. Docker, BuildKit and every step are in this unit; change them with `systemctl edit`.
+Environment=PORTHMOS_BUILD_SECONDS=1800 PORTHMOS_BUILD_DISK_MB=10240
+# Behind the time above, for a service that no longer keeps it.
+RuntimeMaxSec=35min
+# Once the service has ended, what is left is killed at once: a build step is the first process of its own namespace
+# and ignores a request to stop, so it would hold the unit until the time below. Docker's cache survives this.
+KillMode=mixed
+# Long enough for `ExecStopPost` to remove a full cache from a slow disk.
+TimeoutStopSec=5min
+MemoryMax=2G
+MemorySwapMax=0
+# The service lives on to say that a step was killed for its memory.
+OOMPolicy=continue
+CPUQuota=100%
+TasksMax=2048
+
+# No address of a private or link-local network, for all that runs here. 10.0.2.3 is the name server that
+# slirp4netns shows inside its own network; the server's own is reached through its loopback stub.
+IPAddressDeny=link-local multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 240.0.0.0/4 fc00::/7
+IPAddressAllow=10.0.2.3
+BindReadOnlyPaths=-/run/systemd/resolve/stub-resolv.conf:/etc/resolv.conf
+
+# Unlike our other units. Rootless Docker gets its user namespace from the setuid `newuidmap`, and every
+# setting that filters system calls would turn NoNewPrivileges back on: none is here.
+NoNewPrivileges=no
+# The most a setuid program here can have: what `newuidmap` and `newgidmap` need, and no more (without any one of
+# them they fail). The service itself, not being root, has none.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_OVERRIDE CAP_SYS_ADMIN
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+InaccessiblePaths=-/var/lib/porthmos-node -/var/lib/porthmos-node-key -/var/lib/porthmos-modules
+InaccessiblePaths=-/var/lib/porthmos-deploy -/var/lib/porthmos-helper -/var/lib/porthmos-caddy
+InaccessiblePaths=-/run/porthmos-node -/run/porthmos-modules -/run/porthmos-caddy
+InaccessiblePaths=-/run/porthmos-helper.sock -/run/porthmos-deploy.sock -/run/docker.sock -/run/containerd
