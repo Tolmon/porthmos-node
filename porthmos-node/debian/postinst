@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+#DEBHELPER#
+# Rootless Docker needs one range of subordinate ids. Taken above every range there is, once.
+if [ "$1" = configure ]; then
+    for file in /etc/subuid /etc/subgid; do
+        touch "$file"
+        grep -q '^porthmos-build:' "$file" && continue
+        start=$(awk -F: 'BEGIN { end = 100000 } $2 + $3 > end { end = $2 + $3 } END { printf "%.0f", end }' "$file")
+        printf 'porthmos-build:%s:65536\n' "$start" >>"$file"
+    done
+fi

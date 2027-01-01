@@ -1,0 +1,331 @@
+//! `porthmos-build`: builds one image with a rootless Docker, under its own user and its unit's limits.
+//!
+//! systemd starts it for one connection from the Node's user and it ends with that build. So the time limit, a
+//! crash and a stop all take the whole unit with them: Docker, BuildKit and every build step. The cache stays in
+//! the unit's state folder.
+//!
+//! A build runs what the repository says, so it is held by the unit, not by this code: no address of a private
+//! or link-local network, none of the server's loopback, none of the Node's files, and no Docker but its own.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+use porthmos_audit::{AuditLog, Outcome};
+use porthmos_ops::{Subject, SubjectKind};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::UnixListener,
+    time::{Instant, sleep, timeout},
+};
+
+use crate::{deploy, handler};
+
+/// Where the distribution's `docker.io` puts it.
+const DOCKERD: &str = "/usr/share/docker.io/contrib/dockerd-rootless.sh";
+/// How long Docker has to answer after its start.
+const READY: Duration = Duration::from_secs(60);
+const SEND_TIME: Duration = Duration::from_secs(10);
+const REQUEST_BYTES: u64 = 4 * 1024;
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "lowercase", deny_unknown_fields)]
+enum Request {
+    /// `source` is a public Git repository over HTTPS with a Dockerfile: `https://host/path.git[#ref[:folder]]`.
+    Build { name: String, source: String },
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Reply {
+    /// The image's id in the builder's own Docker, where it is `porthmos-build/<name>`.
+    Done { image: String },
+    /// A code.
+    Error(String),
+}
+
+/// A public repository and nothing that means anything else to Git, BuildKit or a shell.
+fn source(text: &str) -> bool {
+    let plain = |text: &str, more: &[u8]| text.bytes().all(|b| b.is_ascii_alphanumeric() || more.contains(&b));
+    let Some(rest) = text.strip_prefix("https://").filter(|_| text.len() <= 512) else { return false };
+    let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let Some((host, path)) = rest.split_once('/') else { return false };
+    // The rule for a registry's name: public by its look. Where it resolves to is the unit's to deny.
+    host.contains('.')
+        && plain(host, b".-")
+        && deploy::image(&format!("{host}/x")).is_some()
+        && path.ends_with(".git")
+        && plain(path, b"._-/")
+        && plain(fragment, b"._-/:")
+        && !fragment.starts_with('-')
+        && !text.contains("..")
+}
+
+/// What the unit says a build may take.
+struct Limits {
+    time: Duration,
+    /// Of everything in the state folder, the cache included.
+    disk_kib: u64,
+}
+
+impl Limits {
+    fn from_env() -> io::Result<Self> {
+        let number = |name: &str| {
+            let value = std::env::var(name).ok().and_then(|value| value.parse::<u64>().ok());
+            value.filter(|&value| value > 0).ok_or_else(|| io::Error::other(format!("{name} is not set")))
+        };
+        Ok(Self {
+            time: Duration::from_secs(number("PORTHMOS_BUILD_SECONDS")?),
+            disk_kib: number("PORTHMOS_BUILD_DISK_MB")?.saturating_mul(1024),
+        })
+    }
+}
+
+/// The size of `folder` in KiB, counted inside the user namespace: a build's files belong to subordinate ids that
+/// this user cannot look into.
+fn used(folder: &Path) -> Option<u64> {
+    let output = Command::new("rootlesskit").args(["du", "-skx"]).arg(folder).output().ok()?;
+    // Files that vanish while counted make `du` fail after it has said the sum.
+    String::from_utf8_lossy(&output.stdout).split_whitespace().next()?.parse().ok()
+}
+
+/// How often the kernel has killed a process of this unit for its memory.
+fn oom_kills() -> u64 {
+    let read = || {
+        let cgroup = fs::read_to_string("/proc/self/cgroup").ok()?;
+        let path = cgroup.lines().find_map(|line| line.strip_prefix("0::/"))?;
+        let events = fs::read_to_string(Path::new("/sys/fs/cgroup").join(path).join("memory.events")).ok()?;
+        events.lines().find_map(|line| line.strip_prefix("oom_kill "))?.parse().ok()
+    };
+    read().unwrap_or(0)
+}
+
+struct Builder {
+    state: PathBuf,
+    runtime: PathBuf,
+    limits: Limits,
+}
+
+impl Builder {
+    fn docker(&self) -> Command {
+        let mut docker = Command::new("docker");
+        docker.arg("-H").arg(format!("unix://{}", self.runtime.join("docker.sock").display()));
+        docker.env("DOCKER_CONFIG", &self.runtime);
+        docker
+    }
+
+    /// Why a running child has to be given up, if it has to.
+    fn over(&self, deadline: Instant, measure: bool) -> Option<&'static str> {
+        if Instant::now() >= deadline {
+            return Some("build.time_limit");
+        }
+        (measure && used(&self.state).is_some_and(|used| used > self.limits.disk_kib)).then_some("build.disk_limit")
+    }
+
+    async fn wait(&self, child: &mut Child, deadline: Instant) -> Result<(), &'static str> {
+        for turn in 1u32.. {
+            if let Some(status) = child.try_wait().map_err(unavailable)? {
+                return status.success().then_some(()).ok_or("build.failed");
+            }
+            // shortcut: the folder is walked every 5 s, so a build can pass the size by what it writes meanwhile;
+            // a filesystem quota would hold it exactly.
+            if let Some(code) = self.over(deadline, turn % 25 == 0) {
+                return Err(code);
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+        unreachable!("the turns do not end")
+    }
+
+    /// Starts Docker and builds. Docker is left running: the unit's end stops it.
+    async fn build(&self, name: &str, source: &str) -> Result<String, &'static str> {
+        let deadline = Instant::now() + self.limits.time;
+        let config = self.runtime.join("daemon.json");
+        // The cache is kept to half of what the folder may hold, so that a build has the other half.
+        let keep = format!("{}MB", self.limits.disk_kib / 2048);
+        let settings = json!({ "builder": { "gc": { "enabled": true, "defaultKeepStorage": keep } } });
+        fs::write(&config, settings.to_string()).map_err(unavailable)?;
+        let mut daemon = Command::new(DOCKERD)
+            .arg(format!("--config-file={}", config.display()))
+            .arg(format!("--data-root={}", self.state.join("docker").display()))
+            .stdin(Stdio::null())
+            .spawn()
+            .map_err(unavailable)?;
+        let started = Instant::now();
+        loop {
+            let mut ping = self.docker();
+            ping.args(["version"]).stdout(Stdio::null()).stderr(Stdio::null());
+            if ping.status().map_err(unavailable)?.success() {
+                break;
+            }
+            if daemon.try_wait().map_err(unavailable)?.is_some() || started.elapsed() > READY {
+                return Err("build.unavailable");
+            }
+            if let Some(code) = self.over(deadline, false) {
+                return Err(code);
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+        // Of the last build only. It is in the state folder, so the size limit holds it too.
+        let log = fs::File::create(self.state.join("build.log")).map_err(unavailable)?;
+        let id = self.runtime.join("image");
+        let tag = format!("porthmos-build/{name}");
+        let mut child = self
+            .docker()
+            // Without provenance, which carries the time: the same build is then the same image.
+            .args(["buildx", "build", "--load", "--progress=plain", "--provenance=false", "--tag", &tag, "--iidfile"])
+            .arg(&id)
+            .arg(source)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(unavailable)?)
+            .stderr(log)
+            .spawn()
+            .map_err(unavailable)?;
+        self.wait(&mut child, deadline).await?;
+        // A build that ended between two measures is held to the size too.
+        if let Some(code) = self.over(deadline, true) {
+            return Err(code);
+        }
+        // What the last build of this name left behind without a name.
+        let mut prune = self.docker();
+        prune.args(["image", "prune", "--force"]).stdout(Stdio::null());
+        if !prune.status().is_ok_and(|status| status.success()) {
+            tracing::warn!("cannot remove unused images");
+        }
+        fs::read_to_string(&id).map(|id| id.trim().to_owned()).map_err(unavailable)
+    }
+
+    async fn answer(&self, log: &AuditLog, uid: u32, request: Request) -> Reply {
+        let Request::Build { name, source: from } = request;
+        let subject = Subject::new(SubjectKind::System, format!("uid:{uid}"));
+        let write = |outcome, payload: Value| handler::append(log, &subject, "build.request", outcome, payload);
+        let refused = (!deploy::name(&name))
+            .then_some("build.name_invalid")
+            .or_else(|| (!source(&from)).then_some("build.source_refused"));
+        if let Some(code) = refused {
+            let _ = write(Outcome::Denied, json!({ "uid": uid, "code": code }));
+            return error(code);
+        }
+        let mut payload = json!({ "uid": uid, "name": name, "source": from });
+        // Written down before anything runs, or nothing does.
+        if write(Outcome::Ok, payload.clone()).is_err() {
+            return error("build.audit_failed");
+        }
+        let killed = oom_kills();
+        match self.build(&name, &from).await {
+            Ok(image) => Reply::Done { image },
+            Err(code) => {
+                let code = if oom_kills() > killed { "build.memory_limit" } else { code };
+                payload["code"] = json!(code);
+                let _ = write(Outcome::Failed, payload);
+                error(code)
+            }
+        }
+    }
+}
+
+fn error(code: &str) -> Reply {
+    Reply::Error(code.into())
+}
+
+fn unavailable(why: impl std::fmt::Display) -> &'static str {
+    tracing::warn!("build: {why}");
+    "build.unavailable"
+}
+
+fn folder(name: &str) -> io::Result<PathBuf> {
+    std::env::var_os(name).map(PathBuf::from).ok_or_else(|| io::Error::other(format!("{name} is not set")))
+}
+
+/// Serves the one connection systemd started this for, then ends.
+pub async fn run(state: &Path) -> io::Result<()> {
+    let user = nix::unistd::User::from_name(deploy::CALLER)?;
+    let caller = user.ok_or_else(|| io::Error::other(format!("there is no user {}", deploy::CALLER)))?.uid.as_raw();
+    let listener = crate::helper::passed()?.into_iter().next().expect("at least one was passed");
+    let listener = std::os::unix::net::UnixListener::from(listener);
+    listener.set_nonblocking(true)?;
+    let builder = Builder { state: state.into(), runtime: folder("XDG_RUNTIME_DIR")?, limits: Limits::from_env()? };
+    let log = AuditLog::open(&state.join("audit.jsonl"), chrono::Utc::now).map_err(io::Error::other)?;
+
+    // The package's install starts the unit with no one connected: it must not wait here, with the unit's time
+    // running, for a build that then gets what is left.
+    let Ok(accepted) = timeout(SEND_TIME, UnixListener::from_std(listener)?.accept()).await else { return Ok(()) };
+    let (stream, _) = accepted?;
+    let uid = stream.peer_cred()?.uid();
+    if uid != caller {
+        let subject = Subject::new(SubjectKind::System, format!("uid:{uid}"));
+        let payload = json!({ "uid": uid, "code": "build.caller_refused" });
+        let _ = handler::append(&log, &subject, "build.request", Outcome::Denied, payload);
+        return Ok(());
+    }
+    let mut stream = BufReader::new(stream);
+    let mut line = Vec::new();
+    let mut capped = (&mut stream).take(REQUEST_BYTES);
+    if !matches!(timeout(SEND_TIME, capped.read_until(b'\n', &mut line)).await, Ok(Ok(1..))) {
+        return Ok(());
+    }
+    let reply = match serde_json::from_slice::<Request>(&line).ok().filter(|_| line.last() == Some(&b'\n')) {
+        Some(request) => builder.answer(&log, uid, request).await,
+        None => error("build.bad_request"),
+    };
+    let mut reply = serde_json::to_vec(&reply)?;
+    reply.push(b'\n');
+    // The build is done either way; a caller that left loses only the answer.
+    let _ = timeout(SEND_TIME, stream.write_all(&reply)).await;
+    Ok(())
+}
+
+/// Run by the unit after it has stopped, whatever stopped it: a folder over its size loses the cache.
+pub fn clean(state: &Path) -> io::Result<()> {
+    let limits = Limits::from_env()?;
+    if used(state).is_none_or(|used| used <= limits.disk_kib) {
+        return Ok(());
+    }
+    tracing::warn!("the build folder is over its size: the cache is removed");
+    let status = Command::new("rootlesskit").args(["rm", "-rf"]).arg(state.join("docker")).status()?;
+    status.success().then_some(()).ok_or_else(|| io::Error::other("the cache could not be removed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_public_git_repositories_over_https_are_built() {
+        for good in [
+            "https://github.com/acme/shop.git",
+            "https://github.com/acme/shop.git#v1.2",
+            "https://git.example.org/a/b.git#main:web/app",
+        ] {
+            assert!(source(good), "{good}");
+        }
+        for bad in [
+            "",
+            "http://github.com/a/b.git",
+            "git://github.com/a/b.git",
+            "ssh://git@github.com/a/b.git",
+            "/srv/repo.git",
+            "https://github.com/a/b",
+            "https://github.com/a/b.tar.gz",
+            "https://user:pass@github.com/a/b.git",
+            "https://github.com:8443/a/b.git",
+            "https://127.0.0.1/a/b.git",
+            "https://[::1]/a/b.git",
+            "https://localhost/a/b.git",
+            "https://git.internal/a/b.git",
+            "https://nas.local/a/b.git",
+            "https://github.com/a/../b.git",
+            "https://github.com/a/b.git?x=1",
+            "https://github.com/a/b.git#-upload-pack=x",
+            "https://github.com/a/b.git#main#x",
+            "https://github.com/a/b.git x",
+        ] {
+            assert!(!source(bad), "{bad}");
+        }
+    }
+}

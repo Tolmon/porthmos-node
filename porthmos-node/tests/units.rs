@@ -155,3 +155,34 @@ fn the_nodes_unit_keeps_its_memory_off_the_disk_and_its_key_apart() {
         assert!(lines.contains(&expected), "no {expected}");
     }
 }
+
+/// The one unit that may gain privileges: rootless Docker needs the setuid `newuidmap`.
+#[test]
+fn only_the_build_unit_may_gain_privileges_and_it_reaches_no_private_network() {
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/debian");
+    let mut open = Vec::new();
+    for file in std::fs::read_dir(directory).unwrap() {
+        let file = file.unwrap().path();
+        if file.extension().is_some_and(|extension| extension == "service")
+            && !std::fs::read_to_string(&file).unwrap().lines().any(|line| line == "NoNewPrivileges=yes")
+        {
+            open.push(file.file_name().unwrap().to_string_lossy().into_owned());
+        }
+    }
+    assert_eq!(open, ["porthmos-node.porthmos-build.service"]);
+    let lines: Vec<&str> = include_str!("../debian/porthmos-node.porthmos-build.service").lines().collect();
+    for expected in [
+        "User=porthmos-build",
+        "NoNewPrivileges=no",
+        "MemoryMax=2G",
+        "CPUQuota=100%",
+        "RuntimeMaxSec=35min",
+        "KillMode=mixed",
+        "IPAddressAllow=10.0.2.3",
+        "ProtectSystem=strict",
+    ] {
+        assert!(lines.contains(&expected), "no {expected}");
+    }
+    assert!(lines.iter().any(|line| line.starts_with("IPAddressDeny=link-local ") && line.contains(" 10.0.0.0/8 ")));
+    assert_eq!(lines.iter().filter(|line| line.starts_with("IPAddressAllow")).count(), 1);
+}

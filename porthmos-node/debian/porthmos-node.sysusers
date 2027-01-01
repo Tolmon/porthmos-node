@@ -14,3 +14,5 @@ u porthmos-module-notify - "Porthmos module notify"
 u porthmos-module-checks - "Porthmos module checks"
 u porthmos-module-repo - "Porthmos module repo"
 u porthmos-module-logs - "Porthmos module logs"
+# Builds run as this user; the package gives it its subordinate ids.
+u porthmos-build - "Porthmos build" /var/lib/porthmos-build

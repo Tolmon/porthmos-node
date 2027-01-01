@@ -8,7 +8,7 @@ use std::{
 
 use porthmos_audit::AuditLog;
 use porthmos_node::{
-    CONNECTION_LIMIT, bridge, bus, checks, control, deploy, helper, logs, notify, owners, reconcile, repo,
+    CONNECTION_LIMIT, bridge, build, bus, checks, control, deploy, helper, logs, notify, owners, reconcile, repo,
     roles::{Gate, Groups},
     routes,
     secrets::Secrets,
@@ -124,11 +124,37 @@ async fn main() -> ExitCode {
         tracing::error!("porthmos-deploy cannot serve: {error}");
         return ExitCode::FAILURE;
     }
+    if args.next_if(|arg| arg == "build").is_some() {
+        let (Some(state), None) = (args.next().map(PathBuf::from), args.next()) else {
+            eprintln!("usage: porthmos-node build <state folder>");
+            return ExitCode::from(2);
+        };
+        return match build::run(&state).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                tracing::error!("porthmos-build cannot serve: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.next_if(|arg| arg == "build-clean").is_some() {
+        let (Some(state), None) = (args.next().map(PathBuf::from), args.next()) else {
+            eprintln!("usage: porthmos-node build-clean <state folder>");
+            return ExitCode::from(2);
+        };
+        return match build::clean(&state) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                tracing::error!("cannot keep the build folder to its size: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let (Some(path), Some(database), None) =
         (args.next().map(PathBuf::from), args.next().map(PathBuf::from), args.next())
     else {
         eprintln!(
-            "usage: porthmos-node <socket path> <database path> | bridge [socket path] | control <database path> ... | secret set <database path> <reference> | helper <audit log path> | deploy <audit log path> | recover-owner <account>"
+            "usage: porthmos-node <socket path> <database path> | bridge [socket path] | control <database path> ... | secret set <database path> <reference> | helper <audit log path> | deploy <audit log path> | build <state folder> | build-clean <state folder> | recover-owner <account>"
         );
         return ExitCode::from(2);
     };

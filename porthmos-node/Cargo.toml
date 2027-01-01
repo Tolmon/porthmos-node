@@ -50,6 +50,8 @@ copyright = "2026 Smyrnis Giannis"
 license-file = ["../LICENSE", "0"]
 section = "admin"
 depends = "$auto, ca-certificates, git, openssh-client, systemd, default-dbus-system-bus | dbus-system-bus"
+# For builds only, and not recommended: apt would install a Docker daemon on every server.
+suggests = "docker.io, docker-buildx, docker-cli, rootlesskit, slirp4netns, uidmap"
 maintainer-scripts = "debian/"
 systemd-units = [
     { enable = true },
@@ -64,6 +66,8 @@ systemd-units = [
     # Socket-activated: it serves on the socket systemd holds.
     { unit-name = "porthmos-helper", enable = true },
     { unit-name = "porthmos-deploy", enable = true },
+    # Socket-activated: one start for each build.
+    { unit-name = "porthmos-build", enable = true },
 ]
 assets = [
     ["target/release/porthmos-node", "usr/bin/", "755"],
