@@ -5,7 +5,8 @@
 //! someone on the server approves it by its id, which covers the commit and the exact entry before and after:
 //! the plan is made again at approval, and any change in either gives another id.
 //!
-//! Apps are planned and approved the same way, and `apps` brings them to the server.
+//! Blueprints and apps are planned and approved the same way, and `apps` brings them to the server: first the
+//! blueprints, then the apps, then the routes, stopping at a blueprint that fails.
 
 use std::{
     collections::BTreeMap,
@@ -25,17 +26,17 @@ use sha2::{Digest, Sha256};
 use tokio::{sync::broadcast::error::RecvError, time::interval};
 
 use crate::{
-    PROXY,
+    PROXY, blueprints,
     bus::{Bus, Event},
     control::{self, Kind},
     deploy, handler, secrets,
 };
-use apps::{Deployed, Step, Waiting};
+use apps::{Built, Deployed, Step, Waiting};
 
 mod apps;
 mod report;
 
-pub use apps::run as run_apps;
+pub use apps::{Sockets, run as run_apps};
 pub(crate) use report::page;
 
 /// How soon a poll, a change of the desired state and the proxy's answer are seen.
@@ -68,6 +69,9 @@ struct Plan {
     apps_changed: BTreeMap<String, Shown>,
     #[serde(default)]
     apps_removed: Vec<String>,
+    /// Those that will run, by their name in the manifest.
+    #[serde(default)]
+    blueprints: BTreeMap<String, Steps>,
     #[serde(default)]
     warnings: Vec<String>,
     not_applied: Vec<String>,
@@ -87,6 +91,15 @@ impl From<&App> for Shown {
     }
 }
 
+/// A blueprint as a plan shows it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Steps {
+    name: String,
+    version: u32,
+    /// Each step's title.
+    steps: Vec<String>,
+}
+
 /// What approving a plan does.
 struct Change {
     /// The desired entry as it will be.
@@ -94,6 +107,7 @@ struct Change {
     routes: Routes,
     /// Every app the server will have; `None` for a project that never had one.
     apps: Option<BTreeMap<String, Deployed>>,
+    blueprints: BTreeMap<String, Built>,
     /// Apps still to be taken away, as `<environment>/<name>`, with the ports they hold.
     remove: BTreeMap<String, Vec<u16>>,
 }
@@ -120,6 +134,8 @@ struct Approved {
     apps: Option<BTreeMap<String, Deployed>>,
     #[serde(default)]
     remove: BTreeMap<String, Vec<u16>>,
+    #[serde(default)]
+    blueprints: BTreeMap<String, Built>,
     #[serde(default)]
     waiting: Option<Waiting>,
 }
@@ -176,6 +192,8 @@ fn believable(polled: &Polled) -> bool {
         && polled.routes.iter().flatten().all(|(_, route)| plain(&route.app, b"-"))
         && polled.apps.len() <= deploy::MAX_APPS
         && polled.apps.keys().all(|name| plain(name, b"-"))
+        && polled.blueprints.len() <= 16
+        && polled.blueprints.iter().all(|(name, one)| plain(name, b"-") && plain(&one.source, b"-_.:/"))
 }
 
 /// The secrets an app names, as variable to newest version, if the app can be taken. A project names only its
@@ -255,6 +273,44 @@ fn plan(
             }
         }
     }
+    let built = approved.filter(|_| same).map(|approved| &approved.blueprints);
+    let (mut blueprints, mut to_run) = (BTreeMap::new(), BTreeMap::new());
+    for (entry, wanted) in &polled.blueprints {
+        let one = built.and_then(|built| built.get(entry));
+        let taken = match wanted.source.strip_prefix("builtin:") {
+            // A file of the repository would be any command as root.
+            None => Err("blueprint.own_refused".to_owned()),
+            Some(name) => match blueprints::builtin(name) {
+                None => Err("blueprint.unknown".to_owned()),
+                Some((_, found)) if found.version() != wanted.version => {
+                    Err(format!("blueprint.version (built in: {})", found.version()))
+                }
+                Some((_, found)) => Ok(found),
+            },
+        };
+        match taken {
+            Err(why) => {
+                not_applied.push(format!("blueprint/{entry} {why}"));
+                // What was run is still known.
+                if let Some(one) = one.filter(|one| one.state == Step::Applied) {
+                    blueprints.insert(entry.clone(), one.clone());
+                }
+            }
+            Ok(found) => match one {
+                Some(one)
+                    if one.name == found.name() && one.version == found.version() && one.state != Step::Failed =>
+                {
+                    blueprints.insert(entry.clone(), one.clone());
+                }
+                _ => {
+                    let steps = found.steps().iter().map(|step| step.title.clone()).collect();
+                    let shown = Steps { name: found.name().into(), version: found.version(), steps };
+                    to_run.insert(entry.clone(), shown);
+                    blueprints.insert(entry.clone(), Built::new(found.name(), found.version()));
+                }
+            },
+        }
+    }
     let gone = had.into_iter().flatten().filter(|(app_name, _)| !same || !polled.apps.contains_key(*app_name));
     let old_environment = approved.map(|approved| approved.environment.as_str()).unwrap_or_default();
     let mut remove = approved.map(|approved| approved.remove.clone()).unwrap_or_default();
@@ -266,7 +322,7 @@ fn plan(
     }
     remove.retain(|key, _| key.split_once('/').is_none_or(|(of, app)| of != environment || !apps.contains_key(app)));
     let apps_work = !(apps_added.is_empty() && apps_changed.is_empty() && apps_removed.is_empty());
-    if current == *target && !apps_work {
+    if current == *target && !apps_work && to_run.is_empty() {
         return Ok(None);
     }
 
@@ -292,10 +348,25 @@ fn plan(
         return Err("reconcile.too_large".into());
     }
     let changes: Vec<&String> = apps_added.keys().chain(apps_changed.keys()).chain(&apps_removed).collect();
+    let named: BTreeMap<&String, (&String, u32)> =
+        blueprints.iter().map(|(entry, one)| (entry, (&one.name, one.version))).collect();
     // All that an approval stands for: of secrets the versions, never the values.
     let versions: BTreeMap<&String, &BTreeMap<String, u64>> =
         apps.iter().flatten().map(|(name, one)| (name, &one.secrets)).collect();
-    let bound = json!([name, repo.url, repo.branch, host, commit, before, after, not_applied, changes, versions]);
+    let bound = json!([
+        name,
+        repo.url,
+        repo.branch,
+        host,
+        commit,
+        before,
+        after,
+        not_applied,
+        changes,
+        versions,
+        named,
+        to_run
+    ]);
     let new = |(host, _): &(&String, &Route)| !current.contains_key(*host);
     let owned = |(host, route): (&String, &Route)| (host.clone(), route.clone());
     let mut warnings: Vec<String> = apps_added
@@ -326,10 +397,11 @@ fn plan(
         apps_added,
         apps_changed,
         apps_removed,
+        blueprints: to_run,
         warnings,
         not_applied,
     };
-    Ok(Some((plan, Change { body: after, routes: target.clone(), apps, remove })))
+    Ok(Some((plan, Change { body: after, routes: target.clone(), apps, blueprints, remove })))
 }
 
 /// Whether the proxy would take `routes` as the entry `name`, beside every other entry's: it refuses all of them
@@ -478,6 +550,7 @@ fn step(db: &mut Connection, polls: Vec<Vec<u8>>, served: Option<&Served>, now: 
             && approved.waiting.is_none()
             && approved.error.as_deref() != Some("reconcile.stale")
             && approved.apps.iter().flatten().all(|(_, one)| one.state == Step::Applied)
+            && approved.blueprints.values().all(|one| one.state == Step::Applied)
         {
             approved.state = if served.failure.is_none() { Stage::Applied } else { Stage::Failed };
             approved.error = served.failure.clone();
@@ -548,7 +621,8 @@ pub fn approve(db: &mut Connection, log: &AuditLog, by: &Subject, id: &str) -> R
         .ok_or_else(|| stale("the repository or this server has changed since: see `status`".into()))?;
     let name = format!("{project}/{}", polled.environment);
     // With apps to bring up first, the entry is written by `apps` when they are there.
-    let defer = !(plan.apps_added.is_empty() && plan.apps_changed.is_empty() && plan.apps_removed.is_empty())
+    let defer = !plan.blueprints.is_empty()
+        || !(plan.apps_added.is_empty() && plan.apps_changed.is_empty() && plan.apps_removed.is_empty())
         || state.approved.as_ref().is_some_and(|approved| approved.waiting.is_some());
     let query = "SELECT body FROM item WHERE kind = 'desired' AND name = ?1";
     let before: Option<String> = change.query_row(query, [&name], |row| row.get(0)).optional().map_err(failed)?;
@@ -567,6 +641,7 @@ pub fn approve(db: &mut Connection, log: &AuditLog, by: &Subject, id: &str) -> R
         environment: polled.environment.clone(),
         apps: made.apps,
         remove: made.remove,
+        blueprints: made.blueprints,
         waiting,
     });
     state.pending = None;
@@ -586,7 +661,11 @@ pub fn status(db: &Connection) -> Result<Map<String, Value>, Error> {
         let (project, state) = row.map_err(failed)?;
         let state: State = serde_json::from_str(&state).map_err(failed)?;
         // The entry was edited by hand after the last approval.
-        let drifted = match state.approved.as_ref().filter(|approved| approved.waiting.is_none()) {
+        // Not after a blueprint that failed: nothing of that approval was written.
+        let written = |approved: &&Approved| {
+            approved.waiting.is_none() && approved.blueprints.values().all(|one| one.state == Step::Applied)
+        };
+        let drifted = match state.approved.as_ref().filter(written) {
             Some(approved) => {
                 let query = "SELECT body FROM item WHERE kind = 'desired' AND name = ?1";
                 let name = format!("{project}/{}", state.environment);
@@ -739,6 +818,7 @@ mod tests {
             commit: Some(commit.to_string().repeat(40)),
             routes: Some(routes.iter().map(|&(host, port)| (host.into(), route(port))).collect()),
             apps: BTreeMap::new(),
+            blueprints: BTreeMap::new(),
             not_applied: vec!["app/web".into()],
             error: None,
         }
@@ -929,6 +1009,19 @@ mod tests {
                 stream.read_line(&mut line).await.unwrap();
                 let request: Value = serde_json::from_str(&line).unwrap();
                 let image = request["app"]["image"].as_str().unwrap_or_default();
+                // Asked as `porthmos-blueprints`: what has no operation.
+                if request["operation"].is_null() {
+                    let (name, version) = (request["name"].as_str().unwrap(), &request["version"]);
+                    assert_eq!(request.as_object().unwrap().len(), 3, "a name, a version and the plan");
+                    kept.lock().unwrap().push(format!("blueprint {name}@{version}"));
+                    let reply = if name == "k3s-server" {
+                        r#"{"failed":{"code":"blueprint.command_failed step k3s-service action","changed":["k3s-binary"]}}"#
+                    } else {
+                        r#"{"done":["one"]}"#
+                    };
+                    stream.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                    continue;
+                }
                 let name = request["name"].as_str().unwrap_or_default();
                 let operation = request["operation"].as_str().unwrap();
                 let secrets: String = request["secrets"]
@@ -966,7 +1059,8 @@ mod tests {
         let events = Mutex::new(Vec::new());
         let send = |event: Event| events.lock().unwrap().push(format!("{} {}", event.kind, event.about));
         let mut driver = apps::Driver::default();
-        while driver.turn(&secrets, &node.log, socket, &send).await.ok().expect("the service answers") {}
+        let sockets = Sockets { deploy: socket.into(), blueprints: socket.into() };
+        while driver.turn(&secrets, &node.log, &sockets, &send).await.ok().expect("the service answers") {}
         (node, events.into_inner().unwrap())
     }
 
@@ -983,6 +1077,100 @@ mod tests {
                 return entries;
             }
         }
+    }
+
+    fn with_blueprints(mut polled: Polled, blueprints: &[(&str, &str, u32)]) -> Polled {
+        let wanted = |&(entry, source, version): &(&str, &str, u32)| {
+            (entry.to_owned(), porthmos_module_repo::Blueprint { source: source.into(), version })
+        };
+        polled.blueprints = blueprints.iter().map(wanted).collect();
+        polled
+    }
+
+    fn version(name: &str) -> u32 {
+        blueprints::builtin(name).unwrap().1.version()
+    }
+
+    #[tokio::test]
+    async fn blueprints_run_once_approved_before_the_apps_and_the_routes() {
+        let mut node = Node::new();
+        let (socket, asked) = service(node.dir.path());
+        let (caddy, docker) = (version("caddy"), version("docker-host"));
+        // By name `a-web` would come first: they run in the order they need each other in.
+        let shop = with_blueprints(
+            with_apps('a', &[("web", Some(("nginx", 8080)))], &[("a.example.com", "web", 8080)]),
+            &[
+                ("a-web", "builtin:caddy", caddy),
+                ("b-host", "builtin:docker-host", docker),
+                ("own", "blueprints/own.toml", 1),
+                ("self", "builtin:node", version_of_node()),
+                ("old", "builtin:ssh-ca", 999),
+            ],
+        );
+        node.step(std::slice::from_ref(&shop), None);
+        let pending = node.status("shop")["pending"].clone();
+        assert_eq!(pending["blueprints"].as_object().unwrap().keys().collect::<Vec<_>>(), ["a-web", "b-host"]);
+        assert!(!pending["blueprints"]["a-web"]["steps"].as_array().unwrap().is_empty());
+        let refused = pending["not_applied"].to_string();
+        for why in ["blueprint/own blueprint.own_refused", "blueprint/self blueprint.unknown", "blueprint.version"] {
+            assert!(refused.contains(why), "{refused}");
+        }
+        let (mut node, _) = drive(node, &socket).await;
+        assert!(asked.lock().unwrap().is_empty(), "nothing before the approval");
+
+        let plan = node.plan("shop");
+        node.approve(&plan).unwrap();
+        assert_eq!(node.desired(), None);
+        // Nothing new to plan while they run.
+        node.step(std::slice::from_ref(&shop), None);
+        assert_eq!(node.status("shop")["pending"], Value::Null);
+        let (mut node, _) = drive(node, &socket).await;
+        let order = [format!("blueprint docker-host@{docker}"), format!("blueprint caddy@{caddy}")];
+        assert_eq!(asked.lock().unwrap()[..2], order);
+        assert!(asked.lock().unwrap()[2].starts_with("apply web nginx"));
+        assert!(node.desired().unwrap().contains("a.example.com"));
+        let served = node.served(None);
+        node.step(&[], Some(&served));
+        let approved = node.status("shop")["approved"].clone();
+        assert_eq!(
+            (approved["state"].as_str(), &approved["blueprints"]["a-web"]["changed"][0]),
+            (Some("applied"), &Value::from("one"))
+        );
+        assert_eq!(node.status("shop")["pending"], Value::Null, "not run again");
+    }
+
+    fn version_of_node() -> u32 {
+        porthmos_blueprint::Blueprint::parse(porthmos_blueprint::NODE).unwrap().version()
+    }
+
+    #[tokio::test]
+    async fn a_failed_blueprint_stops_the_approval_and_reverts_nothing() {
+        let mut node = Node::new();
+        let (socket, asked) = service(node.dir.path());
+        let shop = with_blueprints(
+            with_apps('a', &[("web", Some(("nginx", 8080)))], &[("a.example.com", "web", 8080)]),
+            &[("k", "builtin:k3s-server", version("k3s-server")), ("z", "builtin:argocd", version("argocd"))],
+        );
+        node.step(std::slice::from_ref(&shop), None);
+        let plan = node.plan("shop");
+        node.approve(&plan).unwrap();
+        let (mut node, events) = drive(node, &socket).await;
+        assert_eq!(asked.lock().unwrap().len(), 1, "nothing after it");
+        assert_eq!(events, ["reconcile.failed shop blueprint.command_failed step k3s-service action"]);
+        assert_eq!(node.desired(), None);
+        let status = node.status("shop");
+        assert_eq!(status["approved"]["state"], "failed");
+        assert_eq!(status["approved"]["blueprints"]["k"]["changed"][0], "k3s-binary");
+        assert_eq!(status["approved"]["blueprints"]["z"]["error"], "reconcile.not_run");
+        assert_eq!(status["approved"]["apps"]["web"]["error"], "reconcile.not_run");
+        assert_eq!(status["drifted"], false);
+        // The proxy's word changes nothing about it, and it is offered again, not run again.
+        let served = node.served(None);
+        node.step(std::slice::from_ref(&shop), Some(&served));
+        assert_eq!(node.status("shop")["approved"]["state"], "failed");
+        assert!(node.status("shop")["pending"]["blueprints"]["k"].is_object());
+        let (_, events) = drive(node, &socket).await;
+        assert!(events.is_empty() && asked.lock().unwrap().len() == 1);
     }
 
     #[tokio::test]

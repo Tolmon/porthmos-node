@@ -8,7 +8,8 @@ use std::{
 
 use porthmos_audit::AuditLog;
 use porthmos_node::{
-    CONNECTION_LIMIT, bridge, build, bus, checks, control, deploy, helper, logs, notify, owners, reconcile, repo,
+    CONNECTION_LIMIT, blueprints, bridge, build, bus, checks, control, deploy, helper, logs, notify, owners, reconcile,
+    repo,
     roles::{Gate, Groups},
     routes,
     secrets::Secrets,
@@ -124,6 +125,15 @@ async fn main() -> ExitCode {
         tracing::error!("porthmos-deploy cannot serve: {error}");
         return ExitCode::FAILURE;
     }
+    if args.next_if(|arg| arg == "blueprints").is_some() {
+        let (Some(audit), None) = (args.next().map(PathBuf::from), args.next()) else {
+            eprintln!("usage: porthmos-node blueprints <audit log path>");
+            return ExitCode::from(2);
+        };
+        let Err(error) = blueprints::run(&audit).await;
+        tracing::error!("porthmos-blueprints cannot serve: {error}");
+        return ExitCode::FAILURE;
+    }
     if args.next_if(|arg| arg == "build").is_some() {
         let (Some(state), None) = (args.next().map(PathBuf::from), args.next()) else {
             eprintln!("usage: porthmos-node build <state folder>");
@@ -154,7 +164,7 @@ async fn main() -> ExitCode {
         (args.next().map(PathBuf::from), args.next().map(PathBuf::from), args.next())
     else {
         eprintln!(
-            "usage: porthmos-node <socket path> <database path> | bridge [socket path] | control <database path> ... | secret set <database path> <reference> | helper <audit log path> | deploy <audit log path> | build <state folder> | build-clean <state folder> | recover-owner <account>"
+            "usage: porthmos-node <socket path> <database path> | bridge [socket path] | control <database path> ... | secret set <database path> <reference> | helper <audit log path> | deploy <audit log path> | blueprints <audit log path> | build <state folder> | build-clean <state folder> | recover-owner <account>"
         );
         return ExitCode::from(2);
     };
@@ -193,7 +203,8 @@ async fn main() -> ExitCode {
     tokio::spawn(checks::run(secrets.clone(), bus.clone()));
     tokio::spawn(repo::run(secrets.clone(), bus.clone()));
     tokio::spawn(reconcile::run(secrets.database(), bus.clone()));
-    tokio::spawn(reconcile::run_apps(secrets.clone(), log.clone(), bus.clone(), deploy::SOCKET.into()));
+    let sockets = reconcile::Sockets { deploy: deploy::SOCKET.into(), blueprints: blueprints::SOCKET.into() };
+    tokio::spawn(reconcile::run_apps(secrets.clone(), log.clone(), bus.clone(), sockets));
     tokio::spawn(logs::run(secrets.database(), bus.clone()));
     for name in porthmos_node::MODULES {
         let socket = PathBuf::from(format!("/run/porthmos-modules/{name}.sock"));
