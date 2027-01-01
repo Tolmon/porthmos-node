@@ -13,6 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod processes;
+
 use porthmos_api::discovery::{
     Container, Cpu, Disk, Host, Interface, Listening, Load, MAX_ADDRESSES, MAX_CONTAINERS, MAX_DISKS, MAX_INTERFACES,
     MAX_LISTENING, MAX_NAME_BYTES, MAX_PORTS, MAX_SERVICES, Memory, Protocol, Report, Service, Virtualization,
@@ -80,7 +82,10 @@ macro_rules! unless_waiting {
 }
 
 /// Reads the server for ever, handing each report to `send`. A failed reading is logged and tried again.
-pub async fn work(mut root: impl Root, send: impl Fn(&[u8]) -> io::Result<()>) -> io::Result<Infallible> {
+/// `listed` gets the pages of the process list, which is not part of the report: fewer may read it.
+pub async fn work(
+    mut root: impl Root, send: impl Fn(&[u8]) -> io::Result<()>, listed: impl Fn(&[u8]) -> io::Result<()>,
+) -> io::Result<Infallible> {
     let mut previous = None;
     let (mut no_docker, mut no_usage, mut no_services, mut no_addresses) = (0, 0, 0, 0);
     let mut used = HashMap::new();
@@ -98,9 +103,12 @@ pub async fn work(mut root: impl Root, send: impl Fn(&[u8]) -> io::Result<()>) -
             let report = with_services(with_containers(report, containers), services);
             encoded(with_addresses(report, addresses, interface_index))
         };
-        match read(&mut previous).await.and_then(complete) {
+        match read(&mut previous).await.and_then(|(report, pages)| Ok((complete(report)?, pages))) {
             // A connection that is gone is noticed by the beat.
-            Ok(report) => drop(send(&report)),
+            Ok((report, pages)) => {
+                drop(send(&report));
+                pages.iter().for_each(|page| drop(listed(page)));
+            }
             Err(error) => tracing::warn!("cannot read the server: {error}"),
         }
         tokio::time::sleep(PAUSE).await;
@@ -245,8 +253,8 @@ fn with_containers(mut report: Report, listed: Option<Vec<Container>>) -> Report
     report
 }
 
-/// One reading of the server this runs on.
-pub async fn read(previous: &mut Previous) -> io::Result<Report> {
+/// One reading of the server this runs on, and the pages of its process list.
+pub async fn read(previous: &mut Previous) -> io::Result<(Report, Vec<Vec<u8>>)> {
     let token = Token::new();
     let probed = shell(&probe_command(&token)).await?;
     let now = Instant::now();
@@ -261,9 +269,10 @@ pub async fn read(previous: &mut Previous) -> io::Result<Report> {
     };
     let at = chrono::Utc::now().timestamp_millis().try_into().unwrap_or(0);
     let file = |path: &str| std::fs::read_to_string(path).ok();
+    let pages = processes::pages(at, &snapshot, file("/proc/1/stat").is_some())?;
     let mut report = report(at, *snapshot, *ports);
     report.virtualization = Some(virtualization(file, |path| std::path::Path::new(path).exists()));
-    Ok(report)
+    Ok((report, pages))
 }
 
 /// Read from files only, so it needs no more than `Access::ReadHost`: `/dev/kvm` is hidden from a module,
@@ -362,7 +371,7 @@ fn report(at: u64, seen: Snapshot, ports: PortsSnapshot) -> Report {
         })
         .collect();
 
-    // Processes are not reported, so whether they could be read does not matter.
+    // Processes are listed apart, which says itself when it could not.
     let mut problems: Vec<String> = seen
         .problems
         .iter()
@@ -445,7 +454,8 @@ mod tests {
         let local = listener.local_addr().unwrap().to_string();
         let mut previous = None;
         read(&mut previous).await.unwrap();
-        let report = read(&mut previous).await.unwrap();
+        let (report, pages) = read(&mut previous).await.unwrap();
+        assert!(!pages.is_empty());
 
         let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
         assert_eq!(report.host.as_ref().and_then(|host| host.kernel.as_deref()), Some(kernel.trim()));
@@ -606,7 +616,7 @@ mod tests {
                 Ok(None)
             }
         }
-        assert!(work(Gone, |_| Ok(())).await.is_err());
+        assert!(work(Gone, |_| Ok(()), |_| Ok(())).await.is_err());
     }
 
     #[test]

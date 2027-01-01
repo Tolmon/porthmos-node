@@ -52,7 +52,7 @@ use nix::unistd::{Uid, User};
 use porthmos_api::{
     API_VERSIONS, EVENTS_CAPABILITY, Hello, MAX_MESSAGE_BYTES, Message, apps, checks as checks_wire,
     control::{self as wire, ItemKind},
-    decode, discovery, encode, logs as logs_wire, metrics, negotiate, secret as secret_wire, silence, write,
+    decode, discovery, encode, logs as logs_wire, metrics, negotiate, processes, secret as secret_wire, silence, write,
 };
 use porthmos_audit::Outcome;
 use porthmos_error::Error;
@@ -268,6 +268,10 @@ fn permit(incoming: &Incoming) -> Option<(Role, Pending)> {
         Incoming::Discovery(discovery::Message::Discovery { subject }) => {
             asked(Viewer, "node.discovery_read", subject, None, None)
         }
+        // A command line can hold what only some should see, and the patterns that remove secrets miss some.
+        Incoming::Processes(processes::Message::Processes { subject }) => {
+            asked(Operator, "node.processes_read", subject, None, None)
+        }
         Incoming::Apps(apps::Message::Apps { subject, .. }) => asked(Viewer, "node.apps_read", subject, None, None),
         Incoming::Checks(checks_wire::Message::Checks { subject }) => {
             asked(Viewer, "node.checks_read", subject, None, None)
@@ -308,6 +312,7 @@ fn permit(incoming: &Incoming) -> Option<(Role, Pending)> {
         }
         Incoming::Node(Message::Hello(_) | Message::Refused { .. } | Message::EventBatch { .. })
         | Incoming::Discovery(discovery::Message::DiscoveryReport { .. })
+        | Incoming::Processes(processes::Message::ProcessesPage { .. })
         | Incoming::Metrics(metrics::Message::MetricsPage { .. })
         | Incoming::Logs(logs_wire::Message::LogsPage { .. })
         | Incoming::Checks(checks_wire::Message::ChecksReport { .. })
@@ -353,6 +358,7 @@ async fn converse(
         apps::CAPABILITY,
         logs_wire::CAPABILITY,
         silence::CAPABILITY,
+        processes::CAPABILITY,
     ];
     hello.capabilities.extend(capabilities.map(String::from));
     let secret_capabilities = [secret_wire::CAPABILITY, secret_wire::LIST_CAPABILITY];
@@ -405,6 +411,13 @@ async fn converse(
                 *pending = None;
                 let answer = discovery::Message::DiscoveryReport { report: latest_discovery(bus) };
                 return send_line(stream, discovery::encode(&answer)?).await;
+            }
+            Incoming::Processes(_) => {
+                *pending = None;
+                for page in process_pages(bus, uid) {
+                    send_line(stream, processes::encode(&page)?).await?;
+                }
+                return Ok(());
             }
             Incoming::Apps(apps::Message::Apps { after, .. }) => {
                 *pending = None;
@@ -554,6 +567,46 @@ fn latest_discovery(bus: &Bus) -> Option<Box<discovery::Report>> {
         .map(Box::new)
 }
 
+/// The list the discovery module last sent, as `uid` is answered it. Names are put to the users here: the module
+/// may not read `/etc/passwd`.
+fn process_pages(bus: &Bus, uid: u32) -> Vec<processes::Message> {
+    let mut pages = bus.processes().to_vec();
+    if pages.is_empty() {
+        pages.push(processes::Message::ProcessesPage {
+            at: 0,
+            uid,
+            processes: Vec::new(),
+            more: false,
+            truncated: false,
+            problem: Some("processes.unavailable".into()),
+        });
+    }
+    let users = user_names(&std::fs::read_to_string("/etc/passwd").unwrap_or_default());
+    for page in &mut pages {
+        if let processes::Message::ProcessesPage { uid: asking, processes, .. } = page {
+            *asking = uid;
+            for process in processes {
+                process.user = users.get(&process.uid).cloned();
+            }
+        }
+    }
+    pages
+}
+
+/// The first name of each user id, cut as the desktop's probe cuts it.
+fn user_names(passwd: &str) -> HashMap<u32, String> {
+    let mut names = HashMap::new();
+    for line in passwd.lines() {
+        let mut fields = line.split(':');
+        let (Some(name), Some(Ok(uid))) = (fields.next(), fields.nth(1).map(str::parse)) else { continue };
+        let name: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
+        if !name.is_empty() {
+            names.entry(uid).or_insert(name);
+        }
+    }
+    names
+}
+
 /// How the checks module last said its checks stand, checked like `latest_discovery`.
 fn latest_checks(bus: &Bus) -> Option<checks_wire::Report> {
     let report = checks_wire::decode_report(&bus.report(CHECKS)?);
@@ -619,6 +672,7 @@ async fn read(stream: &mut BufReader<UnixStream>) -> Result<Option<Incoming>, Er
             .or_else(|_| apps::decode(&line).map(Incoming::Apps))
             .or_else(|_| logs_wire::decode(&line).map(Incoming::Logs))
             .or_else(|_| silence::decode(&line).map(Incoming::Silence))
+            .or_else(|_| processes::decode(&line).map(Incoming::Processes))
             .map(Some)
             .map_err(|_| error),
     }
@@ -636,6 +690,7 @@ enum Incoming {
     Apps(apps::Message),
     Logs(logs_wire::Message),
     Silence(silence::Message),
+    Processes(processes::Message),
 }
 
 fn io_error(error: io::Error) -> Error {

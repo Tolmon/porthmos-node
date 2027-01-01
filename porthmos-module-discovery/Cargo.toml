@@ -11,6 +11,9 @@ rust-version.workspace = true
 [dependencies]
 porthmos-api.workspace = true
 porthmos-monitor.workspace = true
+porthmos-redact.workspace = true
+regex = "1"
+serde_json.workspace = true
 chrono.workspace = true
 tokio = { workspace = true, features = ["process"] }
 tracing.workspace = true

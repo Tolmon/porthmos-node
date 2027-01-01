@@ -632,9 +632,9 @@ dependencies = [
 [[package]]
 name = "porthmos-api"
 version = "0.19.0"
-source = "git+https://github.com/Tolmon/porthmos-common?tag=v0.19.0#0664d05f548fab253e6c127aff0a40182fce787c"
+source = "git+https://github.com/Tolmon/porthmos-common?rev=ea0f4475#ea0f4475b07e049c09d2fc75295c11e7225a27e3"
 dependencies = [
- "porthmos-error",
+ "porthmos-error 0.19.0 (git+https://github.com/Tolmon/porthmos-common?rev=ea0f4475)",
  "porthmos-ops",
  "serde",
  "serde_json",
@@ -644,7 +644,7 @@ dependencies = [
 [[package]]
 name = "porthmos-audit"
 version = "0.19.0"
-source = "git+https://github.com/Tolmon/porthmos-common?tag=v0.19.0#0664d05f548fab253e6c127aff0a40182fce787c"
+source = "git+https://github.com/Tolmon/porthmos-common?rev=ea0f4475#ea0f4475b07e049c09d2fc75295c11e7225a27e3"
 dependencies = [
  "chrono",
  "hmac 0.12.1",
@@ -658,6 +658,15 @@ name = "porthmos-error"
 version = "0.19.0"
 source = "git+https://github.com/Tolmon/porthmos-common?tag=v0.19.0#0664d05f548fab253e6c127aff0a40182fce787c"
 dependencies = [
+ "serde",
+ "tracing",
+]
+
+[[package]]
+name = "porthmos-error"
+version = "0.19.0"
+source = "git+https://github.com/Tolmon/porthmos-common?rev=ea0f4475#ea0f4475b07e049c09d2fc75295c11e7225a27e3"
+dependencies = [
  "porthmos-audit",
  "serde",
  "tracing",
@@ -666,7 +675,7 @@ dependencies = [
 [[package]]
 name = "porthmos-log"
 version = "0.19.0"
-source = "git+https://github.com/Tolmon/porthmos-common?tag=v0.19.0#0664d05f548fab253e6c127aff0a40182fce787c"
+source = "git+https://github.com/Tolmon/porthmos-common?rev=ea0f4475#ea0f4475b07e049c09d2fc75295c11e7225a27e3"
 dependencies = [
  "tracing-subscriber",
 ]
@@ -674,9 +683,9 @@ dependencies = [
 [[package]]
 name = "porthmos-manifest"
 version = "0.19.0"
-source = "git+https://github.com/Tolmon/porthmos-common?tag=v0.19.0#0664d05f548fab253e6c127aff0a40182fce787c"
+source = "git+https://github.com/Tolmon/porthmos-common?rev=ea0f4475#ea0f4475b07e049c09d2fc75295c11e7225a27e3"
 dependencies = [
- "porthmos-error",
+ "porthmos-error 0.19.0 (git+https://github.com/Tolmon/porthmos-common?rev=ea0f4475)",
  "porthmos-ops",
  "porthmos-redact",
  "serde",
@@ -705,6 +714,9 @@ dependencies = [
  "chrono",
  "porthmos-api",
  "porthmos-monitor",
+ "porthmos-redact",
+ "regex",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -751,7 +763,7 @@ dependencies = [
 name = "porthmos-module-proxy"
 version = "0.1.0"
 dependencies = [
- "porthmos-error",
+ "porthmos-error 0.19.0 (git+https://github.com/Tolmon/porthmos-common?rev=ea0f4475)",
  "porthmos-manifest",
  "serde_json",
  "tempfile",
@@ -788,7 +800,7 @@ version = "0.13.0"
 source = "git+https://github.com/Tolmon/porthmos-monitor?tag=v0.13.0#f6ee18edd7f1cc83c2a5c386596b56373e880361"
 dependencies = [
  "base64",
- "porthmos-error",
+ "porthmos-error 0.19.0 (git+https://github.com/Tolmon/porthmos-common?tag=v0.19.0)",
 ]
 
 [[package]]
@@ -811,7 +823,7 @@ dependencies = [
  "nix",
  "porthmos-api",
  "porthmos-audit",
- "porthmos-error",
+ "porthmos-error 0.19.0 (git+https://github.com/Tolmon/porthmos-common?rev=ea0f4475)",
  "porthmos-log",
  "porthmos-manifest",
  "porthmos-module-checks",
@@ -839,9 +851,9 @@ dependencies = [
 [[package]]
 name = "porthmos-ops"
 version = "0.19.0"
-source = "git+https://github.com/Tolmon/porthmos-common?tag=v0.19.0#0664d05f548fab253e6c127aff0a40182fce787c"
+source = "git+https://github.com/Tolmon/porthmos-common?rev=ea0f4475#ea0f4475b07e049c09d2fc75295c11e7225a27e3"
 dependencies = [
- "porthmos-error",
+ "porthmos-error 0.19.0 (git+https://github.com/Tolmon/porthmos-common?rev=ea0f4475)",
  "porthmos-shell-risk",
  "serde",
  "serde_json",
@@ -850,7 +862,7 @@ dependencies = [
 [[package]]
 name = "porthmos-redact"
 version = "0.19.0"
-source = "git+https://github.com/Tolmon/porthmos-common?tag=v0.19.0#0664d05f548fab253e6c127aff0a40182fce787c"
+source = "git+https://github.com/Tolmon/porthmos-common?rev=ea0f4475#ea0f4475b07e049c09d2fc75295c11e7225a27e3"
 dependencies = [
  "regex",
 ]
@@ -858,7 +870,7 @@ dependencies = [
 [[package]]
 name = "porthmos-shell-risk"
 version = "0.19.0"
-source = "git+https://github.com/Tolmon/porthmos-common?tag=v0.19.0#0664d05f548fab253e6c127aff0a40182fce787c"
+source = "git+https://github.com/Tolmon/porthmos-common?rev=ea0f4475#ea0f4475b07e049c09d2fc75295c11e7225a27e3"
 
 [[package]]
 name = "proc-macro2"

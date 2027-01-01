@@ -6,7 +6,9 @@ use std::{
 };
 
 use nix::unistd::{Gid, Group, Uid, User};
-use porthmos_api::{Hello, MAX_MESSAGE_BYTES, Message, decode, discovery, encode, logs, metrics, silence, write};
+use porthmos_api::{
+    Hello, MAX_MESSAGE_BYTES, Message, decode, discovery, encode, logs, metrics, processes, silence, write,
+};
 use porthmos_audit::{Actor, AuditLog, Entry, Outcome, Record, Rotation};
 use porthmos_error::Error;
 use porthmos_node::{
@@ -567,7 +569,18 @@ impl Served {
             [Message::Hello(hello), Message::EventBatch { boot, next, lost, events }] => {
                 assert_eq!(
                     hello.capabilities,
-                    ["events", "control", "discovery", "write", "metrics", "checks", "apps", "logs", "silence"]
+                    [
+                        "events",
+                        "control",
+                        "discovery",
+                        "write",
+                        "metrics",
+                        "checks",
+                        "apps",
+                        "logs",
+                        "silence",
+                        "processes"
+                    ]
                 );
                 Batch { boot: boot.clone(), next: *next, lost: *lost, events: events.clone() }
             }
@@ -829,4 +842,51 @@ async fn a_log_search_is_for_operators_and_audited_without_the_text_or_the_lines
     // Three searches, and the two that got no page are also written as refused.
     assert_eq!(audit.matches("file/app").count(), 5, "{audit}");
     assert!(!audit.contains("needle") && !audit.contains("found-line"), "{audit}");
+}
+
+#[tokio::test]
+async fn the_process_list_is_for_operators_and_is_the_whole_of_what_discovery_last_sent() {
+    let served = served();
+    let question = processes::Message::Processes { subject: Subject::user(me()) };
+    let mut lines = line(&Message::Hello(Hello::new("porthmos 0.1.0")));
+    lines.extend([processes::encode(&question).unwrap(), b"\n".to_vec()].concat());
+
+    let socket = served.dir.path().join("discovery.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    tokio::spawn(supervise("discovery", socket, Limits::default(), served.bus.clone()));
+    let (mut module, _) = listener.accept().await.unwrap();
+    let page = |pid: u32, more: bool| {
+        let process = processes::Process { pid, uid: 0, command: "x".repeat(2000), ..Default::default() };
+        let processes = (0..20).map(|_| process.clone()).collect();
+        let page =
+            processes::Message::ProcessesPage { at: 7, uid: 0, processes, more, truncated: false, problem: None };
+        [b"processes ".to_vec(), processes::encode(&page).unwrap(), b"\n".to_vec()].concat()
+    };
+    module.write_all(&[page(1, true), page(2, false)].concat()).await.unwrap();
+
+    let ask = async || {
+        let mut peer = UnixStream::connect(served.dir.path().join("node.sock")).await.unwrap();
+        peer.write_all(&lines).await.unwrap();
+        let mut reply = Vec::new();
+        peer.read_to_end(&mut reply).await.unwrap();
+        let pages = reply.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()).skip(1);
+        pages.map(|line| processes::decode(line).unwrap()).collect::<Vec<_>>()
+    };
+    let pages = loop {
+        let pages = ask().await;
+        if pages.len() == 2 {
+            break pages;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let processes::Message::ProcessesPage { uid, processes, more, .. } = &pages[1] else { panic!("{pages:?}") };
+    assert_eq!((*uid, processes[0].pid, *more), (Uid::effective().as_raw(), 2, false));
+    assert_eq!(processes[0].user.as_deref(), Some("root"));
+
+    // A viewer gets none of it.
+    let (data, db) = node_store();
+    let gate = Gate::new(open_audit(&data), groups(Some(Role::Viewer)));
+    let (reply, _) = exchange_with(&db, &gate, &lines).await;
+    let reply = String::from_utf8(reply).unwrap();
+    assert!(reply.contains("node.needs_operator") && !reply.contains("processes_page"), "{reply}");
 }

@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-use porthmos_api::{MAX_EVENTS_PER_BATCH, MAX_MESSAGE_BYTES, MAX_TEXT_BYTES, Message, encode};
+use porthmos_api::{MAX_EVENTS_PER_BATCH, MAX_MESSAGE_BYTES, MAX_TEXT_BYTES, Message, encode, processes};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Semaphore, broadcast, mpsc, oneshot, watch},
@@ -67,6 +67,8 @@ struct Shared {
     waiting: Semaphore,
     /// Each module's latest report, for as long as it is connected.
     reports: Mutex<HashMap<String, Vec<u8>>>,
+    /// The discovery module's last whole process list, a page each.
+    processes: Mutex<Arc<Vec<processes::Message>>>,
     /// The repo module's polls not yet taken in.
     polled: Mutex<VecDeque<Vec<u8>>>,
     /// The modules connected, to tell and ask them things.
@@ -101,6 +103,7 @@ pub fn new() -> Bus {
         newest: watch::Sender::new(0),
         waiting: Semaphore::new(MAX_WAITING),
         reports: Mutex::default(),
+        processes: Mutex::default(),
         polled: Mutex::default(),
         links: Mutex::default(),
         linked: AtomicU64::new(0),
@@ -120,6 +123,15 @@ impl Bus {
     /// The latest report of `source`, as it sent it: whoever reads it checks it.
     pub fn report(&self, source: &str) -> Option<Vec<u8>> {
         self.0.reports.lock().expect("no holder of the lock panics").get(source).cloned()
+    }
+
+    pub(crate) fn set_processes(&self, pages: Vec<processes::Message>) {
+        *self.0.processes.lock().expect("no holder of the lock panics") = Arc::new(pages);
+    }
+
+    /// Empty while there is no list.
+    pub(crate) fn processes(&self) -> Arc<Vec<processes::Message>> {
+        self.0.processes.lock().expect("no holder of the lock panics").clone()
     }
 
     /// Unlike a report, one for each repository is kept until `take_polled`; the oldest go past `MAX_POLLED`.
@@ -289,6 +301,16 @@ pub(crate) const REPORT: &[u8] = b"report ";
 pub fn report(report: &[u8]) -> io::Result<()> {
     let mut out = io::stdout().lock();
     out.write_all(&[REPORT, report, b"\n"].concat())?;
+    out.flush()
+}
+
+/// What the discovery module writes before a page of its process list, which is kept apart from its report.
+pub(crate) const PROCESSES: &[u8] = b"processes ";
+
+/// Hands the Node one page of the process list, from inside the module. `page` has no line breaks.
+pub fn processes(page: &[u8]) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(&[PROCESSES, page, b"\n"].concat())?;
     out.flush()
 }
 
