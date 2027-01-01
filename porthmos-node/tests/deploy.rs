@@ -30,6 +30,8 @@ struct Host {
     driver: &'static str,
     /// Another process has the port: nothing starts.
     port_taken: bool,
+    /// What Docker will not do to any container: `stop`, `rename` or `DELETE`.
+    refuses: &'static str,
 }
 
 impl Host {
@@ -109,6 +111,9 @@ impl Host {
             }
             (_, ["containers", name, rest @ ..]) => {
                 let Some(one) = self.containers.get_mut(*name) else { return (404, String::new()) };
+                if self.refuses == rest.first().copied().unwrap_or(method) {
+                    return (500, String::new());
+                }
                 match (method, rest) {
                     ("GET", ["json"]) => return (200, one.to_string()),
                     ("POST", ["start"]) if self.port_taken => return (500, String::new()),
@@ -304,6 +309,23 @@ async fn an_old_container_that_cannot_be_started_again_has_its_own_code() {
     service.host.lock().unwrap().port_taken = true;
     assert_eq!(service.apply(app("nginx:2")).await, Reply::Error("deploy.recover_failed".into()));
     assert_eq!(service.containers(), [(NAME.to_owned(), false, "nginx:1".to_owned())], "the old one is kept");
+}
+
+#[tokio::test]
+async fn what_docker_refuses_for_one_app_is_not_docker_being_away() {
+    let service = Service::start(me());
+    assert_eq!(service.apply(app("nginx:1")).await, Reply::Done(true));
+    let refused = || Reply::Error("deploy.docker_refused".into());
+    for what in ["stop", "rename", "DELETE"] {
+        service.host.lock().unwrap().refuses = what;
+        assert_eq!(service.remove().await == refused(), what != "rename", "{what}");
+        service.host.lock().unwrap().refuses = "";
+        assert_eq!(service.apply(app("nginx:1")).await, Reply::Done(true), "{what}");
+    }
+    for what in ["stop", "rename"] {
+        service.host.lock().unwrap().refuses = what;
+        assert_eq!(service.apply(app("nginx:2")).await, refused(), "{what}");
+    }
 }
 
 #[tokio::test]
