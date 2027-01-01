@@ -410,7 +410,7 @@ The annotated tag's message becomes the release notes. A run started by hand sig
 
 ### Signing key
 
-The release job signs with `PORTHMOS_SIGNING_KEY`, a secret of the `Tolmon` organization shared with the desktop app. It runs in the `release` environment, which is limited to `v*` tags. Without the key, or with one that does not match the key `porthmos-release` trusts, the job fails and publishes nothing.
+The release job signs with `PORTHMOS_SIGNING_KEY`, a secret of the `release` environment, which is limited to `v*` tags; it holds the same key as the desktop app's. Set it with `gh secret set PORTHMOS_SIGNING_KEY --env release --repo Tolmon/porthmos-node`. Without the key, or with one that does not match the key `porthmos-release` trusts, the job fails and publishes nothing.
 
 To release, once CI has passed on `main`:
 
