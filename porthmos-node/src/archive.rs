@@ -179,6 +179,16 @@ impl Image {
         Ok(total)
     }
 
+    /// Whether the archive to be written may be, with `free` bytes on the disk. A manifest may list one layer many
+    /// times over, and each time is written out, so it can be far larger than what was read.
+    pub fn fits(&self, reference: &str, free: u64) -> Result<(), &'static str> {
+        let length = self.length(reference).map_err(failed)?;
+        if length > crate::deploy::IMAGE_BYTES {
+            return Err(REFUSED);
+        }
+        if free < length + crate::deploy::SPARE_BYTES { Err("deploy.disk_low") } else { Ok(()) }
+    }
+
     /// Writes the archive, `length` bytes of it.
     pub async fn write(&self, reference: &str, out: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
         async fn put(out: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
@@ -228,6 +238,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let image = unpack(&mut &archive[..], dir.path()).await?;
         Ok((dir, image))
+    }
+
+    #[test]
+    fn a_layer_listed_many_times_counts_each_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name, size| {
+            let path = dir.path().join(name);
+            fs::File::create(&path).unwrap().set_len(size).unwrap();
+            path
+        };
+        let (config, layer) = (file("config", 2), file("layer", 33 << 20));
+        let image = |times| Image { config: config.clone(), layers: vec![layer.clone(); times] };
+        let reference = "porthmos.invalid/shop/prod/web:1";
+        assert_eq!(image(1).fits(reference, 2 << 30), Ok(()));
+        assert_eq!(image(1).fits(reference, 1 << 30), Err("deploy.disk_low"));
+        assert_eq!(image(64).fits(reference, 2 << 30), Err("deploy.disk_low"));
+        assert_eq!(image(MAX_LAYERS).fits(reference, u64::MAX), Err(REFUSED));
     }
 
     #[tokio::test]

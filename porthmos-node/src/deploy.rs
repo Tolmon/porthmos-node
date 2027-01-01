@@ -79,7 +79,7 @@ pub const SETTLE: Duration = Duration::from_secs(10);
 /// The most of an image's archive.
 pub const IMAGE_BYTES: u64 = 4 << 30;
 /// What stays free beside an image's archive and what Docker makes of it.
-const SPARE_BYTES: u64 = 1 << 30;
+pub(crate) const SPARE_BYTES: u64 = 1 << 30;
 /// The registry of what was built here. There is none: no pull can fill such a name, and no manifest may say it.
 const BUILT: &str = "porthmos.invalid";
 /// The longest one request takes, for who waits for the answer.
@@ -964,13 +964,11 @@ impl Service {
             let _ = std::fs::remove_dir_all(&folder);
             std::fs::create_dir(&folder).map_err(unavailable)?;
             // Once beside Docker here, and again in Docker's own folder, which is taken to be on the same disk.
-            let space = nix::sys::statvfs::statvfs(&folder).map_err(unavailable)?;
-            #[allow(clippy::useless_conversion, reason = "the fields are narrower on 32-bit")]
-            let free = u64::from(space.blocks_available()).saturating_mul(u64::from(space.fragment_size()));
-            if free < 2 * bytes + SPARE_BYTES {
+            if free_bytes(&folder)? < 2 * bytes + SPARE_BYTES {
                 return Err("deploy.disk_low");
             }
             let image = archive::unpack(input, &folder).await?;
+            image.fits(&reference, free_bytes(&folder)?)?;
             let mut held = self.changing.lock().await;
             let loaded = self.docker.load(&image, &reference).await;
             if let Ok(image_id) = &loaded {
@@ -991,6 +989,12 @@ impl Service {
         }
         done
     }
+}
+
+fn free_bytes(folder: &Path) -> Result<u64, &'static str> {
+    let space = nix::sys::statvfs::statvfs(folder).map_err(unavailable)?;
+    #[allow(clippy::useless_conversion, reason = "the fields are narrower on 32-bit")]
+    Ok(u64::from(space.blocks_available()).saturating_mul(u64::from(space.fragment_size())))
 }
 
 fn error(code: &str) -> Reply {
