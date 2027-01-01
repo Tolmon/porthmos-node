@@ -139,7 +139,14 @@ struct State {
 
 /// What tells the routes of one telling from another's.
 pub fn digest(routes: &[u8]) -> String {
-    Sha256::digest(routes).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
+    let mut short = hash(routes);
+    short.truncate(16);
+    short
+}
+
+/// The whole of it: an approval names a plan by nothing else, so no two plans may be made to share one.
+fn hash(of: &[u8]) -> String {
+    Sha256::digest(of).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The polled `repo` entries, by project.
@@ -307,7 +314,7 @@ fn plan(
         }
     }
     let plan = Plan {
-        id: digest(bound.to_string().as_bytes()),
+        id: hash(bound.to_string().as_bytes()),
         commit: commit.clone(),
         added: target.iter().filter(new).map(owned).collect(),
         changed: target
@@ -773,6 +780,21 @@ mod tests {
 
         node.set(Kind::Desired, "shop/prod", Some("{}"));
         assert_eq!(node.status("shop")["drifted"], true);
+    }
+
+    /// The id is all an approval names: too short and a second set of contents with the same one can be made.
+    #[test]
+    fn a_plan_is_named_by_its_whole_hash_and_its_event_still_fits() {
+        let mut node = Node::new();
+        // The longest project name there is.
+        let project = "p".repeat(63);
+        node.watch(&project);
+        let events = node.step(&[polled(&project, 'a', &[("a.example.com", 8080)])], None);
+        let plan = node.plan(&project);
+        assert_eq!(plan.len(), 64, "{plan}");
+        assert_eq!(events, [format!("reconcile.pending {project} {plan}")]);
+        assert!(format!("{project} {plan}").len() <= porthmos_api::MAX_TEXT_BYTES);
+        node.approve(&plan).unwrap();
     }
 
     #[test]
