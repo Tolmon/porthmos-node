@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+#DEBHELPER#
+# A purge takes the builder's ids, cache and firewall table with it.
+if [ "$1" = purge ]; then
+    for file in /etc/subuid /etc/subgid; do
+        [ ! -f "$file" ] || sed -i '/^porthmos-build:/d' "$file"
+    done
+    rm -rf --one-file-system /var/lib/porthmos-build
+    if command -v nft >/dev/null; then nft delete table inet porthmos_build 2>/dev/null || true; fi
+fi

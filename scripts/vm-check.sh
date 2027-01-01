@@ -102,7 +102,7 @@ if [ "$expect" = supported ]; then
     guest 'sudo ./helper-check.sh ./discovery_probe'
     echo "== an image is built by porthmos-build, in a rootless Docker, shut in and within its limits"
     # Before Caddy is installed: the check serves a repository on port 443.
-    guest 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq docker-buildx uidmap slirp4netns rootlesskit jq openssl'
+    guest 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq docker-buildx uidmap slirp4netns rootlesskit jq openssl nftables'
     guest 'sudo ./build-check.sh'
     echo "== the installed module reports the containers"
     discovered web idle
@@ -161,6 +161,9 @@ if [ "$expect" = supported ]; then
     guest 'sudo ./reconcile-check.sh'
     echo "== an app of the repository runs once approved, through porthmos-deploy, with a real Docker"
     guest 'sudo ./deploy-check.sh'
+    echo "== a purge leaves no build state and no subordinate ids behind"
+    guest 'sudo DEBIAN_FRONTEND=noninteractive apt-get purge -yq porthmos-node >/dev/null'
+    guest '! sudo grep -q "^porthmos-build:" /etc/subuid /etc/subgid && ! sudo test -e /var/lib/porthmos-build && ! sudo nft list table inet porthmos_build 2>/dev/null'
 else
     echo "== an older kernel is refused, and told why"
     guest '! systemctl is-active porthmos-node'

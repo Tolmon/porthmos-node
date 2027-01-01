@@ -49,7 +49,7 @@ maintainer = "Giannis Smyrnis <Tolmon@users.noreply.github.com>"
 copyright = "2026 Smyrnis Giannis"
 license-file = ["../LICENSE", "0"]
 section = "admin"
-depends = "$auto, ca-certificates, git, openssh-client, systemd, default-dbus-system-bus | dbus-system-bus"
+depends = "$auto, ca-certificates, git, openssh-client, systemd, default-dbus-system-bus | dbus-system-bus, nftables"
 # For builds only, and not recommended: apt would install a Docker daemon on every server.
 suggests = "docker.io, docker-buildx, docker-cli, rootlesskit, slirp4netns, uidmap"
 maintainer-scripts = "debian/"
@@ -79,4 +79,5 @@ assets = [
     ["target/release/porthmos-module-checks", "usr/bin/", "755"],
     ["target/release/porthmos-module-repo", "usr/bin/", "755"],
     ["target/release/porthmos-module-logs", "usr/bin/", "755"],
+    ["debian/porthmos-build.nft", "usr/lib/porthmos-node/", "644"],
 ]

@@ -6,6 +6,8 @@ After=porthmos-build.socket
 StartLimitIntervalSec=0
 
 [Service]
+# As root, and before anything of the build user runs: closes the server's own addresses to it. No build without.
+ExecStartPre=+/usr/sbin/nft -f /usr/lib/porthmos-node/porthmos-build.nft
 ExecStart=/usr/bin/porthmos-node build /var/lib/porthmos-build
 # Whatever ended it: a folder over its size loses the cache.
 ExecStopPost=/usr/bin/porthmos-node build-clean /var/lib/porthmos-build

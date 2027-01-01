@@ -86,12 +86,19 @@ impl Limits {
     }
 }
 
-/// The size of `folder` in KiB, counted inside the user namespace: a build's files belong to subordinate ids that
+/// What `du` says of `folder`, counted inside the user namespace: a build's files belong to subordinate ids that
 /// this user cannot look into.
-fn used(folder: &Path) -> Option<u64> {
-    let output = Command::new("rootlesskit").args(["du", "-skx"]).arg(folder).output().ok()?;
+fn du(folder: &Path, count: &[&str]) -> Option<u64> {
+    let output = Command::new("rootlesskit").arg("du").args(count).arg(folder).output().ok()?;
     // Files that vanish while counted make `du` fail after it has said the sum.
     String::from_utf8_lossy(&output.stdout).split_whitespace().next()?.parse().ok()
+}
+
+/// Whether `folder` is over `disk_kib`, or holds more files than one for each 4 KiB of it: empty files take
+/// almost no size and all the filesystem's inodes. `None`: it could not be counted.
+fn too_big(folder: &Path, disk_kib: u64) -> Option<bool> {
+    // shortcut: two walks of the folder; one `find` would do both if the walk ever shows in a build's time.
+    Some(du(folder, &["-skx"])? > disk_kib || du(folder, &["--inodes", "-sx"])? > disk_kib / 4)
 }
 
 /// How often the kernel has killed a process of this unit for its memory.
@@ -124,7 +131,8 @@ impl Builder {
         if Instant::now() >= deadline {
             return Some("build.time_limit");
         }
-        (measure && used(&self.state).is_some_and(|used| used > self.limits.disk_kib)).then_some("build.disk_limit")
+        // While it runs, a measure that fails is tried again; the one after it must succeed.
+        (measure && too_big(&self.state, self.limits.disk_kib) == Some(true)).then_some("build.disk_limit")
     }
 
     async fn wait(&self, child: &mut Child, deadline: Instant) -> Result<(), &'static str> {
@@ -187,9 +195,12 @@ impl Builder {
             .spawn()
             .map_err(unavailable)?;
         self.wait(&mut child, deadline).await?;
-        // A build that ended between two measures is held to the size too.
-        if let Some(code) = self.over(deadline, true) {
+        // A build that ended between two measures is held to the size too, and one that cannot be measured fails.
+        if let Some(code) = self.over(deadline, false) {
             return Err(code);
+        }
+        if too_big(&self.state, self.limits.disk_kib) != Some(false) {
+            return Err("build.disk_limit");
         }
         // What the last build of this name left behind without a name.
         let mut prune = self.docker();
@@ -244,18 +255,26 @@ fn folder(name: &str) -> io::Result<PathBuf> {
 
 /// Serves the one connection systemd started this for, then ends.
 pub async fn run(state: &Path) -> io::Result<()> {
-    let user = nix::unistd::User::from_name(deploy::CALLER)?;
-    let caller = user.ok_or_else(|| io::Error::other(format!("there is no user {}", deploy::CALLER)))?.uid.as_raw();
     let listener = crate::helper::passed()?.into_iter().next().expect("at least one was passed");
     let listener = std::os::unix::net::UnixListener::from(listener);
     listener.set_nonblocking(true)?;
-    let builder = Builder { state: state.into(), runtime: folder("XDG_RUNTIME_DIR")?, limits: Limits::from_env()? };
-    let log = AuditLog::open(&state.join("audit.jsonl"), chrono::Utc::now).map_err(io::Error::other)?;
 
     // The package's install starts the unit with no one connected: it must not wait here, with the unit's time
     // running, for a build that then gets what is left.
     let Ok(accepted) = timeout(SEND_TIME, UnixListener::from_std(listener)?.accept()).await else { return Ok(()) };
-    let (stream, _) = accepted?;
+    let (mut stream, _) = accepted?;
+    // A connection left waiting would start the unit again until systemd gives up on the socket, which then stays
+    // down. So what cannot be set up is answered too.
+    let (builder, log, caller) = match setup(state) {
+        Ok(ready) => ready,
+        Err(why) => {
+            // Read first: closing with the request unread would lose the answer.
+            let mut request = BufReader::new((&mut stream).take(REQUEST_BYTES));
+            let _ = timeout(SEND_TIME, request.read_until(b'\n', &mut Vec::new())).await;
+            answer_with(&mut stream, &error(unavailable(&why))).await?;
+            return Err(why);
+        }
+    };
     let uid = stream.peer_cred()?.uid();
     if uid != caller {
         let subject = Subject::new(SubjectKind::System, format!("uid:{uid}"));
@@ -273,7 +292,19 @@ pub async fn run(state: &Path) -> io::Result<()> {
         Some(request) => builder.answer(&log, uid, request).await,
         None => error("build.bad_request"),
     };
-    let mut reply = serde_json::to_vec(&reply)?;
+    answer_with(&mut stream, &reply).await
+}
+
+fn setup(state: &Path) -> io::Result<(Builder, AuditLog, u32)> {
+    let user = nix::unistd::User::from_name(deploy::CALLER)?;
+    let caller = user.ok_or_else(|| io::Error::other(format!("there is no user {}", deploy::CALLER)))?.uid.as_raw();
+    let builder = Builder { state: state.into(), runtime: folder("XDG_RUNTIME_DIR")?, limits: Limits::from_env()? };
+    let log = AuditLog::open(&state.join("audit.jsonl"), chrono::Utc::now).map_err(io::Error::other)?;
+    Ok((builder, log, caller))
+}
+
+async fn answer_with(stream: &mut (impl AsyncWriteExt + Unpin), reply: &Reply) -> io::Result<()> {
+    let mut reply = serde_json::to_vec(reply)?;
     reply.push(b'\n');
     // The build is done either way; a caller that left loses only the answer.
     let _ = timeout(SEND_TIME, stream.write_all(&reply)).await;
@@ -283,10 +314,10 @@ pub async fn run(state: &Path) -> io::Result<()> {
 /// Run by the unit after it has stopped, whatever stopped it: a folder over its size loses the cache.
 pub fn clean(state: &Path) -> io::Result<()> {
     let limits = Limits::from_env()?;
-    if used(state).is_none_or(|used| used <= limits.disk_kib) {
+    if too_big(state, limits.disk_kib) == Some(false) {
         return Ok(());
     }
-    tracing::warn!("the build folder is over its size: the cache is removed");
+    tracing::warn!("the build folder is over its size, or cannot be measured: the cache is removed");
     let status = Command::new("rootlesskit").args(["rm", "-rf"]).arg(state.join("docker")).status()?;
     status.success().then_some(()).ok_or_else(|| io::Error::other("the cache could not be removed"))
 }
