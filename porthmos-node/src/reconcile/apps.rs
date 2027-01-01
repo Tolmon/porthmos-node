@@ -86,7 +86,7 @@ struct Found {
     work: Work,
 }
 
-fn projects(db: &Connection) -> Result<Vec<String>, Error> {
+pub(super) fn projects(db: &Connection) -> Result<Vec<String>, Error> {
     let mut query = db.prepare("SELECT project FROM reconcile ORDER BY project").map_err(failed)?;
     let rows = query.query_map([], |row| row.get(0)).map_err(failed)?;
     rows.collect::<Result<_, _>>().map_err(failed)

@@ -33,8 +33,10 @@ use crate::{
 use apps::{Deployed, Step, Waiting};
 
 mod apps;
+mod report;
 
 pub use apps::run as run_apps;
+pub(crate) use report::page;
 
 /// How soon a poll, a change of the desired state and the proxy's answer are seen.
 const EVERY: Duration = Duration::from_secs(2);
@@ -946,6 +948,21 @@ mod tests {
         (node, events.into_inner().unwrap())
     }
 
+    /// Every entry of `apps`, asked one to a page.
+    fn reported(node: &Node) -> Vec<Value> {
+        let (mut entries, mut after) = (Vec::new(), None);
+        loop {
+            let (page, next) = report::page(&node.db, after.as_ref(), 1).unwrap();
+            assert!(page.len() <= 1);
+            entries.extend(page.into_iter().map(|entry| serde_json::to_value(entry).unwrap()));
+            assert!(entries.len() < 100, "the pages do not end");
+            after = next;
+            if after.is_none() {
+                return entries;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn apps_run_only_once_approved_and_before_their_routes() {
         let mut node = Node::new();
@@ -964,6 +981,12 @@ mod tests {
         );
         assert!(!pending.to_string().contains("hunter2"));
         assert_eq!(pending["warnings"].as_array().unwrap().len(), 1);
+        let shown = reported(&node);
+        assert_eq!(shown[0]["plan"], pending["id"]);
+        assert_eq!(shown[1]["name"], "web");
+        assert_eq!(shown[1]["state"], Value::Null);
+        assert_eq!(shown[1]["pending"]["change"], "added");
+        assert_eq!(shown[1]["pending"]["spec"]["env"], json!(["TOKEN"]));
 
         node.approve(&node.plan("shop")).unwrap();
         assert!(!node.desired().unwrap().contains("routes"), "not before the app");
@@ -997,6 +1020,11 @@ mod tests {
         let status = node.status("shop");
         assert_eq!(status["approved"]["state"], "failed");
         assert_eq!(status["pending"]["apps_changed"].as_object().unwrap().len(), 2, "one try for each approval");
+        let shown = reported(&node);
+        assert_eq!((&shown[0]["approved"], &shown[1]["name"]), (&json!("failed"), &json!("api")));
+        assert_eq!((&shown[1]["state"], &shown[1]["code"]), (&json!("failed"), &json!("deploy.start_failed")));
+        assert_eq!(shown[1]["pending"]["change"], "changed");
+        assert!(!json!(shown).to_string().contains("hunter2"), "names only");
         assert_eq!(asked.lock().unwrap().len(), 3);
 
         // Gone from the manifest, taken away once approved; first what holds a port a new one needs.

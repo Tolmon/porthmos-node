@@ -49,7 +49,7 @@ use std::{
 use bus::Bus;
 use nix::unistd::{Uid, User};
 use porthmos_api::{
-    API_VERSIONS, EVENTS_CAPABILITY, Hello, MAX_MESSAGE_BYTES, Message, checks as checks_wire,
+    API_VERSIONS, EVENTS_CAPABILITY, Hello, MAX_MESSAGE_BYTES, Message, apps, checks as checks_wire,
     control::{self as wire, ItemKind},
     decode, discovery, encode, logs as logs_wire, metrics, negotiate, secret as secret_wire, silence, write,
 };
@@ -267,6 +267,7 @@ fn permit(incoming: &Incoming) -> Option<(Role, Pending)> {
         Incoming::Discovery(discovery::Message::Discovery { subject }) => {
             asked(Viewer, "node.discovery_read", subject, None, None)
         }
+        Incoming::Apps(apps::Message::Apps { subject, .. }) => asked(Viewer, "node.apps_read", subject, None, None),
         Incoming::Checks(checks_wire::Message::Checks { subject }) => {
             asked(Viewer, "node.checks_read", subject, None, None)
         }
@@ -309,6 +310,7 @@ fn permit(incoming: &Incoming) -> Option<(Role, Pending)> {
         | Incoming::Metrics(metrics::Message::MetricsPage { .. })
         | Incoming::Logs(logs_wire::Message::LogsPage { .. })
         | Incoming::Checks(checks_wire::Message::ChecksReport { .. })
+        | Incoming::Apps(apps::Message::AppsPage { .. })
         | Incoming::Control(wire::Message::ControlPage { .. } | wire::Message::TaskPage { .. })
         | Incoming::Write(write::Message::Changed { .. } | write::Message::TaskQueued { .. })
         | Incoming::Silence(silence::Message::CheckSilenced { .. })
@@ -347,6 +349,7 @@ async fn converse(
         write::CAPABILITY,
         metrics::CAPABILITY,
         checks_wire::CAPABILITY,
+        apps::CAPABILITY,
         logs_wire::CAPABILITY,
         silence::CAPABILITY,
     ];
@@ -401,6 +404,12 @@ async fn converse(
                 *pending = None;
                 let answer = discovery::Message::DiscoveryReport { report: latest_discovery(bus) };
                 return send_line(stream, discovery::encode(&answer)?).await;
+            }
+            Incoming::Apps(apps::Message::Apps { after, .. }) => {
+                *pending = None;
+                let (entries, next) = reconcile::page(&database(), after.as_ref(), PAGE_BYTES)?;
+                let page = apps::Message::AppsPage { entries, next };
+                return send_line(stream, apps::encode(&page)?).await;
             }
             Incoming::Checks(_) => {
                 *pending = None;
@@ -459,7 +468,7 @@ async fn converse(
                 return send_line(stream, secret_wire::encode(&answer)?).await;
             }
             // `permit` let none of the others through.
-            Incoming::Node(_) | Incoming::Control(_) | Incoming::Silence(_) => {
+            Incoming::Node(_) | Incoming::Apps(_) | Incoming::Control(_) | Incoming::Silence(_) => {
                 return Err(Error::new("node.unexpected_message"));
             }
         }
@@ -606,6 +615,7 @@ async fn read(stream: &mut BufReader<UnixStream>) -> Result<Option<Incoming>, Er
             .or_else(|_| secret_wire::decode(&line).map(Incoming::Secret))
             .or_else(|_| metrics::decode(&line).map(Incoming::Metrics))
             .or_else(|_| checks_wire::decode(&line).map(Incoming::Checks))
+            .or_else(|_| apps::decode(&line).map(Incoming::Apps))
             .or_else(|_| logs_wire::decode(&line).map(Incoming::Logs))
             .or_else(|_| silence::decode(&line).map(Incoming::Silence))
             .map(Some)
@@ -622,6 +632,7 @@ enum Incoming {
     Secret(secret_wire::Message),
     Metrics(metrics::Message),
     Checks(checks_wire::Message),
+    Apps(apps::Message),
     Logs(logs_wire::Message),
     Silence(silence::Message),
 }
