@@ -5,14 +5,20 @@
 //! so a manifest repository's own blueprints can never run here.
 //!
 //! This is not contained: a blueprint installs packages and changes the system, so the service is as good as
-//! full root. What limits it is which blueprints it has. Whether the plan was approved is the Node's to check:
-//! this service cannot know, so whoever runs as the Node's user can apply any of them.
+//! full root. What limits it is which blueprints it has, and that it runs only what root has recorded as
+//! approved (see `approval`), once for each record: the Node's word is not enough.
 //!
 //! systemd holds its socket, open to the Node's user only, and the kernel's peer credentials are checked again
 //! here. Every run is written to its own audit log before it starts. One runs at a time, each command and the
 //! whole run within a time limit, after which the command's processes are stopped.
 
-use std::{io, path::Path, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use nix::{
@@ -33,7 +39,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
-use crate::{handler, refusals::Refusals};
+use crate::{approval::Store, handler, refusals::Refusals};
 
 /// Where the service listens.
 pub const SOCKET: &str = "/run/porthmos-blueprints.sock";
@@ -65,9 +71,10 @@ pub fn builtin(name: &str) -> Option<(usize, Blueprint)> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
+    pub project: String,
     pub name: String,
     pub version: u32,
-    /// The approved plan, for the audit log.
+    /// The approved plan.
     pub plan: String,
 }
 
@@ -177,6 +184,9 @@ async fn apply(exec: &dyn Exec, blueprint: &Blueprint) -> Reply {
 
 struct Service {
     log: AuditLog,
+    approvals: Store,
+    /// One file for each blueprint run under each record.
+    ran: PathBuf,
     refusals: Refusals,
     changing: Mutex<()>,
 }
@@ -193,12 +203,34 @@ impl Service {
             return failed("blueprint.bad_request");
         }
         let _one = self.changing.lock().await;
+        let mark = match self.approved(&request) {
+            Ok(mark) => mark,
+            Err(code) => {
+                refuse(&self.refusals, Some(uid), code);
+                return failed(code);
+            }
+        };
+        match fs::read(&mark).ok().as_deref() {
+            // Two entries of a manifest may name one blueprint.
+            Some(b"done") => return Reply::Done(Vec::new()),
+            Some(_) => {
+                refuse(&self.refusals, Some(uid), "approval.used");
+                return failed("approval.used");
+            }
+            None => {}
+        }
         let subject = Subject::new(SubjectKind::System, "node");
-        let mut payload =
-            json!({ "blueprint": blueprint.name(), "version": blueprint.version(), "plan": request.plan });
+        let mut payload = json!({
+            "project": request.project, "blueprint": blueprint.name(), "version": blueprint.version(),
+            "plan": request.plan,
+        });
         let write = |outcome, payload| handler::append(&self.log, &subject, "blueprint.apply", outcome, payload);
         if let Err(error) = write(Outcome::Requested, payload.clone()) {
             tracing::error!("audit failed: {}", error.code);
+            return failed("blueprint.audit_failed");
+        }
+        // Before it runs: once, whatever comes of it.
+        if fs::create_dir_all(&self.ran).and_then(|()| fs::write(&mark, "")).is_err() {
             return failed("blueprint.audit_failed");
         }
         let exec = Bounded { deadline: Instant::now() + RUN_TIME, command: COMMAND_TIME, grace: GRACE };
@@ -210,6 +242,9 @@ impl Service {
             if !exec.run(&restart).await.is_ok_and(|output| output.status == Some(0)) {
                 tracing::warn!("cannot restart the proxy module: routes are served once it is restarted");
             }
+        }
+        if matches!(reply, Reply::Done(_)) && fs::write(&mark, "done").is_err() {
+            tracing::warn!("cannot note that the blueprint ran");
         }
         let outcome = match &reply {
             Reply::Done(changed) => {
@@ -226,6 +261,16 @@ impl Service {
         }
         reply
     }
+
+    /// Where this run is noted, if root's record of the project has it.
+    fn approved(&self, request: &Request) -> Result<PathBuf, &'static str> {
+        let (record, digest) = self.approvals.load(&request.project)?;
+        let listed = record.blueprints.get(&request.name) == Some(&request.version);
+        if record.plan != request.plan || !listed {
+            return Err("approval.not_approved");
+        }
+        Ok(self.ran.join(format!("{digest}-{}", request.name)))
+    }
 }
 
 fn refuse(log: &Refusals, uid: Option<u32>, code: &str) {
@@ -238,9 +283,9 @@ fn refuse(log: &Refusals, uid: Option<u32>, code: &str) {
 }
 
 /// Answers `caller`, and refuses everyone else.
-pub async fn serve<T>(listener: UnixListener, caller: u32, log: AuditLog) -> T {
+pub async fn serve<T>(listener: UnixListener, caller: u32, log: AuditLog, approvals: Store, ran: PathBuf) -> T {
     let refusals = Refusals::new(log.clone());
-    let service = Arc::new(Service { log, refusals, changing: Mutex::new(()) });
+    let service = Arc::new(Service { log, approvals, ran, refusals, changing: Mutex::new(()) });
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let stream = match listener.accept().await {
@@ -301,7 +346,7 @@ pub async fn run(audit: &Path) -> io::Result<std::convert::Infallible> {
     listener.local_addr().map_err(|_| io::Error::other("what was passed is not a Unix socket"))?;
     listener.set_nonblocking(true)?;
     let log = AuditLog::open(audit, chrono::Utc::now).map_err(io::Error::other)?;
-    serve(UnixListener::from_std(listener)?, caller, log).await
+    serve(UnixListener::from_std(listener)?, caller, log, Store::default(), audit.with_file_name("ran")).await
 }
 
 /// Why there is no answer.
@@ -356,7 +401,7 @@ mod tests {
     #[test]
     fn a_request_has_no_room_for_a_command() {
         let plan = "a".repeat(64);
-        let ok = format!(r#"{{"name":"caddy","version":2,"plan":"{plan}"}}"#);
+        let ok = format!(r#"{{"project":"shop","name":"caddy","version":2,"plan":"{plan}"}}"#);
         assert!(serde_json::from_str::<Request>(&ok).is_ok());
         for extra in [r#""command":"id""#, r#""text":"x""#, r#""source":"blueprints/x.toml""#] {
             let line = ok.replacen('{', &format!("{{{extra},"), 1);
@@ -384,17 +429,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_blueprint_runs_only_with_root_s_record_and_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = nix::unistd::getuid().as_raw();
+        let approvals = Store { dir: dir.path().join("approvals"), owner: me };
+        std::fs::create_dir(&approvals.dir).unwrap();
+        std::fs::set_permissions(&approvals.dir, PermissionsExt::from_mode(0o700)).unwrap();
+        let file = approvals.dir.join("shop.json");
+        let plan = "a".repeat(64);
+        let record = json!({ "project": "shop", "environment": "prod", "plan": plan,
+            "blueprints": { "caddy": builtin("caddy").unwrap().1.version() }, "apps": {}, "remove": [] });
+        std::fs::write(&file, record.to_string()).unwrap();
+        std::fs::set_permissions(&file, PermissionsExt::from_mode(0o600)).unwrap();
+        let log = AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
+        let (refusals, changing) = (Refusals::new(log.clone()), Mutex::new(()));
+        let service = Service { log, approvals, ran: dir.path().join("ran"), refusals, changing };
+        let request = |name: &str, version, plan: &str| Request {
+            project: "shop".into(),
+            name: name.into(),
+            version,
+            plan: plan.into(),
+        };
+        for (name, version, of) in [("caddy", 0, &plan), ("docker-host", 2, &plan), ("caddy", 0, &"b".repeat(64))] {
+            assert_eq!(service.approved(&request(name, version, of)), Err("approval.not_approved"), "{name}");
+        }
+        let mark = service.approved(&request("caddy", builtin("caddy").unwrap().1.version(), &plan)).unwrap();
+        std::fs::create_dir(&service.ran).unwrap();
+        let caddy = builtin("caddy").unwrap().1.version();
+        // As far as the run itself, which a test must not start.
+        std::fs::write(&mark, "done").unwrap();
+        assert_eq!(service.answer(me, request("caddy", caddy, &plan)).await, Reply::Done(Vec::new()));
+        std::fs::write(&mark, "").unwrap();
+        assert_eq!(service.answer(me, request("caddy", caddy, &plan)).await, failed("approval.used"));
+    }
+
+    #[tokio::test]
     async fn only_the_node_is_answered_and_a_version_it_does_not_have_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
         let log = AuditLog::open(&dir.path().join("audit.jsonl"), chrono::Utc::now).unwrap();
         let (socket, other) = (dir.path().join("s"), dir.path().join("o"));
         let me = nix::unistd::getuid().as_raw();
-        tokio::spawn(serve::<()>(UnixListener::bind(&socket).unwrap(), me, log.clone()));
-        tokio::spawn(serve::<()>(UnixListener::bind(&other).unwrap(), me + 1, log));
-        let request = |name: &str, version| Request { name: name.into(), version, plan: "a".repeat(64) };
+        let approvals = Store { dir: dir.path().join("approvals"), owner: me };
+        let ran = dir.path().join("ran");
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(serve::<()>(listener, me, log.clone(), approvals.clone(), ran.clone()));
+        tokio::spawn(serve::<()>(UnixListener::bind(&other).unwrap(), me + 1, log, approvals, ran));
+        let request = |name: &str, version| {
+            let (project, name) = ("shop".into(), name.into());
+            Request { project, name, version, plan: "a".repeat(64) }
+        };
         assert_eq!(ask(&socket, &request("caddy", 999)).await, Ok(failed("blueprint.unknown")));
         assert_eq!(ask(&socket, &request("node", 3)).await, Ok(failed("blueprint.unknown")));
+        // Nothing of it is run without root's record, whatever the Node asks.
+        let caddy = builtin("caddy").unwrap().1.version();
+        assert_eq!(ask(&socket, &request("caddy", caddy)).await, Ok(failed("approval.missing")));
         assert_eq!(ask(&other, &request("caddy", 2)).await, Err(NoReply::Lost));
         assert_eq!(ask(&dir.path().join("none"), &request("caddy", 2)).await, Err(NoReply::Away));
         let audit = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();

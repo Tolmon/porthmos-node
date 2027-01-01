@@ -167,7 +167,7 @@ if [ "$expect" = supported ]; then
     guest 'sudo ./deploy-check.sh'
     echo "== a purge leaves no build state and no subordinate ids behind"
     guest 'sudo DEBIAN_FRONTEND=noninteractive apt-get purge -yq porthmos-node >/dev/null'
-    guest '! sudo grep -q "^porthmos-build:" /etc/subuid /etc/subgid && ! sudo test -e /var/lib/porthmos-build && ! sudo nft list table inet porthmos_build 2>/dev/null'
+    guest '! sudo grep -q "^porthmos-build:" /etc/subuid /etc/subgid && ! sudo test -e /var/lib/porthmos-build && ! sudo test -e /var/lib/porthmos-approvals && ! sudo nft list table inet porthmos_build 2>/dev/null'
 else
     echo "== an older kernel is refused, and told why"
     guest '! systemctl is-active porthmos-node'

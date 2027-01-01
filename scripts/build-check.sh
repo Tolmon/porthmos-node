@@ -49,8 +49,8 @@ cleanup() {
 trap cleanup EXIT
 node() { runuser -u porthmos -- porthmos-node "$@"; }
 
-echo "== the socket is the Node's alone"
-[ "$(stat -c '%a %U' "$sock")" = "600 porthmos" ] || fail "socket: $(stat -c '%a %U' "$sock")"
+echo "== the socket is root's alone: porthmos-deploy's"
+[ "$(stat -c '%a %U' "$sock")" = "600 root" ] || fail "socket: $(stat -c '%a %U' "$sock")"
 systemd-analyze verify /usr/lib/systemd/system/porthmos-build.{service,socket}
 [ "$(grep -c '^porthmos-build:' /etc/subuid /etc/subgid | cut -d: -f2 | paste -sd' ')" = "1 1" ] || fail "subordinate ids"
 echo "== an id file without a final newline keeps its last line"
@@ -63,7 +63,7 @@ for file in /etc/subuid /etc/subgid; do
     cp -p "$tmp/ids" "$file"
 done
 connect='import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])'
-for who in porthmos-module-repo porthmos-build nobody; do
+for who in porthmos porthmos-module-repo porthmos-build nobody; do
     if out=$(runuser -u "$who" -- python3 -c "$connect" "$sock" 2>&1); then fail "$who reached it"; fi
     grep -q PermissionError <<<"$out" || fail "$who: $out"
 done
@@ -114,18 +114,21 @@ request() {
 }
 # `refused <answer> <code>`
 refused() { [ "$(jq -r .error <<<"$1")" = "$2" ] || fail "not $2: $1"; }
-[ -z "$(ask root "$(request https://git.example.com/repo.git $commit web)")" ] || fail "answered root"
+# The service checks the caller itself: with the socket opened up, another user still gets nothing.
+chmod 666 "$sock"
+[ -z "$(ask nobody "$(request https://git.example.com/repo.git $commit web)")" ] || fail "answered nobody"
+chmod 600 "$sock"
 idle
 for line in "$(request https://git.example.com/repo.git $commit web | sed 's/}$/,"privileged":true}/')" \
     'GET /containers/json HTTP/1.0'; do
-    refused "$(ask porthmos "$line")" build.bad_request
+    refused "$(ask root "$line")" build.bad_request
     idle
 done
 for source in /var/lib/porthmos-node https://127.0.0.1/repo.git "https://$private/repo.git" ssh://git@github.com/a/b.git; do
-    refused "$(ask porthmos "$(request "$source" $commit web)")" build.source_refused
+    refused "$(ask root "$(request "$source" $commit web)")" build.source_refused
     idle
 done
-refused "$(ask porthmos "$(request https://git.example.com/repo.git main web)")" build.source_refused
+refused "$(ask root "$(request https://git.example.com/repo.git main web)")" build.source_refused
 idle
 
 # Started with no one connected, as the package's install does, it ends: the unit's time is a build's alone.
@@ -228,7 +231,7 @@ for address in $public $own $private $link 127.0.0.1; do
 done
 
 # `build <folder> [name]`: the answer's first line.
-build() { ask porthmos "$(request https://git.example.com/repo.git "$commit" "$1" "${2:-web}")"; }
+build() { ask root "$(request https://git.example.com/repo.git "$commit" "$1" "${2:-web}")"; }
 
 echo "== a build runs, reaching public addresses and no others"
 first=$(build web)
@@ -300,7 +303,7 @@ for hidden in /var/lib/porthmos-node /var/lib/porthmos-node-key /var/lib/porthmo
 done
 
 echo "== a second request waits for the first"
-ask porthmos "$(request https://git.example.com/repo.git "$commit" web a.b)" >"$tmp/queued" &
+ask root "$(request https://git.example.com/repo.git "$commit" web a.b)" >"$tmp/queued" &
 queued=$!
 sleep 3
 [ ! -s "$tmp/queued" ] || fail "answered during a build: $(cat "$tmp/queued")"
@@ -405,7 +408,7 @@ app() {
 }
 approve() {
     await 60 said ".pending.commit == \"$(as "${manifest[@]}" rev-parse HEAD)\""
-    node control "$db" approve "$(node control "$db" status | jq -er .reconcile.built.pending.id)" >/dev/null
+    echo yes | porthmos-node approve "$(node control "$db" status | jq -er .reconcile.built.pending.id)" >/dev/null
 }
 push project.toml 'format = 1\nname = "built"\nhosts = ["web1"]\n\n[environments.dev]\n'
 app one
@@ -428,7 +431,7 @@ named=$(docker inspect -f '{{.Config.Image}}' $web)
 # Taken whole first: `grep -q` would close the pipe on the Node.
 grep -q 'www/index.html' <<<"$(node control "$db" build-log built web)" || fail "no log"
 [ "$(stat -c '%a %U' /var/lib/porthmos-node/builds/built.dev.web/*.log)" = "600 porthmos" ] || fail "the log's mode"
-grep -q '"operation":"load"' /var/lib/porthmos-deploy/audit.jsonl || fail "the load is not audited"
+grep -q '"operation":"build"' /var/lib/porthmos-deploy/audit.jsonl || fail "the build is not audited"
 [ ! -e /var/lib/porthmos-deploy/load ] || fail "the blobs were kept"
 
 echo "== a changed variable replaces it without another build"
@@ -469,44 +472,50 @@ with tarfile.open(source) as old, tarfile.open(target, "w", format=tarfile.USTAR
         new.addfile(link)
 END
 }
-# `load`: sends hostile.tar as the Node would, for an app of its own.
-load() {
-    python3 -I - "$tmp/hostile.tar" "$commit" <<'END'
-import json, os, pwd, socket, sys
-who = pwd.getpwnam("porthmos")
+# `stand_in`: takes porthmos-build's socket for one build and answers it with hostile.tar, as a build that broke
+# out could. Only root can do this.
+systemctl stop porthmos-build.socket
+stand_in() {
+    rm -f "$sock"
+    python3 -I - "$tmp/hostile.tar" "$sock" <<'END' &
+import socket, sys
 data = open(sys.argv[1], "rb").read()
-os.setgroups([])
-os.setgid(who.pw_gid)
-os.setuid(who.pw_uid)
 s = socket.socket(socket.AF_UNIX)
-s.settimeout(700)
-s.connect("/run/porthmos-deploy.sock")
-build = {"git": "https://git.example.com/repo.git", "commit": sys.argv[2]}
-line = {"operation": "load", "project": "built", "environment": "dev", "name": "hostile", "build": build, "bytes": len(data)}
-s.sendall(json.dumps(line).encode() + b"\n")
+s.bind(sys.argv[2])
+s.listen()
+c = s.accept()[0]
+c.makefile("rb").readline()
 try:
-    s.sendall(data)
+    c.sendall(b'{"image":%d}\n' % len(data) + data)
 except (BrokenPipeError, ConnectionResetError):
     pass
-print(s.makefile().readline(), end="")
 END
+    server_pids+=($!)
+    await 10 test -S "$sock"
 }
+# `ask_deploy <operation> <commit>`: as the Node's user, for the approved app.
+ask_deploy() {
+    sock=/run/porthmos-deploy.sock ask porthmos "{\"operation\":\"$1\",\"project\":\"built\",\"environment\":\"dev\",\"name\":\"web\",\"build\":{\"git\":\"https://git.example.com/repo.git\",\"commit\":\"$2\",\"folder\":\"app\"}}"
+}
+# The Node cannot hand an image over, nor have another source built than the approved one.
+[ "$(ask_deploy load "$commit")" = '{"error":"deploy.bad_request"}' ] || fail "the Node loaded an image"
+answer=$(ask_deploy build "$(printf 'f%.0s' {1..40})")
+[ "$answer" = '{"error":"approval.not_approved"}' ] || fail "another commit: $answer"
 hostile link
-answer=$(load)
+stand_in
+answer=$(ask_deploy build "$commit")
 [ "$answer" = '{"error":"deploy.archive_refused"}' ] || fail "a link: $answer"
 hostile name
-answer=$(load)
-[ "$answer" = '{"done":true}' ] || fail "load: $answer"
+stand_in
+answer=$(ask_deploy build "$commit")
+[ "$answer" = '{}' ] || fail "load: $answer"
 [ "$(docker image inspect -f '{{.Id}}' "$base")" = "$held" ] || fail "$base was replaced"
-grep -qx porthmos.invalid/built/dev/hostile <<<"$(docker image ls --format '{{.Repository}}')" || fail "not loaded"
-removing='{"operation":"remove","project":"built","environment":"dev","name":"hostile"}'
-answer=$(sock=/run/porthmos-deploy.sock ask porthmos "$removing")
-[ "$answer" = '{"done":true}' ] || fail "remove: $answer"
+rm -f "$sock"
+systemctl start porthmos-build.socket
 
 echo "== gone from the manifest, the app and its image go"
 push env/dev.toml ''
 approve
-# The hostile archive held the app's own contents, so its name is on the same image and goes with it.
 gone() { ! docker inspect $web && ! grep -q '^porthmos.invalid/' <<<"$(docker image ls --format '{{.Repository}}')"; }
 await 120 gone
 echo "all build checks passed"

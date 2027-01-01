@@ -155,16 +155,30 @@ The [blueprints](#blueprints), [apps](#deploy) and routes of a manifest reposito
 echo '{"url":"ssh://git@github.com/you/shop.git","branch":"main","host_key":"ssh-ed25519 AAAA...","key":"secret://node/repo/shop",
   "environment":"prod","host":"web1"}' | sudo -u porthmos porthmos-node control $db set repo shop
 sudo -u porthmos porthmos-node control $db status | jq .reconcile   # the pending plan and its id
-sudo -u porthmos porthmos-node control $db approve 3f9a0c1d2e4b5a69
+sudo porthmos-node approve 3f9a0c1d2e4b5a69                 # shows what will be allowed to run, asks, and approves
 ```
 
 - **Poll:** every `every` seconds (60; 5 to 86400) the branch is looked at (`git ls-remote`) and fetched only when it has moved. After a failure to reach it the wait doubles each time, up to 15 minutes.
 - **Plan:** the routes to apps on `host` are compared with those of the desired entry `<project>/<environment>`. The plan lists what is added, changed and removed; read every host name and port, as each publishes a port of the server. It fails, instead of being offered, when another entry serves one of its hosts, the proxy would refuse it, or the manifest does not have the environment or host.
-- **Approve:** every plan, whatever `apply` in the repository says: commits are not signed yet, so a push proves nothing about who made it. The id covers the commit and the entry before and after. A newer commit, or a change to the entry or the `repo` entry, gives another id, and the old one approves nothing. `approve` is for the server only, not the socket.
+- **Approve:** every plan, whatever `apply` in the repository says: commits are not signed yet, so a push proves nothing about who made it. The id covers the commit and the entry before and after. A newer commit, or a change to the entry or the `repo` entry, gives another id, and the old one approves nothing. `sudo porthmos-node approve` is for the server only, not the socket, and only root may run it (see [Approval](#approval)).
 - **Order:** blueprints, then apps, then routes.
 - **Applied:** the entry's `routes` are replaced (its other keys stay), and `applied` is said once the proxy says Caddy serves them. If it cannot, the plan is `failed`; the desired entry keeps the new routes and the proxy keeps trying them, so **no route change of any project is served** until that is put right by a new commit and approval, or `control set desired`. Without the [caddy blueprint](#routes) it stays `applying`.
 - **Not applied by this version:** blueprints that are not built in, and apps that need what [deploy](#deploy) lacks, are named in the plan under `not_applied`. Nothing undoes a change made by hand; `drifted` says that the entry's routes or apps are no longer the approved ones.
 - **Events:** `reconcile.pending`, `reconcile.applied` and `reconcile.failed` go to [notification](#notifications) channels. Removing the `repo` entry stops polling and leaves the routes.
+
+### Approval
+
+Approving takes root on the server. `porthmos-blueprints` and `porthmos-deploy` do not take the Node's word that a plan was approved: they run only what `sudo porthmos-node approve <plan>` has recorded in `/var/lib/porthmos-approvals` (root's, closed to everyone else, one file for each project). A compromised Node, or anyone who controls its user, cannot write there.
+
+- **Read what is shown.** The Node makes the plan, so treat it as a claim: the command prints exactly what it will record (blueprints with their versions, every app's image, ports and variables, and what is removed), in printable ASCII with anything else escaped, and records it only on `yes`.
+- **Secret values are not covered.** The record binds each secret's name and version, not its value: **a compromised Node can hand an approved app a different value for an approved variable**.
+- **What else it can still do:** hold work back, apply an approved app again, or remove again what the record lists as removed. Routes are not root's work and stay the Node's.
+- **A new approval replaces the record**, so nothing older can be used again.
+- **Upgrading:** a plan approved by an earlier version has no record, so what it had still to run is refused (`approval.missing`) and is planned again. Running containers are left as they are.
+- `control … approve` alone only tells the Node: its blueprints and apps are then refused.
+- **Built apps:** the record holds the repository, commit and folder, and `porthmos-deploy` has `porthmos-build` build exactly those, so the Node cannot put another image in their place. It covers the source, not what `FROM`, `apt` or `npm` fetch on the day (see [deploy](#deploy)).
+
+Codes: `approval.missing` (no record), `approval.not_approved` (not what the record says), `approval.used` (a blueprint already run under it), `approval.untrusted` (the record or its folder is not root's alone).
 
 ## Blueprints
 
@@ -188,9 +202,9 @@ version = 2
 A third root service (`porthmos-node blueprints`, units `porthmos-blueprints.socket` and `.service`) is all that runs them.
 
 - **Who:** `/run/porthmos-blueprints.sock` is mode 0600 and the Node's user's; the kernel's peer user id is checked again. No module reaches it.
-- **What:** one line naming a blueprint, its version and the approved plan's id. There is no field for a command or a file. One runs at a time. After `caddy` changed something it also restarts the proxy module.
+- **What:** one line naming a project, a blueprint, its version and the approved plan's id. There is no field for a command or a file. One runs at a time. After `caddy` changed something it also restarts the proxy module.
 - **Audit:** each run is written to `/var/lib/porthmos-blueprints/audit.jsonl` before it starts and after it ends, and refusals too.
-- **Trust:** it is not contained, being root that installs packages. The approval is checked by the Node, not here, so **a compromised Node can run any of these blueprints without approval**, but no command of its own.
+- **Trust:** it is not contained, being root that installs packages. It runs only a blueprint that root's [approval](#approval) of that plan lists, once for each approval, and no command of anyone else's.
 
 `sudo scripts/blueprint-check.sh` checks this on a throwaway server without Caddy. CI runs it in the Debian and Ubuntu virtual machines.
 
@@ -239,24 +253,24 @@ read -rs value; printf %s "$value" | sudo -u porthmos porthmos-node secret set $
 A second root service (`porthmos-node deploy`, units `porthmos-deploy.socket` and `.service`), apart from the read-only helper, is all that changes Docker.
 
 - **Who:** `/run/porthmos-deploy.sock` is mode 0600 and the Node's user's; the kernel's peer user id is checked again. No module reaches it.
-- **What:** `apply` (project, environment, app name, image, ports, variables, and the values of those that are secrets), `remove`, `report` and `load`, one line of at most 64 KiB; only `load` has something after its line, the archive of an image that was built. An unknown operation or field is refused. It builds every Docker request itself: there is no way to ask for a mount, device, capability, host network, privileged mode or command.
+- **What:** `apply` (project, environment, app name, image, ports, variables, and the values of those that are secrets), `remove`, `report` and `build` (project, environment, app name, repository, commit and folder), one line of at most 64 KiB. An unknown operation or field is refused. It builds every Docker request itself: there is no way to ask for a mount, device, capability, host network, privileged mode or command.
 - **Refused:** names other than a-z, 0-9 and `-` (at most 63); an image that is not a plain reference, or whose registry has a port, no dot, is an address or ends in `localhost`, `local`, `internal`, `lan`, `home` or `arpa` or `invalid`; host ports below 1024, 2019, or one twice; more than 16 ports, 64 variables or 16 KiB of them, or a `secret://` value left without one; more than 32 apps; images that declare a volume; a name held by a container it did not make.
 - **Built images:** `docker load` takes an image's names from its archive, which here comes from a build that ran a stranger's code. So the archive is never passed on: the service reads it, keeps the configuration and the layers, and writes a new one that names them `porthmos.invalid/<project>/<environment>/<app>:<commit>-<hash of the build>` and nothing else. No manifest may name `porthmos.invalid`, so no app runs another's build. Refused: over 4 GiB or 128 layers, less free disk than twice the archive and 1 GiB, a link or any path `docker save` does not write, a declared volume. These images are removed like pulled ones once unused.
 - **Every container:** bridge network, ports on 127.0.0.1, `no-new-privileges`, 512 processes, 512 MiB of memory without swap, of Linux capabilities only `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `KILL`, `NET_BIND_SERVICE`, `SETGID` and `SETUID` (no raw sockets, device nodes or `chroot`), the label `porthmos.app`. Pulls are without a login.
 - **Audit:** each change is written to `/var/lib/porthmos-deploy/audit.jsonl` before it is made (variable names, not values), and refusals too. A secret's value goes to Docker and nowhere else.
-- **Trust:** the approval is checked by the Node, not here. A compromised Node can run any image in this shape without approval, one of its own making included, but gets no root through it and names nothing outside `porthmos.invalid`. The reader of archives is root's code that reads hostile input: a flaw in it would be root's. An image is untrusted code: it has outbound network, the cloud metadata address included, and reaches what listens on Docker's bridge. A public registry name that resolves to a private address is not caught: the service has no network, and a lookup of its own would not bind Docker's, which resolves again and follows the registry's redirects.
+- **Trust:** it applies only an app exactly as root's [approval](#approval) records it (secret values apart), and removes only what that lists. No approval gets root through it; the reader of built archives is root's code that reads a build's output, so a flaw in it would be root's. An image is untrusted code: it has outbound network, the cloud metadata address included, and reaches what listens on Docker's bridge. A public registry name that resolves to a private address is not caught: the service has no network, and a lookup of its own would not bind Docker's, which resolves again and follows the registry's redirects.
 
 `sudo scripts/deploy-check.sh` checks this against a real Docker and systemd. CI runs it in the Debian and Ubuntu virtual machines.
 
 ## Builds
 
-`porthmos-build` builds an image from a Dockerfile in a public Git repository, with a rootless Docker of its own, for an [app](#deploy) that names one. The Node carries the image to `porthmos-deploy`. It needs the distribution's packages, which the Node's package only suggests:
+`porthmos-build` builds an image from a Dockerfile in a public Git repository, with a rootless Docker of its own, for an [app](#deploy) that names one. Only `porthmos-deploy` can ask it, and only for the repository, commit and folder that root's [approval](#approval) records; the image goes from one to the other and passes nothing the Node or its user can write. It needs the distribution's packages, which the Node's package only suggests:
 
 ```sh
 sudo apt install docker.io docker-buildx uidmap slirp4netns rootlesskit   # Debian: also docker-cli
 ```
 
-- **Request:** one connection to `/run/porthmos-build.sock` (mode 0600, the Node's user's; the peer is checked again), one line naming project, environment, app, repository, commit and folder, each checked again. The answer is a line (`{"log":N,"image":M}` or `{"error":"build.…","log":N}`), the end of the log (at most 1 MiB) and the image as `docker save` writes it. One build at a time; the next waits. The Node takes nothing of the answer as a name or a path.
+- **Request:** one connection to `/run/porthmos-build.sock` (mode 0600, root's; the peer is checked again), one line naming project, environment, app, repository, commit and folder, each checked again. The answer is a line (`{"log":N,"image":M}` or `{"error":"build.…","log":N}`), the end of the log (at most 1 MiB) and the image as `docker save` writes it. One build at a time; the next waits. `porthmos-deploy` takes nothing of it as a name or a path, and hands the Node only the code and the log.
 - **`# syntax=` is ignored:** every Dockerfile is read by the frontend in `PORTHMOS_BUILD_SYNTAX` (`docker/dockerfile:1`, pulled from Docker Hub like a base image; `sudo systemctl edit porthmos-build` names a mirror's).
 - **Where it runs:** systemd starts the unit for that one build and everything ends with it: Docker, BuildKit, every step. It runs as `porthmos-build`, which the package gives one range of 65536 subordinate ids in `/etc/subuid` and `/etc/subgid`; a build step is never root on the server. The Node's folders and the other services' sockets are hidden from it.
 - **Network:** public addresses only. Private, link-local (cloud metadata) and carrier-grade NAT ranges are denied to the whole unit, and so are the server's loopback and every address the server itself holds, public ones included: an nftables rule for the build user (`inet porthmos_build`, loaded before each build; the build does not start without it) rejects them, except port 53 on loopback. A `nft flush ruleset` during a build removes the rule until the next one. Names are resolved through the server's `systemd-resolved` stub, a resolver on loopback or a public one; a resolver on a private address, or on another address of the server, is denied and builds fail.

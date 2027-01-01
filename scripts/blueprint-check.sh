@@ -34,6 +34,8 @@ cleanup() {
 }
 trap cleanup EXIT
 node() { runuser -u porthmos -- porthmos-node "$@"; }
+# As root does it: shown the plan, and asked.
+approve() { echo yes | porthmos-node approve "$1" >/dev/null; }
 events() { runuser -u "$SUDO_USER" -- python3 "$here/notify-check.py" events; }
 # `await <seconds> <command...>`: until it succeeds.
 await() {
@@ -122,9 +124,30 @@ echo "== only the Node's user reaches the service"
 ! runuser -u nobody -- python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect("/run/porthmos-blueprints.sock")' 2>/dev/null ||
     fail "another user connected"
 
+# `ask <plan>`: what porthmos-blueprints answers the Node's user about caddy.
+ask() {
+    runuser -u porthmos -- python3 - "{\"project\":\"blog\",\"name\":\"caddy\",\"version\":2,\"plan\":\"$1\"}" <<'END'
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(700)
+s.connect("/run/porthmos-blueprints.sock")
+s.sendall(sys.argv[1].encode() + b"\n")
+print(s.makefile().readline(), end="")
+END
+}
+refused() { [[ $(ask "$1") == *"\"$2\""* ]] || fail "not refused as $2"; }
+
+echo "== without root's record nothing runs, not even when the Node says it is approved"
+rm -rf /var/lib/porthmos-approvals
+refused "$(pending)" approval.missing
+node control "$db" approve "$(pending)" >/dev/null
+await 120 said '.approved.blueprints.web.error == "approval.missing"'
+! command -v caddy >/dev/null || fail "run on the Node's word"
+await 60 pending
+
 echo "== approved, porthmos-blueprints installs Caddy and the route is served"
 plan=$(pending)
-node control "$db" approve "$plan" >/dev/null
+approve "$plan"
 await 600 said '.approved.state == "applied" and .pending == null'
 said '.approved.blueprints.web.state == "applied" and (.approved.blueprints.web.changed | length > 1)'
 await 30 served a.blueprint.test
@@ -132,10 +155,16 @@ await 30 served a.blueprint.test
 grep -qx "reconcile.applied blog $plan" <<<"$(events)" || fail "no event"
 grep -q '"blueprint.apply"' /var/lib/porthmos-blueprints/audit.jsonl || fail "not audited"
 
+echo "== asked again under the same approval, nothing is run again"
+runs=$(grep -c '"blueprint.apply"' /var/lib/porthmos-blueprints/audit.jsonl)
+[ "$(ask "$plan")" = '{"done":[]}' ] || fail "ran again"
+[ "$(grep -c '"blueprint.apply"' /var/lib/porthmos-blueprints/audit.jsonl)" = "$runs" ] || fail "ran again"
+refused "$(printf 'b%.0s' {1..64})" approval.not_approved
+
 echo "== a blueprint that fails stops the plan: the routes stay"
 manifest b.blueprint.test "$caddy\\n$(blueprint agent builtin:k3s-agent 2)"
 await 60 said '.pending.blueprints | keys == ["agent"]'
-node control "$db" approve "$(pending)" >/dev/null
+approve "$(pending)"
 await 120 said '.approved.state == "failed"'
 said '.approved.error == "blueprint.command_failed step k3s-join-settings action" and .drifted == false'
 served a.blueprint.test || fail "the route that was applied is gone"

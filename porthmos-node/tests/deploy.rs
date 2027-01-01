@@ -3,17 +3,21 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use porthmos_audit::AuditLog;
 use porthmos_module_repo::{App, Build, Port};
-use porthmos_node::deploy::{self, Docker, Reply, Request};
+use porthmos_node::{
+    approval::Store,
+    deploy::{self, Docker, Reply, Request},
+};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
 };
 
@@ -157,6 +161,9 @@ impl Host {
 struct Service {
     dir: tempfile::TempDir,
     host: Arc<Mutex<Host>>,
+    /// What the stand-in for porthmos-build sends, one for each build, and what it was asked.
+    builds: Arc<Mutex<Vec<Vec<u8>>>>,
+    built: Arc<Mutex<Vec<String>>>,
 }
 
 impl Service {
@@ -193,16 +200,76 @@ impl Service {
             pulled: dir.path().join("images.json"),
         };
         let listener = UnixListener::bind(dir.path().join("deploy.sock")).unwrap();
-        tokio::spawn(deploy::serve::<()>(listener, caller, docker, log));
-        Self { dir, host }
+        let approvals = Store { dir: dir.path().join("approvals"), owner: me() };
+        let builder = UnixListener::bind(dir.path().join("build.sock")).unwrap();
+        let (builds, built) = (Arc::new(Mutex::new(Vec::<Vec<u8>>::new())), Arc::new(Mutex::new(Vec::new())));
+        let (answers, asked) = (builds.clone(), built.clone());
+        tokio::spawn(async move {
+            loop {
+                let mut stream = BufReader::new(builder.accept().await.unwrap().0);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                asked.lock().unwrap().push(line);
+                let answer = answers.lock().unwrap().remove(0);
+                let _ = stream.write_all(&answer).await;
+            }
+        });
+        let builder = dir.path().join("build.sock");
+        tokio::spawn(deploy::serve::<()>(listener, caller, docker, builder, log, approvals));
+        Self { dir, host, builds, built }
     }
 
     fn socket(&self) -> PathBuf {
         self.dir.path().join("deploy.sock")
     }
 
+    /// Writes what root would have, had it approved exactly this.
+    fn approve(&self, request: &Request) {
+        let (project, environment, apps, remove) = match request {
+            Request::Apply { project, environment, name, app, secrets } => {
+                let versions: BTreeMap<_, _> = secrets.iter().map(|(key, one)| (key, one.version)).collect();
+                let apps = json!({ name: { "app": app, "secrets": versions } });
+                (project, environment, apps, json!([]))
+            }
+            Request::Remove { project, environment, name } => {
+                (project, environment, json!({}), json!([format!("{environment}/{name}")]))
+            }
+            Request::Build { project, environment, name, build } => {
+                let apps = json!({ name: { "app": { "build": build } } });
+                (project, environment, apps, json!([]))
+            }
+            Request::Report {} => return,
+        };
+        let record = json!({
+            "project": project, "environment": environment, "plan": "a".repeat(64), "blueprints": {},
+            "apps": apps, "remove": remove,
+        });
+        let dir = self.dir.path().join("approvals");
+        let closed = |path: &Path, mode| std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        closed(&dir, 0o700);
+        let file = dir.join(format!("{project}.json"));
+        std::fs::write(&file, record.to_string()).unwrap();
+        closed(&file, 0o600);
+    }
+
     async fn ask(&self, request: Request) -> Reply {
+        self.approve(&request);
+        self.unapproved(request).await
+    }
+
+    async fn unapproved(&self, request: Request) -> Reply {
         deploy::ask(&self.socket(), &request).await.unwrap()
+    }
+
+    /// All that comes back of a build, with root's record of it or without.
+    async fn build(&self, request: Request, approve: bool) -> String {
+        if approve {
+            self.approve(&request);
+        }
+        let mut line = serde_json::to_vec(&request).unwrap();
+        line.push(b'\n');
+        self.send(&line).await
     }
 
     async fn apply(&self, app: App) -> Reply {
@@ -347,21 +414,37 @@ fn archive() -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn a_built_image_is_loaded_under_our_name_and_kept_until_its_app_has_had_it() {
+async fn an_approved_source_is_built_by_the_builder_and_kept_until_its_app_has_had_it() {
     let service = Service::start(me());
     let build = Build { git: "https://github.com/acme/shop.git".into(), commit: "c".repeat(40), folder: None };
     let built = App { build: Some(build.clone()), ..App::default() };
     assert_eq!(service.apply(built.clone()).await, Reply::Error("deploy.image_missing".into()));
     assert_eq!(service.containers(), []);
 
-    let load = |name: &str, body: Vec<u8>| {
-        let (project, environment, name) = ("shop".into(), "prod".into(), name.into());
-        let request = Request::Load { project, environment, name, build: build.clone(), bytes: body.len() as u64 };
-        let socket = service.socket();
-        async move { deploy::send(&socket, &request, &mut &body[..]).await.unwrap() }
+    let request = |build: &Build| {
+        let (project, environment, name) = ("shop".into(), "prod".into(), "web".into());
+        Request::Build { project, environment, name, build: build.clone() }
     };
-    assert_eq!(load("web", vec![b'x'; 2048]).await, Reply::Error("deploy.archive_refused".into()));
-    assert_eq!(load("web", archive()).await, Reply::Done(true));
+    // What the builder says: a line, the log, the image.
+    let answer = |image: &[u8]| {
+        let mut said = format!("{{\"log\":3,\"image\":{}}}\nok\n", image.len()).into_bytes();
+        said.extend_from_slice(image);
+        said
+    };
+    // Nothing is built that root has not recorded, nor from another source than the recorded one.
+    std::fs::remove_dir_all(service.dir.path().join("approvals")).unwrap();
+    let said = service.build(request(&build), false).await;
+    assert_eq!(said, "{\"error\":\"approval.missing\"}\n");
+    service.approve(&request(&build));
+    let other = Build { commit: "d".repeat(40), ..build.clone() };
+    assert_eq!(service.build(request(&other), false).await, "{\"error\":\"approval.not_approved\"}\n");
+    assert!(service.built.lock().unwrap().is_empty(), "the builder was asked");
+
+    service.builds.lock().unwrap().extend([answer(&[b'x'; 2048]), answer(&archive())]);
+    let refused = service.build(request(&build), true).await;
+    assert_eq!(refused, "{\"error\":\"deploy.archive_refused\",\"log\":3}\nok\n");
+    assert_eq!(service.build(request(&build), true).await, "{\"log\":3}\nok\n");
+    assert!(service.built.lock().unwrap()[0].contains(&build.commit));
     let images = || service.host.lock().unwrap().images.values().flatten().cloned().collect::<Vec<_>>();
     let loaded = images();
     assert!(loaded.len() == 1 && loaded[0].starts_with(&format!("porthmos.invalid/shop/prod/web:{}-", build.commit)));
@@ -373,7 +456,7 @@ async fn a_built_image_is_loaded_under_our_name_and_kept_until_its_app_has_had_i
     assert_eq!(service.containers(), [(NAME.to_owned(), true, loaded[0].clone())]);
     assert_eq!(service.remove().await, Reply::Done(true));
     assert!(images().is_empty());
-    assert!(service.audit().contains("\"load\""));
+    assert!(service.audit().contains("\"build\""));
 }
 
 #[tokio::test]
@@ -511,6 +594,35 @@ async fn anything_but_an_app_description_is_refused_before_docker_is_asked() {
     assert_eq!(service.send(name.as_bytes()).await, "{\"error\":\"deploy.name_invalid\"}\n");
     assert!(service.host.lock().unwrap().asked.is_empty());
     assert!(service.audit().contains("deploy.bad_request"));
+}
+
+#[tokio::test]
+async fn nothing_is_run_or_removed_but_what_root_approved() {
+    let service = Service::start(me());
+    let request = |app: App, version: Option<u64>| {
+        let (project, environment, name) = ("shop".into(), "prod".into(), "web".into());
+        let secret = |version| ("TOKEN".to_owned(), deploy::Secret { version, value: "x".into() });
+        let mut app = app;
+        if version.is_some() {
+            app.env.insert("TOKEN".into(), "secret://shop/prod/token".into());
+        }
+        Request::Apply { project, environment, name, app, secrets: version.map(secret).into_iter().collect() }
+    };
+    let refused = |reply, code: &str| assert_eq!(reply, Reply::Error(code.into()));
+    let remove = || Request::Remove { project: "shop".into(), environment: "prod".into(), name: "web".into() };
+    refused(service.unapproved(request(app("nginx:1"), None)).await, "approval.missing");
+    refused(service.unapproved(remove()).await, "approval.missing");
+    service.approve(&request(app("nginx:1"), Some(1)));
+    // Another image, another secret version, another port, and a removal nobody approved.
+    let mut port = app("nginx:1");
+    port.ports[0].host = 8081.try_into().unwrap();
+    for other in [request(app("evil:1"), Some(1)), request(app("nginx:1"), Some(2)), request(port, Some(1))] {
+        refused(service.unapproved(other).await, "approval.not_approved");
+    }
+    refused(service.unapproved(remove()).await, "approval.not_approved");
+    assert!(service.host.lock().unwrap().asked.is_empty());
+    assert_eq!(service.unapproved(request(app("nginx:1"), Some(1))).await, Reply::Done(true));
+    assert!(service.audit().contains("approval.not_approved"));
 }
 
 #[tokio::test]

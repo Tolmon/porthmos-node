@@ -1,8 +1,8 @@
 //! Builds the images that approved apps are still missing, one at a time, in a task of its own: a long build holds
 //! up no route, removal or other app.
 //!
-//! `porthmos-build` runs what a repository says, so what it answers is taken as a code from a short list of
-//! characters, a log that is only kept, and bytes that go to `porthmos-deploy` unread.
+//! `porthmos-deploy` has `porthmos-build` build and loads what comes of it, so the image never passes the Node.
+//! What is said of a build is a stranger's: a code from a short list of characters, and a log that is only kept.
 
 use std::{
     fs,
@@ -29,13 +29,13 @@ use super::{
 use crate::{
     build::{self, Answer},
     bus::{Bus, Event},
-    deploy::{self, Reply, Request},
+    deploy::{self, Request},
 };
 
 const EVERY: Duration = Duration::from_secs(2);
 const AGAIN: Duration = Duration::from_secs(30);
-/// Longer than the builder's unit lets a build run.
-const ANSWER_TIME: Duration = Duration::from_secs(50 * 60);
+/// Longer than the service waits for the builder and loads what it made.
+const ANSWER_TIME: Duration = Duration::from_secs(65 * 60);
 /// The logs kept of each app.
 const LOGS: usize = 5;
 
@@ -59,12 +59,6 @@ fn next(db: &Connection) -> Result<Option<Job>, Error> {
         }
     }
     Ok(None)
-}
-
-/// A code as ours are written; anything else the builder says is not repeated.
-fn code(said: &str) -> String {
-    let ours = said.len() <= 64 && said.bytes().all(|b| b.is_ascii_lowercase() || b == b'_' || b == b'.');
-    if ours && !said.is_empty() { said.into() } else { "build.failed".into() }
 }
 
 /// Where the logs of one app are, under `folder`.
@@ -123,10 +117,10 @@ enum Outcome {
     Away(String),
 }
 
-async fn built(job: &Job, builder: &Path, service: &Path, folder: &Path) -> Outcome {
-    let unavailable = || Outcome::Away("build.unavailable".into());
-    let Ok(mut stream) = UnixStream::connect(builder).await else { return unavailable() };
-    let request = build::Request::Build {
+async fn built(job: &Job, service: &Path, folder: &Path) -> Outcome {
+    let unavailable = || Outcome::Away("deploy.unavailable".into());
+    let Ok(mut stream) = UnixStream::connect(service).await else { return unavailable() };
+    let request = Request::Build {
         project: job.project.clone(),
         environment: job.environment.clone(),
         name: job.name.clone(),
@@ -148,43 +142,28 @@ async fn built(job: &Job, builder: &Path, service: &Path, folder: &Path) -> Outc
         Some(answer)
     })
     .await;
-    // The builder was there and did not say what came of it: its unit ended it. Not asked again by itself.
+    // The service was there and did not say what came of it. Not asked again by itself.
     let Ok(Some(answer)) = answer else { return Outcome::Failed("build.lost".into()) };
     if !text.is_empty()
         && let Err(why) = keep(&logs(folder, job), &job.plan, &text)
     {
         tracing::warn!("cannot keep the build log: {why}");
     }
-    match answer.error.as_deref().map(code) {
-        Some(said) if said == "build.unavailable" => return Outcome::Away(said),
-        Some(said) => return Outcome::Failed(said),
-        None if !(1..=deploy::IMAGE_BYTES).contains(&answer.image) => return Outcome::Failed("build.failed".into()),
-        None => {}
-    }
-    let request = Request::Load {
-        project: job.project.clone(),
-        environment: job.environment.clone(),
-        name: job.name.clone(),
-        build: job.source.clone(),
-        bytes: answer.image,
-    };
-    match deploy::send(service, &request, &mut stream.take(answer.image)).await {
-        Ok(Reply::Done(_)) => Outcome::Loaded,
-        Ok(Reply::Error(said)) if said != "deploy.docker_unavailable" => Outcome::Failed(said),
-        Ok(Reply::Error(said)) => Outcome::Away(said),
-        _ => Outcome::Away("deploy.unavailable".into()),
+    match answer.error.as_deref().map(build::code) {
+        Some(said) if said == "build.unavailable" || said == "deploy.docker_unavailable" => Outcome::Away(said),
+        Some(said) => Outcome::Failed(said),
+        None => Outcome::Loaded,
     }
 }
 
 /// Builds and loads the next missing image. `Ok(false)` when none is.
 pub(super) async fn turn(
-    database: &Arc<Mutex<Connection>>, builder: &Path, service: &Path, folder: &Path,
-    send: &(dyn Fn(Event) + Send + Sync),
+    database: &Arc<Mutex<Connection>>, service: &Path, folder: &Path, send: &(dyn Fn(Event) + Send + Sync),
 ) -> Result<bool, Failure> {
     let locked = || database.lock().expect("no holder of the lock panics");
     let found = next(&locked())?;
     let Some(job) = found else { return Ok(false) };
-    let outcome = built(&job, builder, service, folder).await;
+    let outcome = built(&job, service, folder).await;
     let (step, error) = match &outcome {
         Outcome::Loaded => (Step::Pending, None),
         Outcome::Failed(said) => (Step::Failed, Some(said.clone())),
@@ -210,11 +189,11 @@ pub(super) async fn turn(
 }
 
 /// Runs for as long as the Node does.
-pub async fn run(database: Arc<Mutex<Connection>>, bus: Bus, builder: PathBuf, service: PathBuf, folder: PathBuf) {
+pub async fn run(database: Arc<Mutex<Connection>>, bus: Bus, service: PathBuf, folder: PathBuf) {
     // Nobody listening is not a failure.
     let send = move |event| drop(bus.send(event));
     loop {
-        match turn(&database, &builder, &service, &folder, &send).await {
+        match turn(&database, &service, &folder, &send).await {
             Ok(true) => {}
             Ok(false) => sleep(EVERY).await,
             Err(Failure::Away) => sleep(AGAIN).await,

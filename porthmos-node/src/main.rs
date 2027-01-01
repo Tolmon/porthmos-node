@@ -8,8 +8,8 @@ use std::{
 
 use porthmos_audit::AuditLog;
 use porthmos_node::{
-    CONNECTION_LIMIT, blueprints, bridge, build, bus, checks, control, deploy, helper, logs, notify, owners, reconcile,
-    repo,
+    CONNECTION_LIMIT, approval, blueprints, bridge, build, bus, checks, control, deploy, helper, logs, notify, owners,
+    reconcile, repo,
     roles::{Gate, Groups},
     routes,
     secrets::Secrets,
@@ -64,6 +64,18 @@ async fn main() -> ExitCode {
     }
     if args.next_if(|arg| arg == "control").is_some() {
         return match control::command(args.collect()) {
+            Ok(out) => {
+                println!("{out}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.next_if(|arg| arg == "approve").is_some() {
+        return match approval::approve(args.collect()) {
             Ok(out) => {
                 println!("{out}");
                 ExitCode::SUCCESS
@@ -206,8 +218,7 @@ async fn main() -> ExitCode {
     let sockets = reconcile::Sockets { deploy: deploy::SOCKET.into(), blueprints: blueprints::SOCKET.into() };
     tokio::spawn(reconcile::run_apps(secrets.clone(), log.clone(), bus.clone(), sockets));
     let builds = database.with_file_name("builds");
-    let sockets = (build::SOCKET.into(), deploy::SOCKET.into());
-    tokio::spawn(reconcile::run_builds(secrets.database(), bus.clone(), sockets.0, sockets.1, builds));
+    tokio::spawn(reconcile::run_builds(secrets.database(), bus.clone(), deploy::SOCKET.into(), builds));
     tokio::spawn(logs::run(secrets.database(), bus.clone()));
     for name in porthmos_node::MODULES {
         let socket = PathBuf::from(format!("/run/porthmos-modules/{name}.sock"));

@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use tokio::{sync::broadcast::error::RecvError, time::interval};
 
 use crate::{
-    PROXY, blueprints,
+    PROXY, approval, blueprints,
     bus::{Bus, Event},
     control::{self, Kind},
     deploy, handler, secrets,
@@ -602,10 +602,8 @@ fn tell(project: &str, old: Option<&State>, new: &State, events: &mut Vec<Event>
     }
 }
 
-/// Applies the pending plan `id`, if it still says what it said: made again from what is here now. Returns the
-/// revision of the desired state.
-pub fn approve(db: &mut Connection, log: &AuditLog, by: &Subject, id: &str) -> Result<u64, Error> {
-    let change = begin(db)?;
+/// The pending plan `id`, if it still says what it said: made again from what is here now.
+fn pending(change: &Connection, id: &str) -> Result<(String, State, Plan, Change), Error> {
     let projects: Vec<String> = {
         let mut query = change.prepare("SELECT project FROM reconcile").map_err(failed)?;
         let rows = query.query_map([], |row| row.get(0)).map_err(failed)?;
@@ -613,22 +611,50 @@ pub fn approve(db: &mut Connection, log: &AuditLog, by: &Subject, id: &str) -> R
     };
     let mut found = None;
     for project in projects {
-        if let Some(state) = load(&change, &project)?
+        if let Some(state) = load(change, &project)?
             && state.pending.as_ref().is_some_and(|plan| plan.id == id)
         {
             found = Some((project, state));
         }
     }
-    let Some((project, mut state)) = found else {
+    let Some((project, state)) = found else {
         return Err(Error::new("node.reconcile_no_plan").cause("no plan of this id is pending: see `status`"));
     };
     let stale = |why: String| Error::new("node.reconcile_stale").cause(why);
-    let repo = entries(&change)?.remove(&project).ok_or_else(|| stale("the repository entry is gone".into()))?;
+    let repo = entries(change)?.remove(&project).ok_or_else(|| stale("the repository entry is gone".into()))?;
     let polled = state.polled.as_ref().ok_or_else(|| stale("nothing was read".into()))?;
-    let (plan, made) = plan(&change, &project, &repo, polled, state.approved.as_ref())
+    let (plan, made) = plan(change, &project, &repo, polled, state.approved.as_ref())
         .map_err(stale)?
         .filter(|(plan, _)| plan.id == id)
         .ok_or_else(|| stale("the repository or this server has changed since: see `status`".into()))?;
+    Ok((project, state, plan, made))
+}
+
+/// What root is shown of the pending plan `id`, and what is stored if root approves it (see `approval`).
+pub fn statement(db: &mut Connection, id: &str) -> Result<approval::Record, Error> {
+    let change = begin(db)?;
+    let (project, state, plan, made) = pending(&change, id)?;
+    let environment = state.polled.map(|polled| polled.environment).unwrap_or_default();
+    // Only what is still to be run: what has run is not allowed to run again.
+    let to_run = made.blueprints.into_values().filter(|one| one.state != apps::Step::Applied);
+    let approved = |one: Deployed| approval::Approved { app: one.app, secrets: one.secrets };
+    Ok(approval::Record {
+        project,
+        environment,
+        plan: plan.id,
+        approved_at: String::new(),
+        blueprints: to_run.map(|one| (one.name, one.version)).collect(),
+        apps: made.apps.into_iter().flatten().map(|(name, one)| (name, approved(one))).collect(),
+        remove: made.remove.into_keys().collect(),
+    })
+}
+
+/// Applies the pending plan `id`. Returns the revision of the desired state. The two root services run only
+/// what `approval` has recorded of it, whoever calls this.
+pub fn approve(db: &mut Connection, log: &AuditLog, by: &Subject, id: &str) -> Result<u64, Error> {
+    let change = begin(db)?;
+    let (project, mut state, plan, made) = pending(&change, id)?;
+    let polled = state.polled.as_ref().ok_or_else(|| Error::new("node.reconcile_stale"))?;
     let name = format!("{project}/{}", polled.environment);
     // With apps to bring up first, the entry is written by `apps` when they are there.
     let defer = !plan.blueprints.is_empty()
@@ -1007,13 +1033,14 @@ mod tests {
 
     /// A stand-in for porthmos-deploy: it fails an image whose name says so, and keeps what it was asked.
     fn service(dir: &std::path::Path) -> (std::path::PathBuf, Arc<Mutex<Vec<String>>>) {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let path = dir.join("deploy.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let kept = asked.clone();
         tokio::spawn(async move {
-            let mut loaded = false;
+            // An app to build is missing its image once for each of the two approvals of the test that builds.
+            let mut missed = 0;
             loop {
                 let mut stream = BufReader::new(listener.accept().await.unwrap().0);
                 let mut line = String::new();
@@ -1023,7 +1050,7 @@ mod tests {
                 // Asked as `porthmos-blueprints`: what has no operation.
                 if request["operation"].is_null() {
                     let (name, version) = (request["name"].as_str().unwrap(), &request["version"]);
-                    assert_eq!(request.as_object().unwrap().len(), 3, "a name, a version and the plan");
+                    assert_eq!(request.as_object().unwrap().len(), 4, "a project, a name, a version and the plan");
                     kept.lock().unwrap().push(format!("blueprint {name}@{version}"));
                     let reply = if name == "k3s-server" {
                         r#"{"failed":{"code":"blueprint.command_failed step k3s-service action","changed":["k3s-binary"]}}"#
@@ -1042,14 +1069,8 @@ mod tests {
                     .map(|(key, one)| format!(" {key}={}@{}", one["value"].as_str().unwrap(), one["version"]))
                     .collect();
                 kept.lock().unwrap().push(format!("{operation} {name} {image}{secrets}").trim_end().to_owned());
-                if operation == "load" {
-                    let mut archive = Vec::new();
-                    stream.read_to_end(&mut archive).await.unwrap();
-                    assert_eq!(archive, b"archive");
-                    assert_eq!(request["bytes"], 7);
-                    loaded = true;
-                }
-                let missing = operation == "apply" && request["app"]["build"].is_object() && !loaded;
+                let missing = operation == "apply" && request["app"]["build"].is_object() && missed < 2;
+                missed += u8::from(missing);
                 let reply = match image.contains("bad") {
                     true => r#"{"error":"deploy.start_failed"}"#,
                     false if missing => r#"{"error":"deploy.image_missing"}"#,
@@ -1142,6 +1163,11 @@ mod tests {
         assert!(asked.lock().unwrap().is_empty(), "nothing before the approval");
 
         let plan = node.plan("shop");
+        // What root is shown: all that the two services will be asked.
+        let record = statement(&mut node.db, &plan).unwrap();
+        let named = [("caddy".to_owned(), caddy), ("docker-host".to_owned(), docker)];
+        assert_eq!(record.blueprints, named.into());
+        assert_eq!(record.apps["web"].app.image, "nginx");
         node.approve(&plan).unwrap();
         assert_eq!(node.desired(), None);
         // Nothing new to plan while they run.
@@ -1160,6 +1186,14 @@ mod tests {
             (Some("applied"), &Value::from("one"))
         );
         assert_eq!(node.status("shop")["pending"], Value::Null, "not run again");
+        // A later plan keeps them out of what is allowed to run.
+        let next = with_blueprints(
+            with_apps('b', &[("web", Some(("nginx:2", 8080)))], &[("a.example.com", "web", 8080)]),
+            &[("a-web", "builtin:caddy", caddy), ("b-host", "builtin:docker-host", docker)],
+        );
+        node.step(std::slice::from_ref(&next), None);
+        let plan = node.plan("shop");
+        assert!(statement(&mut node.db, &plan).unwrap().blueprints.is_empty());
     }
 
     fn version_of_node() -> u32 {
@@ -1265,13 +1299,17 @@ mod tests {
         let three = with_apps('c', &[("site", Some(("nginx:3", 8080)))], &[]);
         node.step(std::slice::from_ref(&three), None);
         assert_eq!(node.status("shop")["pending"]["apps_removed"], json!(["api", "web"]));
-        node.approve(&node.plan("shop")).unwrap();
+        let plan = node.plan("shop");
+        let record = statement(&mut node.db, &plan).unwrap();
+        assert_eq!(record.remove, ["prod/api".to_owned(), "prod/web".to_owned()].into());
+        assert_eq!(record.apps.keys().collect::<Vec<_>>(), ["site"]);
+        node.approve(&plan).unwrap();
         let (node, _) = drive(node, &socket).await;
         assert_eq!(*asked.lock().unwrap(), ["remove web", "apply site nginx:3", "remove api"]);
         assert!(!node.desired().unwrap().contains("routes"));
     }
 
-    /// A stand-in for porthmos-build, which gives each answer to one build, in order.
+    /// A stand-in for what porthmos-deploy says of a build, which gives each answer to one build, in order.
     fn builder(dir: &std::path::Path, answers: &'static [&str]) -> std::path::PathBuf {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let path = dir.join("build.sock");
@@ -1282,6 +1320,7 @@ mod tests {
                 let mut line = String::new();
                 stream.read_line(&mut line).await.unwrap();
                 let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["operation"], "build");
                 assert_eq!((&request["project"], &request["name"]), (&json!("shop"), &json!("web")));
                 stream.write_all(answer.as_bytes()).await.unwrap();
             }
@@ -1290,9 +1329,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_image_is_built_loaded_and_then_applied() {
+    async fn a_missing_image_is_built_and_then_applied() {
         let mut node = Node::new();
-        let (socket, asked) = service(node.dir.path());
+        let (socket, _) = service(node.dir.path());
         let build = porthmos_module_repo::Build {
             git: "https://github.com/acme/shop.git".into(),
             commit: "a".repeat(40),
@@ -1310,14 +1349,13 @@ mod tests {
 
         // The first build fails and says why; the route is not written.
         node.approve(&node.plan("shop")).unwrap();
-        let answers =
-            &["{\"error\":\"build.failed\",\"log\":7}\nno\u{1b}[2J\n", "{\"log\":3,\"image\":7}\nok\narchive"];
+        let answers = &["{\"error\":\"build.failed\",\"log\":7}\nno\u{1b}[2J\n", "{\"log\":3}\nok\n"];
         let build_socket = builder(node.dir.path(), answers);
         let folder = node.dir.path().join("builds");
         let database = node.secrets().database();
         let events = Mutex::new(Vec::new());
         let send = |event: Event| events.lock().unwrap().push(format!("{} {}", event.kind, event.about));
-        let turn = || builds::turn(&database, &build_socket, &socket, &folder, &send);
+        let turn = || builds::turn(&database, &build_socket, &folder, &send);
 
         let (mut node, _) = drive(node, &socket).await;
         assert_eq!(node.status("shop")["approved"]["apps"]["web"]["state"], "building");
@@ -1332,8 +1370,6 @@ mod tests {
         node.approve(&node.plan("shop")).unwrap();
         let (node, _) = drive(node, &socket).await;
         assert!(turn().await.ok().unwrap());
-        asked.lock().unwrap().retain(|one| one.starts_with("load"));
-        assert_eq!(*asked.lock().unwrap(), ["load web"]);
         let (mut node, events) = drive(node, &socket).await;
         assert_eq!(events, ["deploy.applied shop web"]);
         assert!(node.desired().unwrap().contains("a.example.com"));
@@ -1379,7 +1415,12 @@ mod tests {
         secrets.set(token, b"s3cr3t-two", &owner).unwrap();
         assert_eq!(node.approve(&first).unwrap_err().code, "node.reconcile_stale");
         node.step(&[], None);
-        node.approve(&node.plan("shop")).unwrap();
+        // Bound by version, never by value.
+        let plan = node.plan("shop");
+        let record = statement(&mut node.db, &plan).unwrap();
+        assert!(!serde_json::to_string(&record).unwrap().contains("s3cr3t"));
+        assert_eq!(record.apps["web"].secrets.keys().collect::<Vec<_>>(), ["TOKEN"]);
+        node.approve(&plan).unwrap();
         // Set again after the approval: the value nobody approved is not deployed.
         secrets.set(token, b"s3cr3t-three", &owner).unwrap();
         let (mut node, events) = drive(node, &socket).await;
