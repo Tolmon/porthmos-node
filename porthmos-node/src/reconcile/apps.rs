@@ -40,6 +40,8 @@ const AGAIN: Duration = Duration::from_secs(30);
 #[serde(rename_all = "lowercase")]
 pub(super) enum Step {
     Pending,
+    /// The service does not have the image it is to be built as: see `builds`.
+    Building,
     /// Asked of the service, which pulls and replaces.
     Pulling,
     /// It was still running 10 s after its start.
@@ -59,11 +61,14 @@ pub(super) struct Deployed {
     /// Docker's word for it now, and the digest of the image it runs.
     pub running: Option<String>,
     pub digest: Option<String>,
+    /// Built and loaded once for this approval.
+    #[serde(default)]
+    pub built: bool,
 }
 
 impl Deployed {
     pub fn new(app: App, secrets: BTreeMap<String, u64>) -> Self {
-        Self { app, secrets, state: Step::Pending, error: None, running: None, digest: None }
+        Self { app, secrets, state: Step::Pending, error: None, running: None, digest: None, built: false }
     }
 }
 
@@ -128,6 +133,8 @@ fn next(db: &Connection, later: &BTreeSet<String>) -> Result<Option<Found>, Erro
         if approved.blueprints.values().any(|one| one.state == Step::Failed) {
             continue;
         }
+        // The routes, and the removals after them, wait for this approval's builds; other projects do not.
+        let building = approved.apps.iter().flatten().any(|(_, one)| one.state == Step::Building);
         let apps = approved.apps.iter().flatten();
         let mut pending = apps.filter(|(_, app)| matches!(app.state, Step::Pending | Step::Pulling)).peekable();
         let needed: BTreeSet<u16> =
@@ -144,7 +151,7 @@ fn next(db: &Connection, later: &BTreeSet<String>) -> Result<Option<Found>, Erro
             let (environment, app, versions) = (approved.environment.clone(), one.app.clone(), one.secrets.clone());
             Some(Work::Apply { environment, name: name.clone(), app, versions })
         } else if approved.waiting.is_some() {
-            Some(Work::Routes)
+            (!building).then_some(Work::Routes)
         } else {
             approved.remove.keys().find(free).map(remove)
         };
@@ -230,7 +237,7 @@ fn built(
                     (one.state, one.error) = (Step::Failed, not_run());
                 }
                 for (_, app) in approved.apps.iter_mut().flatten() {
-                    if matches!(app.state, Step::Pending | Step::Pulling) {
+                    if matches!(app.state, Step::Pending | Step::Building | Step::Pulling) {
                         (app.state, app.error) = (Step::Failed, not_run());
                     }
                 }
@@ -246,7 +253,9 @@ fn built(
 }
 
 /// Changes the row of `project` if it still is that approval's.
-fn record(db: &mut Connection, project: &str, plan: &str, what: impl FnOnce(&mut State)) -> Result<(), Error> {
+pub(super) fn record(
+    db: &mut Connection, project: &str, plan: &str, what: impl FnOnce(&mut State),
+) -> Result<(), Error> {
     let change = begin(db)?;
     if let Some(mut state) = load(&change, project)?
         && state.approved.as_ref().is_some_and(|approved| approved.plan == plan)
@@ -258,7 +267,7 @@ fn record(db: &mut Connection, project: &str, plan: &str, what: impl FnOnce(&mut
     Ok(())
 }
 
-fn event(kind: &str, about: String) -> Event {
+pub(super) fn event(kind: &str, about: String) -> Event {
     Event { source: "node".into(), kind: kind.into(), about: about.chars().take(200).collect() }
 }
 
@@ -303,6 +312,13 @@ fn deployed(db: &Connection) -> Result<bool, Error> {
         }
     }
     Ok(false)
+}
+
+/// Of an app that is built, whether that was done for this approval; `None` for one that is pulled.
+fn app_is_built(db: &Connection, project: &str, name: &str) -> Result<Option<bool>, Error> {
+    let approved = load(db, project)?.and_then(|state| state.approved);
+    let one = approved.and_then(|approved| approved.apps).and_then(|mut apps| apps.remove(name));
+    Ok(one.filter(|one| one.app.build.is_some()).map(|one| one.built))
 }
 
 /// The approved values of an app's secrets, each read through a reader that can read these and no other. The
@@ -390,8 +406,13 @@ impl Driver {
                     }
                     Err(code) => Ok(Reply::Error(code.into())),
                 };
+                let built = app_is_built(&locked(), &project, &name)?;
                 let (step, error) = match reply {
                     Ok(Reply::Done(_)) => (Step::Applied, None),
+                    // Built once for each approval: an image that is gone again is a failure, not a loop.
+                    Ok(Reply::Error(code)) if code == "deploy.image_missing" && built == Some(false) => {
+                        (Step::Building, None)
+                    }
                     Ok(Reply::Error(code)) if code != "deploy.docker_unavailable" => (Step::Failed, Some(code)),
                     // Asked again later, and said why meanwhile; the service does nothing twice.
                     other => {
@@ -404,10 +425,11 @@ impl Driver {
                     }
                 };
                 record(&mut locked(), &project, &plan, |state| mark(state, step, error.clone()))?;
-                send(match &error {
-                    None => event("deploy.applied", format!("{project} {name}")),
-                    Some(code) => event("deploy.failed", format!("{project} {name} {code}")),
-                });
+                match &error {
+                    Some(code) => send(event("deploy.failed", format!("{project} {name} {code}"))),
+                    None if step == Step::Applied => send(event("deploy.applied", format!("{project} {name}"))),
+                    None => {}
+                }
             }
             Work::Remove { environment, name } => {
                 let key = format!("{environment}/{name}");

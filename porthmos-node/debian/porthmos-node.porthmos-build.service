@@ -26,8 +26,10 @@ Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_NET=slirp4netns DOCKERD_ROOTLESS_ROOTLE
 
 # The limits of a build. Docker, BuildKit and every step are in this unit; change them with `systemctl edit`.
 Environment=PORTHMOS_BUILD_SECONDS=1800 PORTHMOS_BUILD_DISK_MB=10240
+# What reads every Dockerfile, whatever its `# syntax=` line says; pulled like a base image. A mirror's may be named.
+Environment=PORTHMOS_BUILD_SYNTAX=docker/dockerfile:1
 # Behind the time above, for a service that no longer keeps it.
-RuntimeMaxSec=35min
+RuntimeMaxSec=45min
 # Once the service has ended, what is left is killed at once: a build step is the first process of its own namespace
 # and ignores a request to stop, so it would hold the unit until the time below. Docker's cache survives this.
 KillMode=mixed

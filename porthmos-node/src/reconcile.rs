@@ -34,9 +34,11 @@ use crate::{
 use apps::{Built, Deployed, Step, Waiting};
 
 mod apps;
+mod builds;
 mod report;
 
 pub use apps::{Sockets, run as run_apps};
+pub use builds::{build_log, run as run_builds};
 pub(crate) use report::page;
 
 /// How soon a poll, a change of the desired state and the proxy's answer are seen.
@@ -87,7 +89,15 @@ struct Shown {
 
 impl From<&App> for Shown {
     fn from(app: &App) -> Self {
-        Self { image: app.image.clone(), ports: app.ports.clone(), env: app.env.keys().cloned().collect() }
+        // What is built is shown as what it is built from.
+        let image = app.build.as_ref().map_or_else(
+            || app.image.clone(),
+            |one| {
+                let folder = one.folder.as_ref().map(|folder| format!(" folder {folder}")).unwrap_or_default();
+                format!("build {} commit {}{folder}", one.git, one.commit)
+            },
+        );
+        Self { image, ports: app.ports.clone(), env: app.env.keys().cloned().collect() }
     }
 }
 
@@ -372,7 +382,7 @@ fn plan(
     let mut warnings: Vec<String> = apps_added
         .iter()
         .chain(&apps_changed)
-        .filter(|(_, app)| !app.image.contains('@'))
+        .filter(|(_, app)| !app.image.contains('@') && !app.image.starts_with("build "))
         .map(|(name, _)| format!("{name}: no digest, so a tag that moves in the registry is not noticed"))
         .collect();
     for name in apps_added.keys().chain(apps_changed.keys()) {
@@ -997,12 +1007,13 @@ mod tests {
 
     /// A stand-in for porthmos-deploy: it fails an image whose name says so, and keeps what it was asked.
     fn service(dir: &std::path::Path) -> (std::path::PathBuf, Arc<Mutex<Vec<String>>>) {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let path = dir.join("deploy.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let kept = asked.clone();
         tokio::spawn(async move {
+            let mut loaded = false;
             loop {
                 let mut stream = BufReader::new(listener.accept().await.unwrap().0);
                 let mut line = String::new();
@@ -1031,8 +1042,19 @@ mod tests {
                     .map(|(key, one)| format!(" {key}={}@{}", one["value"].as_str().unwrap(), one["version"]))
                     .collect();
                 kept.lock().unwrap().push(format!("{operation} {name} {image}{secrets}").trim_end().to_owned());
-                let reply =
-                    if image.contains("bad") { r#"{"error":"deploy.start_failed"}"# } else { r#"{"done":true}"# };
+                if operation == "load" {
+                    let mut archive = Vec::new();
+                    stream.read_to_end(&mut archive).await.unwrap();
+                    assert_eq!(archive, b"archive");
+                    assert_eq!(request["bytes"], 7);
+                    loaded = true;
+                }
+                let missing = operation == "apply" && request["app"]["build"].is_object() && !loaded;
+                let reply = match image.contains("bad") {
+                    true => r#"{"error":"deploy.start_failed"}"#,
+                    false if missing => r#"{"error":"deploy.image_missing"}"#,
+                    false => r#"{"done":true}"#,
+                };
                 stream.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
             }
         });
@@ -1046,6 +1068,7 @@ mod tests {
             image: image.into(),
             ports: vec![Port { host: host.try_into().unwrap(), container: 80.try_into().unwrap() }],
             env: [("TOKEN".into(), "hunter2".into())].into(),
+            ..App::default()
         };
         polled.apps = apps.iter().map(|(name, one)| ((*name).to_owned(), one.as_ref().map(app))).collect();
         let route = |app: &str, port: u16| Route { app: app.into(), port: port.try_into().unwrap(), tls: Tls::Auto };
@@ -1248,6 +1271,76 @@ mod tests {
         assert!(!node.desired().unwrap().contains("routes"));
     }
 
+    /// A stand-in for porthmos-build, which gives each answer to one build, in order.
+    fn builder(dir: &std::path::Path, answers: &'static [&str]) -> std::path::PathBuf {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let path = dir.join("build.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            for answer in answers {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!((&request["project"], &request["name"]), (&json!("shop"), &json!("web")));
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        path
+    }
+
+    #[tokio::test]
+    async fn a_missing_image_is_built_loaded_and_then_applied() {
+        let mut node = Node::new();
+        let (socket, asked) = service(node.dir.path());
+        let build = porthmos_module_repo::Build {
+            git: "https://github.com/acme/shop.git".into(),
+            commit: "a".repeat(40),
+            folder: Some("web".into()),
+        };
+        let port = Port { host: 8080.try_into().unwrap(), container: 80.try_into().unwrap() };
+        let mut polled = with_apps('a', &[], &[("a.example.com", "web", 8080)]);
+        let app = App { build: Some(build), ports: vec![port], ..App::default() };
+        polled.apps = [("web".to_owned(), Some(app))].into();
+        node.step(std::slice::from_ref(&polled), None);
+        let pending = node.status("shop")["pending"].clone();
+        let shown = format!("build https://github.com/acme/shop.git commit {} folder web", "a".repeat(40));
+        assert_eq!(pending["apps_added"]["web"]["image"], shown);
+        assert_eq!(pending["warnings"], json!([]));
+
+        // The first build fails and says why; the route is not written.
+        node.approve(&node.plan("shop")).unwrap();
+        let answers =
+            &["{\"error\":\"build.failed\",\"log\":7}\nno\u{1b}[2J\n", "{\"log\":3,\"image\":7}\nok\narchive"];
+        let build_socket = builder(node.dir.path(), answers);
+        let folder = node.dir.path().join("builds");
+        let database = node.secrets().database();
+        let events = Mutex::new(Vec::new());
+        let send = |event: Event| events.lock().unwrap().push(format!("{} {}", event.kind, event.about));
+        let turn = || builds::turn(&database, &build_socket, &socket, &folder, &send);
+
+        let (mut node, _) = drive(node, &socket).await;
+        assert_eq!(node.status("shop")["approved"]["apps"]["web"]["state"], "building");
+        assert!(!node.desired().unwrap_or_default().contains("a.example.com"), "not before the app");
+        assert!(turn().await.ok().unwrap());
+        assert!(!turn().await.ok().unwrap(), "one try for each approval");
+        assert_eq!(build_log(&folder, "shop", "web").unwrap(), "no[2J\n");
+        assert_eq!(build_log(&folder, "shop", "api"), None);
+        assert_eq!(*events.lock().unwrap(), ["deploy.failed shop web build.failed"]);
+
+        node.step(std::slice::from_ref(&polled), None);
+        node.approve(&node.plan("shop")).unwrap();
+        let (node, _) = drive(node, &socket).await;
+        assert!(turn().await.ok().unwrap());
+        asked.lock().unwrap().retain(|one| one.starts_with("load"));
+        assert_eq!(*asked.lock().unwrap(), ["load web"]);
+        let (mut node, events) = drive(node, &socket).await;
+        assert_eq!(events, ["deploy.applied shop web"]);
+        assert!(node.desired().unwrap().contains("a.example.com"));
+        node.step(&[], None);
+        assert_eq!(node.status("shop")["approved"]["apps"]["web"]["state"], "applied");
+    }
+
     #[tokio::test]
     async fn a_secret_reaches_the_service_and_nothing_else() {
         let mut node = Node::new();
@@ -1261,7 +1354,7 @@ mod tests {
         let app = |reference: &str, host: u16| {
             let port = Port { host: host.try_into().unwrap(), container: 80.try_into().unwrap() };
             let env = [("TOKEN".into(), reference.into())].into();
-            Some(App { image: "nginx:1".into(), ports: vec![port], env })
+            Some(App { image: "nginx:1".into(), ports: vec![port], env, ..App::default() })
         };
         let mut polled = polled("shop", 'a', &[]);
         polled.apps = [
