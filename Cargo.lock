@@ -31,6 +31,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-trait"
+version = "0.1.96"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6491e096401d419d2abba99a285e935e36e791093ff7cb9ce1fc2f45ee595ae6"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.12",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -654,6 +665,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "porthmos-blueprint"
+version = "0.19.0"
+source = "git+https://github.com/Tolmon/porthmos-common?tag=v0.19.0#0664d05f548fab253e6c127aff0a40182fce787c"
+dependencies = [
+ "porthmos-error",
+ "porthmos-exec",
+ "porthmos-manifest",
+ "porthmos-redact",
+ "porthmos-shell-risk",
+ "regex",
+ "serde",
+ "toml_edit",
+]
+
+[[package]]
 name = "porthmos-error"
 version = "0.19.0"
 source = "git+https://github.com/Tolmon/porthmos-common?tag=v0.19.0#0664d05f548fab253e6c127aff0a40182fce787c"
@@ -661,6 +687,16 @@ dependencies = [
  "porthmos-audit",
  "serde",
  "tracing",
+]
+
+[[package]]
+name = "porthmos-exec"
+version = "0.19.0"
+source = "git+https://github.com/Tolmon/porthmos-common?tag=v0.19.0#0664d05f548fab253e6c127aff0a40182fce787c"
+dependencies = [
+ "async-trait",
+ "porthmos-error",
+ "tokio",
 ]
 
 [[package]]
@@ -803,6 +839,7 @@ dependencies = [
 name = "porthmos-node"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chacha20poly1305",
  "chrono",
  "getrandom 0.4.4",
@@ -811,7 +848,9 @@ dependencies = [
  "nix",
  "porthmos-api",
  "porthmos-audit",
+ "porthmos-blueprint",
  "porthmos-error",
+ "porthmos-exec",
  "porthmos-log",
  "porthmos-manifest",
  "porthmos-module-checks",

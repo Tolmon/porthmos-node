@@ -40,6 +40,14 @@ fn every() -> u64 {
     60
 }
 
+/// A blueprint the manifest names for this host, as it names it: `builtin:<name>` or a file of the repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Blueprint {
+    pub source: String,
+    pub version: u32,
+}
+
 /// What one poll found, as the module hands it to the Node, which checks it again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,7 +66,10 @@ pub struct Polled {
     /// is neither started nor, if it runs already, taken away.
     #[serde(default)]
     pub apps: BTreeMap<String, Option<App>>,
-    /// The apps and blueprints for this host, which this version does not apply.
+    /// The blueprints for this host, by their name in the manifest.
+    #[serde(default)]
+    pub blueprints: BTreeMap<String, Blueprint>,
+    /// What for this host this version does not apply.
     pub not_applied: Vec<String>,
     pub error: Option<String>,
 }

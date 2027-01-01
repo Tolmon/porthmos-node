@@ -1,0 +1,24 @@
+[Unit]
+Description=Porthmos blueprints (applies the built-in blueprints of an approved plan)
+Requires=porthmos-blueprints.socket
+After=porthmos-blueprints.socket
+
+[Service]
+ExecStart=/usr/bin/porthmos-node blueprints /var/lib/porthmos-blueprints/audit.jsonl
+# Its socket comes from porthmos-blueprints.socket.
+StandardOutput=journal
+StandardError=journal
+Restart=on-failure
+RestartSec=1
+
+# Root, and not contained: a blueprint installs packages, writes in /etc and /usr and starts services. What limits
+# it is its code: a name and a version of a blueprint compiled into it, never a command.
+User=root
+# It is root already; this only keeps what it starts from gaining more through a setuid program.
+NoNewPrivileges=yes
+StateDirectory=porthmos-blueprints
+StateDirectoryMode=0700
+# What packages and the blueprints write is read by others.
+UMask=0022
+ProtectHome=yes
+PrivateTmp=yes

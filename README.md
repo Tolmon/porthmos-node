@@ -1,6 +1,6 @@
 # porthmos-node
 
-The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it answers Hello, checks who is asking, records requests, reports its server and keeps its figures' history, sends notifications, reads manifest repositories and applies their routes once approved, serves the control plane, lets operators change it and runs queued tasks.
+The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks to. So far it answers Hello, checks who is asking, records requests, reports its server and keeps its figures' history, sends notifications, reads manifest repositories and applies their blueprints, apps and routes once approved, serves the control plane, lets operators change it and runs queued tasks.
 
 ## What it does
 
@@ -18,7 +18,7 @@ The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks 
 
 ## Control plane
 
-A single copy of the inventory and the desired state, in the Node's database, on whichever server you record them on. Only the routes of a [manifest repository](#reconcile) are reconciled. They are written on the server:
+A single copy of the inventory and the desired state, in the Node's database, on whichever server you record them on. Only what a [manifest repository](#reconcile) says is reconciled. They are written on the server:
 
 ```sh
 db=/var/lib/porthmos-node/node.db
@@ -149,7 +149,7 @@ echo '{"url":"ssh://git@github.com/you/shop.git","branch":"main","host_key":"ssh
 
 ## Reconcile
 
-The routes and [apps](#deploy) of a manifest repository are applied to this server, one approval at a time. Add to the `repo` entry which environment and which of the manifest's `hosts` this server is; both are set here, so the repository cannot choose them:
+The [blueprints](#blueprints), [apps](#deploy) and routes of a manifest repository are applied to this server, one approval at a time. Add to the `repo` entry which environment and which of the manifest's `hosts` this server is; both are set here, so the repository cannot choose them:
 
 ```bash
 echo '{"url":"ssh://git@github.com/you/shop.git","branch":"main","host_key":"ssh-ed25519 AAAA...","key":"secret://node/repo/shop",
@@ -161,9 +161,38 @@ sudo -u porthmos porthmos-node control $db approve 3f9a0c1d2e4b5a69
 - **Poll:** every `every` seconds (60; 5 to 86400) the branch is looked at (`git ls-remote`) and fetched only when it has moved. After a failure to reach it the wait doubles each time, up to 15 minutes.
 - **Plan:** the routes to apps on `host` are compared with those of the desired entry `<project>/<environment>`. The plan lists what is added, changed and removed; read every host name and port, as each publishes a port of the server. It fails, instead of being offered, when another entry serves one of its hosts, the proxy would refuse it, or the manifest does not have the environment or host.
 - **Approve:** every plan, whatever `apply` in the repository says: commits are not signed yet, so a push proves nothing about who made it. The id covers the commit and the entry before and after. A newer commit, or a change to the entry or the `repo` entry, gives another id, and the old one approves nothing. `approve` is for the server only, not the socket.
+- **Order:** blueprints, then apps, then routes.
 - **Applied:** the entry's `routes` are replaced (its other keys stay), and `applied` is said once the proxy says Caddy serves them. If it cannot, the plan is `failed`; the desired entry keeps the new routes and the proxy keeps trying them, so **no route change of any project is served** until that is put right by a new commit and approval, or `control set desired`. Without the [caddy blueprint](#routes) it stays `applying`.
-- **Not applied by this version:** blueprints for this host, and apps that need what [deploy](#deploy) lacks, are named in the plan under `not_applied`. Nothing undoes a change made by hand; `drifted` says that the entry's routes or apps are no longer the approved ones.
+- **Not applied by this version:** blueprints that are not built in, and apps that need what [deploy](#deploy) lacks, are named in the plan under `not_applied`. Nothing undoes a change made by hand; `drifted` says that the entry's routes or apps are no longer the approved ones.
 - **Events:** `reconcile.pending`, `reconcile.applied` and `reconcile.failed` go to [notification](#notifications) channels. Removing the `repo` entry stops polling and leaves the routes.
+
+## Blueprints
+
+A manifest may name the [blueprints](https://github.com/Tolmon/porthmos-common/tree/main/porthmos-blueprint) that come built into the Node, by name and version:
+
+```toml
+[blueprints.web]
+hosts = ["web1"]
+source = "builtin:caddy"
+version = 2
+```
+
+- **Which:** `docker-host`, `caddy`, `k3s-server`, `k3s-agent`, `argocd`, `vm-host` and `ssh-ca`, run in this order. Not `node` or `node-remove`, which replace the Node. **A blueprint file of the repository is never run** (`blueprint.own_refused`): it would be any command as root. Another name or version is refused too (`blueprint.unknown`, `blueprint.version`).
+- **Plan:** under `blueprints`, each that will run with its version and the title of every step; the commands are those in porthmos-common. It runs once: again only when its name or version changes, after it failed, or for another environment. One that leaves the manifest is left as it is.
+- **Failure:** the first step that fails stops the approval. The later blueprints, the apps and the routes of that plan are left alone (`reconcile.not_run`), **nothing is reverted**, and `status` names the failed step and those that changed something (`changed`). It is offered again under `blueprints`; only a new approval runs it. A step's error output is not kept: apply the blueprint from the desktop to see it.
+- **Time:** 15 minutes a command and 30 a blueprint, then its processes are stopped (`blueprint.timeout`). A package installation cut off this way may need `dpkg --configure -a`.
+- **Limits of some:** `docker-host` is written for a login over SSH: its firewall steps need one open, and `ssh-keys-only` refuses when run here. `k3s-agent` and `ssh-ca` need their files in place on the server first.
+
+### porthmos-blueprints
+
+A third root service (`porthmos-node blueprints`, units `porthmos-blueprints.socket` and `.service`) is all that runs them.
+
+- **Who:** `/run/porthmos-blueprints.sock` is mode 0600 and the Node's user's; the kernel's peer user id is checked again. No module reaches it.
+- **What:** one line naming a blueprint, its version and the approved plan's id. There is no field for a command or a file. One runs at a time. After `caddy` changed something it also restarts the proxy module.
+- **Audit:** each run is written to `/var/lib/porthmos-blueprints/audit.jsonl` before it starts and after it ends, and refusals too.
+- **Trust:** it is not contained, being root that installs packages. The approval is checked by the Node, not here, so **a compromised Node can run any of these blueprints without approval**, but no command of its own.
+
+`sudo scripts/blueprint-check.sh` checks this on a throwaway server without Caddy. CI runs it in the Debian and Ubuntu virtual machines.
 
 ## Deploy
 
@@ -279,7 +308,7 @@ To add one: its crate, a `src/bin/porthmos-module-<name>.rs` in `porthmos-node` 
 
 ## Privileged helper
 
-Docker's socket is as good as root. A small helper of its own (`porthmos-node helper`, units `porthmos-helper.socket` and `.service`) reads it for the modules; only [porthmos-deploy](#porthmos-deploy) changes anything. It answers five questions:
+Docker's socket is as good as root. A small helper of its own (`porthmos-node helper`, units `porthmos-helper.socket` and `.service`) reads it for the modules; only [porthmos-deploy](#porthmos-deploy) and [porthmos-blueprints](#porthmos-blueprints) change anything. It answers five questions:
 
 ```
 -> {"operation":"containers.list"}
