@@ -97,14 +97,19 @@ pub async fn run(
             }
             Some(Counted { name, count }) = counts.recv() => {
                 if let Some(Named { check, .. }) = checks.iter().find(|of| of.name == name && of.check.kind == Kind::Log) {
-                    let above = check.above();
-                    let outcome = if count > u32::from(above) {
-                        Err(format!("{count} matching lines, above {above}"))
-                    } else {
-                        Ok(())
-                    };
-                    // One interval over the limit is enough, as what was counted does not come again.
-                    state.tried(&name, 1, state::MISSES, outcome, now());
+                    match count {
+                        None => state.unread(&name, now()),
+                        Some(count) => {
+                            let above = check.above();
+                            let outcome = if count > u32::from(above) {
+                                Err(format!("{count} matching lines, above {above}"))
+                            } else {
+                                Ok(())
+                            };
+                            // One interval over the limit is enough, as what was counted does not come again.
+                            state.tried(&name, 1, state::MISSES, outcome, now());
+                        }
+                    }
                 }
             }
             Some((kind, group)) = kept_by_notify.recv() => state.kept(&kind, &group),
@@ -259,7 +264,7 @@ mod tests {
             let checks = vec![named("web", rule), named("db", rule), named("hush", quiet)];
             config.send(Config { checks }).await.ok().unwrap();
             let count = async |name: &str, count| {
-                counted.send(Counted { name: name.into(), count }).await.ok().unwrap();
+                counted.send(Counted { name: name.into(), count: Some(count) }).await.ok().unwrap();
                 sleep(Duration::from_secs(2)).await;
             };
             count("web", 2).await;
@@ -285,6 +290,39 @@ mod tests {
         let told: Vec<_> = all.iter().filter(|said| said.starts_with("check.")).collect();
         assert_eq!(told, ["check.failed shop", "check.recovered shop"], "{all:?}");
         assert!(all.iter().any(|said| said.contains("3 matching lines, above 2")), "{all:?}");
+    }
+
+    /// A log that could not be read is not one without errors.
+    #[tokio::test(start_paused = true)]
+    async fn a_log_that_cannot_be_counted_is_unknown_and_then_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, configs) = mpsc::channel(1);
+        let (_figures, readings) = watch::channel(None);
+        let (counted, counts) = mpsc::channel(1);
+        let (said, mut heard) = mpsc::unbounded_channel();
+        let (_keep, kept) = mpsc::channel(1);
+        let authorities = porthmos_net::AUTHORITIES.into();
+        let module = run(configs, kept, readings, counts, dir.path().into(), authorities, Heard(said));
+        let test = async {
+            let check = serde_json::from_str(r#"{"type":"log","target":"panic"}"#).unwrap();
+            config.send(Config { checks: vec![Named { name: "web".into(), check }] }).await.ok().unwrap();
+            // A count that overtook the checks would be of no rule.
+            until(&mut heard, r#""state":"unknown""#).await;
+            let count = async |line: &str| {
+                counted.send(serde_json::from_str(line).unwrap()).await.ok().unwrap();
+                sleep(Duration::from_secs(2)).await;
+            };
+            let unread = r#"{"name":"web","count":null}"#;
+            count(r#"{"name":"web","count":0}"#).await;
+            until(&mut heard, r#""state":"passing""#).await;
+            count(unread).await;
+            until(&mut heard, r#""state":"unknown","why":"could not be counted""#).await;
+            count(unread).await;
+            count(unread).await;
+            until(&mut heard, "check.failed web").await;
+            drop(config);
+        };
+        tokio::join!(module, test);
     }
 
     /// The whole module against a server on loopback. A redirect to a 200 is a status like any other.

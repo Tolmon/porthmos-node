@@ -43,7 +43,8 @@ pub struct Rule {
 #[serde(deny_unknown_fields)]
 pub struct Count {
     pub name: String,
-    pub count: u32,
+    /// `None` when the source could not be read, or only a part of it that holds no more than `above`.
+    pub count: Option<u32>,
 }
 
 /// Where the next count starts.
@@ -64,8 +65,9 @@ impl Mark {
     }
 }
 
-/// How many lines were added that hold the rule's text; `None` when that is not known.
-async fn count(rule: &Rule, mark: &mut Mark, config: &Config, places: &Places, now: u64) -> Option<u32> {
+/// How many lines were added that hold the rule's text. `None` when there is nothing to tell yet, `Some(None)` when
+/// it could not be counted.
+async fn count(rule: &Rule, mark: &mut Mark, config: &Config, places: &Places, now: u64) -> Option<Option<u32>> {
     let until = Instant::now() + TIME;
     let mut page = Page::counting(&rule.text);
     let all = match mark {
@@ -77,30 +79,36 @@ async fn count(rule: &Rule, mark: &mut Mark, config: &Config, places: &Places, n
                 return None;
             }
             (page.from, page.to) = (*after + 1, to);
-            *after = to;
-            // A cursor back: it ran out of time.
-            journal::search(&mut page, &places.journalctl, None, until).await.ok()?.is_none()
+            // A search that fails is made again for the same time. A cursor back: it ran out of time.
+            journal::search(&mut page, &places.journalctl, None, until).await.ok().map(|cursor| {
+                *after = to;
+                cursor.is_none()
+            })
         }
-        Mark::File(mark) => {
-            let listed = config.files.iter().find(|listed| Some(&listed.name) == rule.file.as_ref())?;
-            added(&mut page, mark, places, &listed.file, until).await?
-        }
+        Mark::File(mark) => match config.files.iter().find(|listed| Some(&listed.name) == rule.file.as_ref()) {
+            Some(listed) => match added(&mut page, mark, places, &listed.file, until).await {
+                Some(None) => return None,
+                read => read.flatten(),
+            },
+            None => None,
+        },
     };
-    (all || page.counted > u32::from(rule.above)).then_some(page.counted)
+    Some(all.filter(|all| *all || page.counted > u32::from(rule.above)).map(|_| page.counted))
 }
 
-/// Counts the whole lines written since `mark`. `false` when only a part of them was looked at.
+/// Counts the whole lines written since `mark`. `false` when only a part of them was looked at, `None` inside
+/// when this was the first look, `None` when the file could not be read.
 /// shortcut: what was added to a file between the last look and its rotation is not counted.
 async fn added(
     page: &mut Page, mark: &mut Option<(u64, u64)>, places: &Places, listed: &file::Listed, until: Instant,
-) -> Option<bool> {
+) -> Option<Option<bool>> {
     let (file, about) = file::open(&places.root, &listed.path)
         .map_err(|error| tracing::warn!("cannot open a listed file: {error}"))
         .ok()?;
     let (inode, len) = (about.ino(), about.len());
     let Some((was, at)) = *mark else {
         *mark = Some((inode, len));
-        return None;
+        return Some(None);
     };
     // Another file, or one cut short, is read from its start.
     let at = if was == inode && at <= len { at } else { 0 };
@@ -121,7 +129,7 @@ async fn added(
     for (number, line) in new[..whole].split_inclusive(|byte| *byte == b'\n').enumerate() {
         if number % 1000 == 999 {
             if Instant::now() >= until {
-                return Some(false);
+                return Some(Some(false));
             }
             yield_now().await;
         }
@@ -130,7 +138,8 @@ async fn added(
             page.add(None, "", &String::from_utf8_lossy(line));
         }
     }
-    Some(start == at)
+    // A line longer than all that is read was passed over unseen.
+    Some(Some(start == at && (whole > 0 || end != len || new.is_empty())))
 }
 
 fn now() -> u64 {

@@ -188,7 +188,8 @@ impl Figures {
 #[derive(Serialize, Deserialize)]
 pub struct Counted {
     pub name: String,
-    pub count: u32,
+    /// `None` when it could not be counted.
+    pub count: Option<u32>,
 }
 
 /// What the Node tells the module.
