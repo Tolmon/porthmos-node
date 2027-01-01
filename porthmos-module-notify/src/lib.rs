@@ -13,7 +13,7 @@ mod channel;
 mod send;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
@@ -121,6 +121,13 @@ impl Outbox {
         true
     }
 
+    /// Whether the last that waits of this check news is `message` itself, sent again.
+    fn holds(&self, message: &Message) -> bool {
+        let waiting = self.waiting();
+        let last = waiting.iter().rev().find(|other| other.kind.starts_with("check.") && other.about == message.about);
+        last.is_some_and(|last| last.kind == message.kind)
+    }
+
     /// The oldest, which stays until `done`: only the channel's own task takes from here.
     async fn first(&self) -> Message {
         loop {
@@ -155,6 +162,8 @@ struct Running {
     channel: Named,
     queue: Arc<Outbox>,
     task: JoinHandle<()>,
+    /// The check news, as kind and about, that it has taken and another channel has not.
+    took: HashSet<(String, String)>,
 }
 
 impl Drop for Running {
@@ -210,17 +219,30 @@ impl Notifier {
         }
     }
 
-    fn queue(&self, message: Message) {
-        let mut taken = self.channels.is_empty();
-        for running in self.channels.values() {
-            if running.queue.add(message.clone()) {
-                taken = true;
-            } else {
+    fn queue(&mut self, message: Message) {
+        let check = message.kind.starts_with("check.");
+        let news = (message.kind.clone(), message.about.clone());
+        let mut all = true;
+        for running in self.channels.values_mut() {
+            if check {
+                // Newer news of the group: what was taken before it may come again.
+                running.took.retain(|(kind, about)| *about != news.1 || *kind == news.0);
+                if running.took.contains(&news) || running.queue.holds(&message) {
+                    continue;
+                }
+            }
+            if !running.queue.add(message.clone()) {
                 tracing::warn!("channel {}: too many waiting, one is dropped", running.channel.name);
+                all = false;
+            } else if check {
+                running.took.insert(news.clone());
             }
         }
-        // Tells the checks module that it need not send this again. With every queue full it will.
-        if taken && message.kind.starts_with("check.") {
+        // Tells the checks module that it need not send this again. Until every channel has it, it will.
+        if all && check {
+            for running in self.channels.values_mut() {
+                running.took.remove(&news);
+            }
             (self.publish)(&format!("{KEPT}{}", message.kind), &message.about);
         }
     }
@@ -244,7 +266,7 @@ impl Notifier {
             sent: Sent::default(),
         };
         let task = tokio::spawn(worker.run(queue.clone(), test.then_some((marker, entry))));
-        Running { channel, queue, task }
+        Running { channel, queue, task, took: HashSet::new() }
     }
 }
 
@@ -602,6 +624,42 @@ mod tests {
         sleep(Duration::from_secs(60)).await;
         assert_eq!(*told.lock().unwrap(), ["notify.failed unset"]);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "still to be tested");
+    }
+
+    /// One full channel leaves the news unacknowledged, and its being sent again adds nothing to the others.
+    #[tokio::test]
+    async fn check_news_is_acknowledged_only_once_every_channel_has_taken_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut notifier, told) = notifier(dir.path());
+        let channel = |name: &str| named(name, "secret://node/notify/unset", &[]);
+        // No worker runs: nothing here waits.
+        notifier.configure(Config { server: "web1".into(), channels: vec![channel("full"), channel("free")] });
+        let full = notifier.channels["full"].queue.clone();
+        let free = notifier.channels["free"].queue.clone();
+        for n in 0..QUEUE {
+            assert!(full.add(Message::new("check.failed", "checks", &n.to_string())));
+        }
+        let waiting = |queue: &Outbox| -> Vec<String> {
+            let waiting = queue.waiting();
+            waiting.iter().filter(|message| message.about == "shop").map(|message| message.kind.clone()).collect()
+        };
+        notifier.event("check.failed", "checks", "shop");
+        notifier.event("check.failed", "checks", "shop");
+        assert!(told.lock().unwrap().is_empty(), "one channel never got it");
+        assert_eq!(waiting(&free), ["check.failed"], "not twice");
+        // Delivered by the one, and sent again by the checks module.
+        free.done();
+        notifier.event("check.failed", "checks", "shop");
+        assert!(waiting(&free).is_empty(), "nor once more after it was delivered");
+        full.done();
+        notifier.event("check.failed", "checks", "shop");
+        assert_eq!(*told.lock().unwrap(), ["notify.kept.check.failed shop"]);
+        assert_eq!(waiting(&full), ["check.failed"]);
+        assert!(waiting(&free).is_empty());
+        // The next news of the group is news to both.
+        full.done();
+        notifier.event("check.recovered", "checks", "shop");
+        assert_eq!(waiting(&free), ["check.recovered"]);
     }
 
     /// The checks module sends its news again until it hears this, so it is said only once the news is on disk.

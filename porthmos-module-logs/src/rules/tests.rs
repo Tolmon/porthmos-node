@@ -30,22 +30,22 @@ async fn a_file_rule_counts_the_lines_added_since_it_last_looked() {
 
     // The line that was half written when we first looked is left out: a piece of it may be a secret.
     append(&path, "om\nboom one\nfine\nboom password=boomboom\nboo");
-    assert_eq!(count(&rule, &mut mark, &config, &places, 0).await, Some(2));
+    assert_eq!(count(&rule, &mut mark, &config, &places, 0).await, Some(Some(2)));
     append(&path, "m two\n");
-    assert_eq!(count(&rule, &mut mark, &config, &places, 0).await, Some(1), "once it is whole");
-    assert_eq!(count(&rule, &mut mark, &config, &places, 0).await, Some(0));
+    assert_eq!(count(&rule, &mut mark, &config, &places, 0).await, Some(Some(1)), "once it is whole");
+    assert_eq!(count(&rule, &mut mark, &config, &places, 0).await, Some(Some(0)));
 
     // What was removed cannot be guessed at.
     let secret = self::rule("hunter2", Some("app"));
     append(&path, "password=hunter2\n");
-    assert_eq!(count(&secret, &mut mark, &config, &places, 0).await, Some(0));
+    assert_eq!(count(&secret, &mut mark, &config, &places, 0).await, Some(Some(0)));
 
     fs::rename(&path, dir.path().join("app.log.1")).unwrap();
     append(&path, "boom in the new one\n");
-    assert_eq!(count(&rule, &mut mark, &config, &places, 0).await, Some(1));
+    assert_eq!(count(&rule, &mut mark, &config, &places, 0).await, Some(Some(1)));
 
     let unlisted = self::rule("boom", Some("other"));
-    assert_eq!(count(&unlisted, &mut mark, &config, &places, 0).await, None);
+    assert_eq!(count(&unlisted, &mut mark, &config, &places, 0).await, Some(None));
 }
 
 #[tokio::test]
@@ -60,9 +60,9 @@ async fn too_much_to_read_is_told_only_when_what_was_read_is_over_the_limit() {
     count(&rule, &mut mark, &config, &places, 0).await;
     let long = "x".repeat(1023) + "\n";
     append(&path, &("boom\n".to_owned() + &long.repeat(MAX_NEW as usize / 1024 + 1)));
-    assert_eq!(count(&rule, &mut mark, &config, &places, 0).await, None, "the match was in the part passed over");
+    assert_eq!(count(&rule, &mut mark, &config, &places, 0).await, Some(None), "the match was in the part passed over");
     append(&path, &(long.repeat(MAX_NEW as usize / 1024 + 1) + "boom\n"));
-    assert_eq!(count(&rule, &mut mark, &config, &places, 0).await, Some(1));
+    assert_eq!(count(&rule, &mut mark, &config, &places, 0).await, Some(Some(1)));
 }
 
 /// `journalctl` is asked for the time since the last look, and only the count comes back.
@@ -79,8 +79,8 @@ async fn a_journal_rule_counts_the_entries_of_the_time_since_it_last_looked() {
     let rule = rule("boom", None);
     let mut mark = Mark::new(&rule, 10_000);
     let config = Config::default();
-    assert_eq!(count(&rule, &mut mark, &config, &places, 25_000).await, Some(1), "after 10 s, up to 24 s");
-    assert_eq!(count(&rule, &mut mark, &config, &places, 31_000).await, Some(1), "the late one, once");
+    assert_eq!(count(&rule, &mut mark, &config, &places, 25_000).await, Some(Some(1)), "after 10 s, up to 24 s");
+    assert_eq!(count(&rule, &mut mark, &config, &places, 31_000).await, Some(Some(1)), "the late one, once");
 }
 
 #[tokio::test]
@@ -100,7 +100,7 @@ async fn each_rule_is_counted_at_its_interval_and_only_name_and_number_are_told(
         let mut names = Vec::new();
         while names.len() < MAX_RULES {
             let told: Count = heard.recv().await.unwrap();
-            if told.count == 1 {
+            if told.count == Some(1) {
                 let told = serde_json::to_string(&told).unwrap();
                 assert!(!told.contains("boom") && !told.contains("secretword"), "{told}");
                 names.push(told);
@@ -115,4 +115,32 @@ async fn each_rule_is_counted_at_its_interval_and_only_name_and_number_are_told(
         () = watch(&places, newest, |count| drop(said.send(count))) => panic!("it stopped"),
         done = tokio::time::timeout(Duration::from_secs(10), test) => done.unwrap(),
     }
+}
+
+/// A source that cannot be read is told as such: silence would leave the check as it last was.
+#[tokio::test]
+async fn a_file_that_cannot_be_opened_is_told_as_not_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let places = Places { root: dir.path().into(), ..Places::default() };
+    let mut config = listed(&dir.path().join("gone.log"));
+    config.rules = vec![rule("boom", Some("app"))];
+    let (_configs, newest) = watch::channel(config);
+    let (said, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    tokio::select! {
+        () = watch(&places, newest, |count| drop(said.send(count))) => panic!("it stopped"),
+        told = tokio::time::timeout(Duration::from_secs(5), heard.recv()) => {
+            let told = serde_json::to_string(&told.expect("told").unwrap()).unwrap();
+            assert_eq!(told, r#"{"name":"errors","count":null}"#);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_journal_that_cannot_be_searched_is_searched_again_for_the_same_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let places = Places { journalctl: dir.path().join("no-journalctl"), root: dir.path().into() };
+    let rule = rule("boom", None);
+    let mut mark = Mark::new(&rule, 10_000);
+    count(&rule, &mut mark, &Config::default(), &places, 25_000).await;
+    assert!(matches!(mark, Mark::Journal(10_000)));
 }

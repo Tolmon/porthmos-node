@@ -104,6 +104,14 @@ impl State {
         }
     }
 
+    /// A try of `name` that found nothing out: it no longer passes, and `MISSES` in a row make it failing.
+    pub fn unread(&mut self, name: &str, now: u64) {
+        self.tried(name, MISSES, MISSES, Err("could not be counted".into()), now);
+        if let Some(one) = self.checks.get_mut(name).filter(|one| one.failing == Some(false)) {
+            (one.failing, one.since) = (None, Some(now));
+        }
+    }
+
     /// What is to be told now, as `(kind, group)`; each only once. A group fails with its first member that is
     /// not silenced, and recovers when all pass. A silenced member causes neither: what still holds when its
     /// silence ends is told then.
