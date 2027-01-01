@@ -48,6 +48,13 @@ jobs:
             fi
           done
 
+  shared-tags:
+    # The Node and the desktop build the same version of every library they share.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/shared-tags-check.sh
+
   package:
     # Does the .deb install, and does the hardened service answer and keep others out?
     runs-on: ubuntu-latest
@@ -204,7 +211,7 @@ jobs:
   ci:
     # The one check to require. A skipped job passes; a failed or cancelled one does not.
     if: always()
-    needs: [test, package, distro-build, distro, msrv, deny]
+    needs: [test, shared-tags, package, distro-build, distro, msrv, deny]
     runs-on: ubuntu-latest
     steps:
       # Only success or skipped pass: a job no runner picked up reports neither failure nor cancelled.
