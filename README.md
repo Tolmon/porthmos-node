@@ -478,7 +478,7 @@ The release job signs with `PORTHMOS_SIGNING_KEY`, a secret of the `release` env
 To release, once CI has passed on `main`:
 
 ```sh
-git fetch origin && git tag -a v0.1.0 origin/main && git push origin v0.1.0
+git fetch origin && git tag -a v0.1.1 origin/main && git push origin v0.1.1
 ```
 
 ## License
