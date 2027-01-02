@@ -12,7 +12,8 @@ permissions:
   contents: read
 
 env:
-  # porthmos-release, from Tolmon/porthmos-update
+  # porthmos-release, at a commit of Tolmon/porthmos-update that this repository's history holds.
+  # Not the tagged source's crates/release: what signs changes only when this does.
   RELEASE_TOOL_REV: 7fb9be577376196dff7de268b2f3207f72e87b4b
 
 # No build cache anywhere here: what gets signed is built from the tagged source alone.
@@ -97,7 +98,7 @@ jobs:
             exit 1
           fi
       - run: rustup default stable
-      - run: cargo install --locked --git https://github.com/Tolmon/porthmos-update --rev "$RELEASE_TOOL_REV" porthmos-release
+      - run: cargo install --locked --git https://github.com/Tolmon/porthmos-node --rev "$RELEASE_TOOL_REV" porthmos-release
       - name: Archives and manifest
         env:
           VERSION: ${{ steps.plan.outputs.version }}
@@ -162,7 +163,7 @@ jobs:
         with:
           name: release-files
       - run: rustup default stable
-      - run: cargo install --locked --git https://github.com/Tolmon/porthmos-update --rev "$RELEASE_TOOL_REV" porthmos-release
+      - run: cargo install --locked --git https://github.com/Tolmon/porthmos-node --rev "$RELEASE_TOOL_REV" porthmos-release
       - name: Sign
         env:
           PORTHMOS_SIGNING_KEY: ${{ secrets.PORTHMOS_SIGNING_KEY }}

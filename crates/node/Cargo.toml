@@ -1,0 +1,87 @@
+[package]
+name = "porthmos-node"
+description = "The server the Porthmos desktop app talks to"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+porthmos-api.workspace = true
+porthmos-audit.workspace = true
+async-trait.workspace = true
+porthmos-blueprint.workspace = true
+porthmos-exec.workspace = true
+chrono.workspace = true
+porthmos-manifest.workspace = true
+porthmos-module-checks = { path = "../../modules/checks" }
+porthmos-module-discovery = { path = "../../modules/discovery" }
+porthmos-module-logs = { path = "../../modules/logs" }
+porthmos-module-metrics = { path = "../../modules/metrics" }
+porthmos-module-proxy = { path = "../../modules/proxy" }
+porthmos-module-notify = { path = "../../modules/notify" }
+porthmos-module-repo = { path = "../../modules/repo" }
+porthmos-module-scrape = { path = "../../modules/scrape" }
+porthmos-monitor.workspace = true
+porthmos-net = { path = "../net" }
+porthmos-error = { workspace = true, features = ["audit"] }
+porthmos-log.workspace = true
+porthmos-ops.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+nix.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+chacha20poly1305.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+serde_json.workspace = true
+landlock.workspace = true
+seccompiler.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = "3"
+
+[package.metadata.deb]
+maintainer = "Giannis Smyrnis <Tolmon@users.noreply.github.com>"
+copyright = "2026 Smyrnis Giannis"
+license-file = ["../../LICENSE", "0"]
+section = "admin"
+depends = "$auto, ca-certificates, git, openssh-client, systemd, default-dbus-system-bus | dbus-system-bus, nftables"
+# For builds only, and not recommended: apt would install a Docker daemon on every server.
+suggests = "docker.io, docker-buildx, docker-cli, rootlesskit, slirp4netns, uidmap"
+maintainer-scripts = "debian/"
+systemd-units = [
+    { enable = true },
+    { unit-name = "porthmos-module-discovery", enable = true },
+    { unit-name = "porthmos-module-metrics", enable = true },
+    { unit-name = "porthmos-module-proxy", enable = true },
+    { unit-name = "porthmos-module-scrape", enable = true },
+    { unit-name = "porthmos-module-notify", enable = true },
+    { unit-name = "porthmos-module-checks", enable = true },
+    { unit-name = "porthmos-module-repo", enable = true },
+    { unit-name = "porthmos-module-logs", enable = true },
+    # Socket-activated: it serves on the socket systemd holds.
+    { unit-name = "porthmos-helper", enable = true },
+    { unit-name = "porthmos-deploy", enable = true },
+    { unit-name = "porthmos-blueprints", enable = true },
+    # Socket-activated: one start for each build.
+    { unit-name = "porthmos-build", enable = true },
+]
+assets = [
+    ["target/release/porthmos-node", "usr/bin/", "755"],
+    ["target/release/porthmos-module-discovery", "usr/bin/", "755"],
+    ["target/release/porthmos-module-metrics", "usr/bin/", "755"],
+    ["target/release/porthmos-module-proxy", "usr/bin/", "755"],
+    ["target/release/porthmos-module-scrape", "usr/bin/", "755"],
+    ["target/release/porthmos-module-notify", "usr/bin/", "755"],
+    ["target/release/porthmos-module-checks", "usr/bin/", "755"],
+    ["target/release/porthmos-module-repo", "usr/bin/", "755"],
+    ["target/release/porthmos-module-logs", "usr/bin/", "755"],
+    ["debian/porthmos-build.nft", "usr/lib/porthmos-node/", "644"],
+]

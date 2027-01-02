@@ -1,0 +1,20 @@
+[package]
+name = "porthmos-manifest"
+description = "The manifest repository: what should exist, with secrets as references only"
+version = "0.20.0"
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+readme = "README.md"
+keywords = ["manifest", "deployment", "configuration", "secrets"]
+categories = ["config"]
+
+[dependencies]
+porthmos-error.workspace = true
+porthmos-ops.workspace = true
+porthmos-redact.workspace = true
+serde.workspace = true
+tempfile.workspace = true
+toml_edit = { version = "0.25", features = ["serde"] }

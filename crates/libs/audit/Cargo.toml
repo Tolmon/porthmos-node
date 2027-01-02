@@ -1,0 +1,21 @@
+[package]
+name = "porthmos-audit"
+description = "Hash-chained local audit log"
+version = "0.20.0"
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords = ["audit-log", "hash-chain", "tamper-evident", "logging", "jsonl"]
+categories = ["filesystem", "cryptography"]
+
+[dependencies]
+chrono.workspace = true
+hmac = "0.12"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile.workspace = true

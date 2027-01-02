@@ -1,0 +1,4 @@
+# Line feeds where bytes matter, also in a checkout on Windows.
+* text=auto
+crates/blueprint/blueprints/*.toml text eol=lf
+crates/monitor/tests/fixtures/*.txt text eol=lf
