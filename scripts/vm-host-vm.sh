@@ -63,6 +63,6 @@ done
 # 2 is "finished, with warnings"
 guest 'cloud-init status --wait' || [ $? = 2 ]
 
-scp "${options[@]}" -P "$port" "$here/../porthmos-blueprint/blueprints/vm-host.toml" "$here/vm-host-check.sh" \
+scp "${options[@]}" -P "$port" "$here/../crates/blueprint/blueprints/vm-host.toml" "$here/vm-host-check.sh" \
     check@127.0.0.1:
 guest 'sudo ./vm-host-check.sh'

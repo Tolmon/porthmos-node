@@ -38,7 +38,7 @@ assert_eq!(redactor.text("see TCK-1234").text, "see [REDACTED:ticket]");
 assert!(PathRules::default().withheld("/home/me/.ssh/id_work"));
 ```
 
-A filter from standard input to standard output is in [`examples/redact.rs`](https://github.com/Tolmon/porthmos-common/blob/main/porthmos-redact/examples/redact.rs).
+A filter from standard input to standard output is in [`examples/redact.rs`](https://github.com/Tolmon/porthmos-node/blob/main/crates/libs/redact/examples/redact.rs).
 
 ## License
 

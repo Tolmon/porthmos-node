@@ -16,7 +16,8 @@ ignore = [
 ]
 
 [licenses]
-# Our own crates are PolyForm Noncommercial and never published; the list below is for dependencies.
+# The Node's own crates are PolyForm Noncommercial and never published; the list below is for dependencies
+# and for our MIT OR Apache-2.0 crates.
 private = { ignore = true }
 allow = [
     "MIT",
@@ -39,7 +40,3 @@ multiple-versions = "warn"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = [
-    "https://github.com/Tolmon/porthmos-common",
-    "https://github.com/Tolmon/porthmos-monitor",
-]

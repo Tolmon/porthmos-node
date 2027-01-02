@@ -26,8 +26,20 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --workspace --all-features
+      - run: cargo clippy --locked -p porthmos-update --no-default-features -- -D warnings
+      - name: Certificates against a real sshd
+        run: cargo test --locked -p porthmos-ca --test sshd -- --ignored
+      - name: The publishable crates still package, and the docs build
+        run: |
+          cargo package --locked -p porthmos-audit -p porthmos-error -p porthmos-exec -p porthmos-redact \
+            -p porthmos-shell-risk -p porthmos-update
+          cargo doc --locked --workspace --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Crate layers
+        run: python3 scripts/layers.py
       - name: Dependency boundaries
         run: |
           # the Node depends on no desktop crate and no UI toolkit
@@ -48,11 +60,33 @@ jobs:
             fi
           done
 
+  os:
+    # The shared crates the desktop builds for other systems.
+    # macOS runners are scarce, so it runs after the merge and on demand, not on pull requests.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["windows-latest"]' || '["windows-latest","macos-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --locked -p porthmos-monitor -p porthmos-update -p porthmos-release --all-targets --all-features -- -D warnings
+      - run: cargo test --locked -p porthmos-monitor -p porthmos-update -p porthmos-release --all-features --no-fail-fast
+
   shared-tags:
-    # The Node and the desktop build the same version of every library they share.
+    # The desktop still builds the shared crates from their old repositories: nothing released there is
+    # missing here, and the wire fixtures it builds with have not changed.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - run: scripts/shared-tags-check.sh
 
   package:
@@ -197,7 +231,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo check --locked --workspace --all-targets
+      - run: cargo check --locked --workspace --all-targets --all-features
 
   deny:
     # Known vulnerabilities, licences and crate sources (deny.toml).
@@ -211,7 +245,7 @@ jobs:
   ci:
     # The one check to require. A skipped job passes; a failed or cancelled one does not.
     if: always()
-    needs: [test, shared-tags, package, distro-build, distro, msrv, deny]
+    needs: [test, os, shared-tags, package, distro-build, distro, msrv, deny]
     runs-on: ubuntu-latest
     steps:
       # Only success or skipped pass: a job no runner picked up reports neither failure nor cancelled.

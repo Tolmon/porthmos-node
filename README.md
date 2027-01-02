@@ -6,7 +6,7 @@ The server the [Porthmos](https://github.com/Tolmon/porthmos) desktop app talks 
 
 `porthmos-node <socket path> <database path>` listens on a local Unix socket. It opens no network port.
 
-- One JSON message per line, from [`porthmos-api`](https://github.com/Tolmon/porthmos-common/tree/main/porthmos-api). The client sends Hello, the Node answers with its own, and closes if they share no version.
+- One JSON message per line, from [`porthmos-api`](https://github.com/Tolmon/porthmos-node/tree/main/crates/api). The client sends Hello, the Node answers with its own, and closes if they share no version.
 - Who is asking comes from the socket's peer credentials. A later `asking` message must name that same user, with no roles, device or `on_behalf_of`; it gets no reply.
 - A `request` (owner only) must pass the same check, carry an `operation_id` not used before and `epoch` 0. The ids are kept in the database, so a restart does not forget them; only the newest 100000 are kept. No operation exists yet: an accepted request does nothing but be audited (it counts against the user's writes) and gets no reply: a peer that sends nothing after it is closed without a `refused`. `revision` is not checked.
 - A refused claim, request, role or unknown peer (but not a successful read) is written to `audit.jsonl` beside the database: a hash-chained log that rotates at 10 MiB and keeps five old files. So that nobody can rotate older entries away, at most 10 refusals per user are written in an hour; the rest are counted, and the count is written as `node.refusals_suppressed` when the hour ends (it is lost if the Node stops first). A module's handler (no module exists yet) also checks the caller's roles and the input, limits time and concurrency, answers `node.unavailable` while a module keeps failing, and audits each call before and after.
@@ -37,7 +37,7 @@ The running Node runs queued tasks one at a time, whether or not a client is con
 
 ## Discovery
 
-`porthmos-module-discovery` reads the server every 5 seconds with the same scripts and parser the desktop uses over SSH ([`porthmos-monitor`](https://github.com/Tolmon/porthmos-monitor)). A client reads the newest report with `discovery` (the capability `discovery` in `hello`): OS, kernel, uptime, CPU, load, memory, disks, network interfaces, listening sockets, and, as the [privileged helper](#privileged-helper) lists them, interface addresses, systemd's services (merged by the desktop's parser) and Docker's containers. Every account with a role can read it. The process list is [read apart](#processes).
+`porthmos-module-discovery` reads the server every 5 seconds with the same scripts and parser the desktop uses over SSH ([`porthmos-monitor`](https://github.com/Tolmon/porthmos-node/tree/main/crates/monitor)). A client reads the newest report with `discovery` (the capability `discovery` in `hello`): OS, kernel, uptime, CPU, load, memory, disks, network interfaces, listening sockets, and, as the [privileged helper](#privileged-helper) lists them, interface addresses, systemd's services (merged by the desktop's parser) and Docker's containers. Every account with a role can read it. The process list is [read apart](#processes).
 
 It does not report **which process owns a socket**, which would need more than these requests. Established connections are left out too. A report holds at most 64 disks, 64 interfaces (64 addresses each), 256 listening sockets, 256 containers and 2000 services, and must fit in one message of 64 KiB: if it does not, services that are not running (`inactive`) go first, then half of the sockets, containers or services at a time, and `truncated` is set. What the helper cannot list is named in `problems` (`containers`, `services` or `addresses`) and asked for again a minute later. If the module loses the helper it ends, and systemd starts it again.
 
@@ -69,7 +69,7 @@ After a change: `sudo systemctl restart porthmos-module-scrape`. A line it does 
 
 ## Routes
 
-`porthmos-module-proxy` serves the routes of the [desired state](#control-plane) with the Caddy of porthmos-common's `caddy` blueprint (version 2 or later; without it the module does nothing). Every desired body with a `routes` object counts, written as in the manifest:
+`porthmos-module-proxy` serves the routes of the [desired state](#control-plane) with the Caddy of the built-in `caddy` blueprint (version 2 or later; without it the module does nothing). Every desired body with a `routes` object counts, written as in the manifest:
 
 ```sh
 echo '{"routes":{"shop.example.com":{"app":"web","port":8080}}}' |
@@ -137,7 +137,7 @@ sudo -u porthmos porthmos-node control $db remove check database
 
 ## Manifest repository
 
-`porthmos-module-repo` reads a project's [manifest repository](https://github.com/Tolmon/porthmos-common/tree/main/porthmos-manifest) over SSH with the server's own `git` and `ssh`, with a deploy key kept in the secret store, and keeps the last checkout that validated. Its routes can be [applied](#reconcile). On the server:
+`porthmos-module-repo` reads a project's [manifest repository](https://github.com/Tolmon/porthmos-node/tree/main/crates/manifest) over SSH with the server's own `git` and `ssh`, with a deploy key kept in the secret store, and keeps the last checkout that validated. Its routes can be [applied](#reconcile). On the server:
 
 ```sh
 db=/var/lib/porthmos-node/node.db
@@ -188,7 +188,7 @@ Codes: `approval.missing` (no record), `approval.not_approved` (not what the rec
 
 ## Blueprints
 
-A manifest may name the [blueprints](https://github.com/Tolmon/porthmos-common/tree/main/porthmos-blueprint) that come built into the Node, by name and version:
+A manifest may name the [blueprints](https://github.com/Tolmon/porthmos-node/tree/main/crates/blueprint) that come built into the Node, by name and version:
 
 ```toml
 [blueprints.web]
@@ -198,7 +198,7 @@ version = 2
 ```
 
 - **Which:** `docker-host`, `caddy`, `k3s-server`, `k3s-agent`, `argocd`, `vm-host` and `ssh-ca`, run in this order. Not `node` or `node-remove`, which replace the Node. **A blueprint file of the repository is never run** (`blueprint.own_refused`): it would be any command as root. Another name or version is refused too (`blueprint.unknown`, `blueprint.version`).
-- **Plan:** under `blueprints`, each that will run with its version and the title of every step; the commands are those in porthmos-common. It runs once: again only when its name or version changes, after it failed, or for another environment. One that leaves the manifest is left as it is.
+- **Plan:** under `blueprints`, each that will run with its version and the title of every step; the commands are those in `crates/blueprint/blueprints`. It runs once: again only when its name or version changes, after it failed, or for another environment. One that leaves the manifest is left as it is.
 - **Failure:** the first step that fails stops the approval. The later blueprints, the apps and the routes of that plan are left alone (`reconcile.not_run`), **nothing is reverted**, and `status` names the failed step and those that changed something (`changed`). It is offered again under `blueprints`; only a new approval runs it. A step's error output is not kept: apply the blueprint from the desktop to see it.
 - **Time:** 15 minutes a command and 30 a blueprint, then its processes are stopped (`blueprint.timeout`). A package installation cut off this way may need `dpkg --configure -a`.
 - **Limits of some:** `docker-host` is written for a login over SSH: its firewall steps need one open, and `ssh-keys-only` refuses when run here. `k3s-agent` and `ssh-ca` need their files in place on the server first.
@@ -301,7 +301,7 @@ scripts/logs-search.py --source journal --source file:nginx --source container:w
 
 - **Who:** the **operator** role (capability `logs` in `hello`). Lines hold more than the rest of the socket shows: every user's messages, and whatever a program was careless enough to write. Each request is audited with who, the source and the times, never the text searched for or a line. One search at a time, 300 pages an hour for one user.
 - **Question:** one source, a time range, a plain text (case and all, at most 256 bytes; empty for all) and a cursor. The answer is newest first, at most 500 lines and one message of 64 KiB, with a `next` when there may be more. It works for at most 5 seconds, so a page can be empty and still have a `next`.
-- **Secrets:** [`porthmos-redact`](https://github.com/Tolmon/porthmos-common/tree/main/porthmos-redact) removes what its patterns see, and a line that is only a long run of base64 (a private key's) is removed too. The text is looked for in what is left, so a search cannot be used to guess at a secret. **It will not catch every secret.**
+- **Secrets:** [`porthmos-redact`](https://github.com/Tolmon/porthmos-node/tree/main/crates/libs/redact) removes what its patterns see, and a line that is only a long run of base64 (a private key's) is removed too. The text is looked for in what is left, so a search cannot be used to guess at a secret. **It will not catch every secret.**
 - **Lines are hostile:** escape sequences and control characters are removed, and a line is cut at 2 KiB (of which the first 8 KiB are looked at).
 - **Journal:** all of it, read by `journalctl` as a member of `systemd-journal`.
 - **Files:** under `/var/log` only, readable by the group `adm` (or anyone), at most 32. Links are followed only within `/var/log`. Only the file itself, not what was rotated away. A line has a time only if it starts with one written as RFC 3339; others are not filtered by time.
@@ -338,7 +338,7 @@ A client reads events with `events` (the capability `events` in `hello`), and ge
 
 A module is a crate named `porthmos-module-*`. CI fails if one depends on another.
 
-To add one: its crate, a `src/bin/porthmos-module-<name>.rs` in `porthmos-node` that passes its work to `module::run` (with its `Access`), its name in `MODULES`, its `.service` and `.socket` in `porthmos-node/debian/` (a test keeps them equal to what `units` writes; `WRITE_UNITS=1 cargo test --test units` rewrites them), its user in `porthmos-node.sysusers`, and both its binary and `unit-name` in the package's metadata. A module hands the Node its current state with `bus::report`; the Node keeps the latest until the module goes.
+To add one: its crate in `modules/<name>`, its line in `scripts/layers.py`, a `src/bin/porthmos-module-<name>.rs` in `porthmos-node` that passes its work to `module::run` (with its `Access`), its name in `MODULES`, its `.service` and `.socket` in `crates/node/debian/` (a test keeps them equal to what `units` writes; `WRITE_UNITS=1 cargo test --test units` rewrites them), its user in `porthmos-node.sysusers`, and both its binary and `unit-name` in the package's metadata. A module hands the Node its current state with `bus::report`; the Node keeps the latest until the module goes.
 
 ## Privileged helper
 
@@ -449,7 +449,7 @@ Pushing a tag `v<version>` on `main`, matching the version in `Cargo.toml`, publ
 
 - `porthmos-node_amd64.deb`, `porthmos-node_arm64.deb`: the whole Node, with its modules and units. Install the Node with these.
 - `porthmos-node-*.tar.gz`: the `porthmos-node` binary and the license only, in the form the updater takes.
-- `latest.json` (lists the archives) and `SHA256SUMS` (archives and packages), each with a `.sig` from [`porthmos-release`](https://github.com/Tolmon/porthmos-update).
+- `latest.json` (lists the archives) and `SHA256SUMS` (archives and packages), each with a `.sig` from [`porthmos-release`](crates/release).
 
 To check a download, in the folder holding it:
 
@@ -481,6 +481,14 @@ To release, once CI has passed on `main`:
 git fetch origin && git tag -a v0.1.0 origin/main && git push origin v0.1.0
 ```
 
+## Layout
+
+- `crates/`: the Node (`node`), what only it and the desktop app use, and the updater and release tool.
+- `crates/libs/`: general libraries (`audit`, `error`, `exec`, `redact`, `shell-risk`). They depend only on each other.
+- `modules/`: the Node's modules, one crate each.
+
+`scripts/layers.py` holds which crate may depend on which.
+
 ## License
 
-[PolyForm Noncommercial 1.0.0](LICENSE).
+[PolyForm Noncommercial 1.0.0](LICENSE), except the crates whose `Cargo.toml` says `MIT OR Apache-2.0`: those are licensed under either, at your option, with the licence texts in their folders (`crates/ca` has no copy of its own).

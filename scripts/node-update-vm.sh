@@ -55,6 +55,6 @@ done
 # 2 is "finished, with warnings"
 guest 'cloud-init status --wait' || [ $? = 2 ]
 
-scp "${options[@]}" -P "$port" "$tmp/node.deb" "$here/../porthmos-blueprint/blueprints/node.toml" \
+scp "${options[@]}" -P "$port" "$tmp/node.deb" "$here/../crates/blueprint/blueprints/node.toml" \
     "$here/node-update-check.sh" check@127.0.0.1:
 guest 'sudo ./node-update-check.sh'

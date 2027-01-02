@@ -16,17 +16,17 @@ porthmos-blueprint.workspace = true
 porthmos-exec.workspace = true
 chrono.workspace = true
 porthmos-manifest.workspace = true
-porthmos-module-checks = { path = "../porthmos-module-checks" }
-porthmos-module-discovery = { path = "../porthmos-module-discovery" }
-porthmos-module-logs = { path = "../porthmos-module-logs" }
-porthmos-module-metrics = { path = "../porthmos-module-metrics" }
-porthmos-module-proxy = { path = "../porthmos-module-proxy" }
-porthmos-module-notify = { path = "../porthmos-module-notify" }
-porthmos-module-repo = { path = "../porthmos-module-repo" }
-porthmos-module-scrape = { path = "../porthmos-module-scrape" }
+porthmos-module-checks = { path = "../../modules/checks" }
+porthmos-module-discovery = { path = "../../modules/discovery" }
+porthmos-module-logs = { path = "../../modules/logs" }
+porthmos-module-metrics = { path = "../../modules/metrics" }
+porthmos-module-proxy = { path = "../../modules/proxy" }
+porthmos-module-notify = { path = "../../modules/notify" }
+porthmos-module-repo = { path = "../../modules/repo" }
+porthmos-module-scrape = { path = "../../modules/scrape" }
 porthmos-monitor.workspace = true
-porthmos-net = { path = "../porthmos-net" }
-porthmos-error.workspace = true
+porthmos-net = { path = "../net" }
+porthmos-error = { workspace = true, features = ["audit"] }
 porthmos-log.workspace = true
 porthmos-ops.workspace = true
 rusqlite.workspace = true
@@ -50,7 +50,7 @@ tempfile = "3"
 [package.metadata.deb]
 maintainer = "Giannis Smyrnis <Tolmon@users.noreply.github.com>"
 copyright = "2026 Smyrnis Giannis"
-license-file = ["../LICENSE", "0"]
+license-file = ["../../LICENSE", "0"]
 section = "admin"
 depends = "$auto, ca-certificates, git, openssh-client, systemd, default-dbus-system-bus | dbus-system-bus, nftables"
 # For builds only, and not recommended: apt would install a Docker daemon on every server.

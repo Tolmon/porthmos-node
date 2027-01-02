@@ -8,20 +8,41 @@ import subprocess
 import sys
 
 # Every workspace crate, and the Porthmos crates it may depend on directly.
+# The general libraries (crates/libs) may depend only on each other.
 ALLOWED = {
-    "porthmos-api": ["porthmos-error", "porthmos-ops"],
     "porthmos-audit": [],
+    "porthmos-error": ["porthmos-audit", "porthmos-redact"],
+    "porthmos-exec": ["porthmos-error"],
+    "porthmos-redact": [],
+    "porthmos-shell-risk": [],
+    # product crates
+    "porthmos-api": ["porthmos-error", "porthmos-ops"],
     "porthmos-blueprint": [
         "porthmos-error", "porthmos-exec", "porthmos-manifest", "porthmos-redact", "porthmos-shell-risk",
     ],
     "porthmos-ca": [],
-    "porthmos-error": ["porthmos-audit", "porthmos-redact"],
-    "porthmos-exec": ["porthmos-error"],
     "porthmos-log": [],
     "porthmos-manifest": ["porthmos-error", "porthmos-ops", "porthmos-redact"],
+    "porthmos-monitor": ["porthmos-error"],
     "porthmos-ops": ["porthmos-error", "porthmos-shell-risk"],
-    "porthmos-redact": [],
-    "porthmos-shell-risk": [],
+    "porthmos-release": ["porthmos-update"],
+    "porthmos-update": [],
+    # the Node
+    "porthmos-net": [],
+    "porthmos-module-checks": ["porthmos-api", "porthmos-net"],
+    "porthmos-module-discovery": ["porthmos-api", "porthmos-monitor", "porthmos-redact"],
+    "porthmos-module-logs": ["porthmos-api", "porthmos-redact"],
+    "porthmos-module-metrics": ["porthmos-api"],
+    "porthmos-module-notify": ["porthmos-net"],
+    "porthmos-module-proxy": ["porthmos-error", "porthmos-manifest"],
+    "porthmos-module-repo": ["porthmos-manifest"],
+    "porthmos-module-scrape": ["porthmos-api"],
+    "porthmos-node": [
+        "porthmos-api", "porthmos-audit", "porthmos-blueprint", "porthmos-error", "porthmos-exec", "porthmos-log",
+        "porthmos-manifest", "porthmos-module-checks", "porthmos-module-discovery", "porthmos-module-logs",
+        "porthmos-module-metrics", "porthmos-module-notify", "porthmos-module-proxy", "porthmos-module-repo",
+        "porthmos-module-scrape", "porthmos-monitor", "porthmos-net", "porthmos-ops",
+    ],
 }
 # A published library depending on a `publish = false` crate. Only what already existed; add no more.
 EXCEPTIONS = set()

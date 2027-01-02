@@ -27,7 +27,7 @@ config.guarded_units.push("wg-quick@wg0".into());
 assert_eq!(config.caution("systemctl stop wg-quick@wg0"), Some(Caution::Lockout));
 ```
 
-An approval gate built from all of these is in [`examples/gate.rs`](https://github.com/Tolmon/porthmos-common/blob/main/porthmos-shell-risk/examples/gate.rs).
+An approval gate built from all of these is in [`examples/gate.rs`](https://github.com/Tolmon/porthmos-node/blob/main/crates/libs/shell-risk/examples/gate.rs).
 
 ## License
 

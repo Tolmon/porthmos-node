@@ -1,6 +1,20 @@
 [workspace]
 resolver = "3"
-members = ["porthmos-*"]
+members = [
+    "crates/api",
+    "crates/blueprint",
+    "crates/ca",
+    "crates/log",
+    "crates/manifest",
+    "crates/monitor",
+    "crates/net",
+    "crates/node",
+    "crates/ops",
+    "crates/release",
+    "crates/update",
+    "crates/libs/*",
+    "modules/*",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,28 +25,38 @@ publish = false
 repository = "https://github.com/Tolmon/porthmos-node"
 
 [workspace.dependencies]
-porthmos-api = { git = "https://github.com/Tolmon/porthmos-common", tag = "v0.20.0" }
-porthmos-blueprint = { git = "https://github.com/Tolmon/porthmos-common", tag = "v0.20.0" }
-porthmos-exec = { git = "https://github.com/Tolmon/porthmos-common", tag = "v0.20.0" }
-porthmos-manifest = { git = "https://github.com/Tolmon/porthmos-common", tag = "v0.20.0" }
-porthmos-error = { git = "https://github.com/Tolmon/porthmos-common", tag = "v0.20.0", features = ["audit"] }
-porthmos-audit = { git = "https://github.com/Tolmon/porthmos-common", tag = "v0.20.0" }
-porthmos-ops = { git = "https://github.com/Tolmon/porthmos-common", tag = "v0.20.0" }
-porthmos-log = { git = "https://github.com/Tolmon/porthmos-common", tag = "v0.20.0" }
-porthmos-redact = { git = "https://github.com/Tolmon/porthmos-common", tag = "v0.20.0" }
-porthmos-monitor = { git = "https://github.com/Tolmon/porthmos-monitor", tag = "v0.14.0" }
+porthmos-api = { path = "crates/api" }
+porthmos-audit = { path = "crates/libs/audit", version = "0.20.0" }
+porthmos-blueprint = { path = "crates/blueprint" }
+porthmos-error = { path = "crates/libs/error", version = "0.20.0" }
+porthmos-exec = { path = "crates/libs/exec", version = "0.20.0" }
+porthmos-log = { path = "crates/log" }
+porthmos-manifest = { path = "crates/manifest", version = "0.20.0" }
+porthmos-monitor = { path = "crates/monitor" }
+porthmos-ops = { path = "crates/ops", version = "0.20.0" }
+porthmos-redact = { path = "crates/libs/redact", version = "0.20.0" }
+porthmos-shell-risk = { path = "crates/libs/shell-risk", version = "0.20.0" }
+porthmos-update = { path = "crates/update" }
 async-trait = "0.1"
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 getrandom = "0.4"
 hmac = { version = "0.13", features = ["zeroize"] }
 sha2 = "0.11"
 zeroize = "1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
 landlock = "0.4.8"
 seccompiler = "0.5.0"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 nix = { version = "0.31", default-features = false, features = ["fs", "signal", "user"] }
-tracing = "0.1"
-tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+anyhow = "1.0.104"
+base64 = "0.22"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+regex = "1"
+tempfile = "3.27.0"
+toml = "1.1.6"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }

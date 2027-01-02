@@ -34,7 +34,7 @@ drift = "correct"         # "report" (default) or "correct"
 ```
 
 `Manifest::decide` applies an environment's `apply` to an operation through
-[porthmos-ops](../porthmos-ops): `ask` needs consent; `auto` adds no restriction of its own, so what the
+[porthmos-ops](../ops): `ask` needs consent; `auto` adds no restriction of its own, so what the
 subject's grants allow still holds. Production always needs consent. `drift` is read but nothing acts on it yet.
 
 ## `env/<name>.toml`
@@ -83,7 +83,7 @@ These are refused as plaintext secrets:
 - anything in `files` that is not a reference;
 - a variable whose name contains `PASSWORD`, `PASSWD`, `PWD`, `SECRET`, `TOKEN`, `KEY` or `CREDENTIAL`, or has
   the word `PASS`, unless it is a reference or written `{ plain = "..." }`;
-- anything [porthmos-redact](../porthmos-redact) recognises as a credential, and URLs with a password, in any
+- anything [porthmos-redact](../libs/redact) recognises as a credential, and URLs with a password, in any
   value, key or whole-line comment. `{ plain = }` does not excuse these;
 - in blueprint files, also any string under a secret-looking key that is not a reference.
 

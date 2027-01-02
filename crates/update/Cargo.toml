@@ -1,9 +1,9 @@
 [package]
 name = "porthmos-update"
 description = "Self-update from a signed release manifest: check, download, verify, stage and swap the program, keeping the old copy"
-version.workspace = true
+version = "0.3.2"
 edition.workspace = true
-license.workspace = true
+license = "MIT OR Apache-2.0"
 repository.workspace = true
 rust-version.workspace = true
 readme = "README.md"
@@ -33,7 +33,7 @@ ed25519-dalek = "3.0.0"
 getrandom = "0.3"
 sha2 = "0.10"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"], optional = true }
-tokio = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-util", "time", "sync"], optional = true }
 toml.workspace = true
 tar = "0.4"
 flate2 = "1"
@@ -46,4 +46,4 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "macros", "fs", "io-util", "time", "sync"] }

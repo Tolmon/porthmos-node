@@ -32,7 +32,7 @@ let checkpoint = Checkpoint::sign(&record, b"a secret key");
 assert!(checkpoint.verify(&path, b"a secret key")?);
 ```
 
-A runnable version is in [`examples/audit.rs`](https://github.com/Tolmon/porthmos-common/blob/main/porthmos-audit/examples/audit.rs).
+A runnable version is in [`examples/audit.rs`](https://github.com/Tolmon/porthmos-node/blob/main/crates/libs/audit/examples/audit.rs).
 
 ## License
 
