@@ -79,15 +79,18 @@ jobs:
       - run: cargo clippy --locked -p porthmos-monitor -p porthmos-update -p porthmos-release --all-targets --all-features -- -D warnings
       - run: cargo test --locked -p porthmos-monitor -p porthmos-update -p porthmos-release --all-features --no-fail-fast
 
-  shared-tags:
-    # The desktop still builds the shared crates from their old repositories: nothing released there is
-    # missing here, and the wire fixtures it builds with have not changed.
+  fixtures:
+    # A wire fixture that a tag holds is not changed or removed: add a new API version (crates/api/README.md).
+    # shared-* tags are what the desktop builds, v* tags are Node releases.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - run: scripts/shared-tags-check.sh
+      - run: |
+          for tag in $(git tag --list 'shared-*' 'v*'); do
+            git diff --exit-code --no-renames --diff-filter=MD "$tag" HEAD -- crates/api/fixtures
+          done
 
   package:
     # Does the .deb install, and does the hardened service answer and keep others out?
@@ -245,7 +248,7 @@ jobs:
   ci:
     # The one check to require. A skipped job passes; a failed or cancelled one does not.
     if: always()
-    needs: [test, os, shared-tags, package, distro-build, distro, msrv, deny]
+    needs: [test, os, fixtures, package, distro-build, distro, msrv, deny]
     runs-on: ubuntu-latest
     steps:
       # Only success or skipped pass: a job no runner picked up reports neither failure nor cancelled.
