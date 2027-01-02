@@ -1,5 +1,6 @@
-# Firewall (ufw), Docker, automatic security updates, an optional reboot time and key-only SSH for a fresh Debian 13 or Ubuntu 26.04 server, reached over SSH as root
-# or as a user with passwordless sudo. SSH comes last: it refuses unless this login used a key.
+# Firewall (ufw), Docker, automatic security updates, an optional reboot time and key-only SSH for a fresh Debian 13 or Ubuntu 26.04 server, run on it as root, or reached over SSH as root
+# or as a user with passwordless sudo. SSH comes last: it refuses unless this login used a key, and changes nothing where
+# password login is already off.
 format = 1
 name = "docker-host"
 version = 3
@@ -18,18 +19,24 @@ ufw status | grep -qx "Status: inactive" && apt-get remove -y ufw'''
 
 [[steps]]
 id = "firewall-allow-ssh"
-title = "Allow the SSH port in use (and sshd's configured ports) through the firewall"
+title = "Allow the ports sshd listens on (and its configured ports) through the firewall"
 root = true
 check = '''
-live=$(ss -Htnp state established | awk '/"sshd/ {print $3}' | sed 's/.*://' | sort -u |
-  while read -r p; do if [ -n "$(ss -Htln "sport = :$p")" ]; then echo "$p"; fi; done)
+live=$({ ss -Htlnp | awk '/"sshd",/ {print $4}'
+  if systemctl is-active -q ssh.socket; then systemctl show -p Listen --value ssh.socket | awk '$NF == "(Stream)" {print $1}'; fi
+  ss -Htnp state established | awk '/"sshd/ {print $3}' |
+    while read -r a; do if [ -n "$(ss -Htln "sport = :${a##*:}")" ]; then echo "$a"; fi; done
+  } | sed 's/.*://' | grep -x '[0-9]*' | sort -u)
 [ -n "$live" ] || exit 1
 rules=$(ufw show added) || exit 1
 for p in $(printf '%s\n' $live $(/usr/sbin/sshd -T | awk '$1 == "port" {print $2}') | sort -un); do echo "$rules" | grep -qxE "ufw (allow|limit) $p/tcp" || exit 1; done'''
 action = '''
-live=$(ss -Htnp state established | awk '/"sshd/ {print $3}' | sed 's/.*://' | sort -u |
-  while read -r p; do if [ -n "$(ss -Htln "sport = :$p")" ]; then echo "$p"; fi; done)
-if [ -z "$live" ]; then echo "Refusing: cannot find the port of this SSH connection." >&2; exit 1; fi
+live=$({ ss -Htlnp | awk '/"sshd",/ {print $4}'
+  if systemctl is-active -q ssh.socket; then systemctl show -p Listen --value ssh.socket | awk '$NF == "(Stream)" {print $1}'; fi
+  ss -Htnp state established | awk '/"sshd/ {print $3}' |
+    while read -r a; do if [ -n "$(ss -Htln "sport = :${a##*:}")" ]; then echo "$a"; fi; done
+  } | sed 's/.*://' | grep -x '[0-9]*' | sort -u)
+if [ -z "$live" ]; then echo "Refusing: cannot find the port sshd listens on." >&2; exit 1; fi
 for p in $(printf '%s\n' $live $(/usr/sbin/sshd -T | awk '$1 == "port" {print $2}') | sort -un); do ufw allow "$p/tcp" || exit 1; done'''
 verify = "ufw show added >/dev/null"
 reverse = false
@@ -41,9 +48,12 @@ root = true
 check = '''
 grep -qE '^DEFAULT_INPUT_POLICY="(DROP|REJECT)"' /etc/default/ufw'''
 action = '''
-live=$(ss -Htnp state established | awk '/"sshd/ {print $3}' | sed 's/.*://' | sort -u |
-  while read -r p; do if [ -n "$(ss -Htln "sport = :$p")" ]; then echo "$p"; fi; done)
-if [ -z "$live" ]; then echo "Refusing: cannot find the port of this SSH connection." >&2; exit 1; fi
+live=$({ ss -Htlnp | awk '/"sshd",/ {print $4}'
+  if systemctl is-active -q ssh.socket; then systemctl show -p Listen --value ssh.socket | awk '$NF == "(Stream)" {print $1}'; fi
+  ss -Htnp state established | awk '/"sshd/ {print $3}' |
+    while read -r a; do if [ -n "$(ss -Htln "sport = :${a##*:}")" ]; then echo "$a"; fi; done
+  } | sed 's/.*://' | grep -x '[0-9]*' | sort -u)
+if [ -z "$live" ]; then echo "Refusing: cannot find the port sshd listens on." >&2; exit 1; fi
 for p in $(printf '%s\n' $live $(/usr/sbin/sshd -T | awk '$1 == "port" {print $2}') | sort -un); do ufw allow "$p/tcp" || exit 1; done
 ufw default deny incoming'''
 verify = '''
@@ -58,9 +68,12 @@ check = '''
 ufw status | grep -qx "Status: active" && systemctl is-enabled -q ufw'''
 action = '''
 if ufw show added | grep -qE '^ufw (route )?(deny|reject)'; then echo 'Refusing: ufw has deny rules that could block SSH; check them first.' >&2; exit 1; fi
-live=$(ss -Htnp state established | awk '/"sshd/ {print $3}' | sed 's/.*://' | sort -u |
-  while read -r p; do if [ -n "$(ss -Htln "sport = :$p")" ]; then echo "$p"; fi; done)
-if [ -z "$live" ]; then echo "Refusing: cannot find the port of this SSH connection." >&2; exit 1; fi
+live=$({ ss -Htlnp | awk '/"sshd",/ {print $4}'
+  if systemctl is-active -q ssh.socket; then systemctl show -p Listen --value ssh.socket | awk '$NF == "(Stream)" {print $1}'; fi
+  ss -Htnp state established | awk '/"sshd/ {print $3}' |
+    while read -r a; do if [ -n "$(ss -Htln "sport = :${a##*:}")" ]; then echo "$a"; fi; done
+  } | sed 's/.*://' | grep -x '[0-9]*' | sort -u)
+if [ -z "$live" ]; then echo "Refusing: cannot find the port sshd listens on." >&2; exit 1; fi
 for p in $(printf '%s\n' $live $(/usr/sbin/sshd -T | awk '$1 == "port" {print $2}') | sort -un); do ufw allow "$p/tcp" || exit 1; done
 ufw --force enable && systemctl enable ufw'''
 verify = '''

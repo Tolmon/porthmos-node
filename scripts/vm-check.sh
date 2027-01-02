@@ -49,21 +49,47 @@ echo "instance-id: $distro" >"$tmp/meta-data"
 genisoimage -quiet -output "$tmp/seed.iso" -volid cidata -joliet -rock "$tmp/user-data" "$tmp/meta-data"
 
 port=${VM_SSH_PORT:-2200}
-qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 -display none -serial "file:$tmp/console.log" \
-    -drive "file=$tmp/$image,if=virtio" -drive "file=$tmp/seed.iso,if=virtio,format=raw,readonly=on" \
-    -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$port-:22" &
-qemu_pid=$!
 
 options=(-F none -i "$tmp/key" -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o ConnectTimeout=5
     -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 guest() { ssh "${options[@]}" -p "$port" check@127.0.0.1 "$@"; }
-for _ in $(seq 60); do
-    guest true 2>/dev/null && break
-    kill -0 "$qemu_pid"
-    sleep 5
-done
-# 2 is "finished, with warnings"
-guest 'cloud-init status --wait' || [ $? = 2 ]
+# `boot <disk>`: a VM from it, ready to log in to.
+boot() {
+    qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 -display none -serial "file:$tmp/console.log" \
+        -drive "file=$1,if=virtio" -drive "file=$tmp/seed.iso,if=virtio,format=raw,readonly=on" \
+        -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$port-:22" &
+    qemu_pid=$!
+    for _ in $(seq 60); do
+        guest true 2>/dev/null && break
+        kill -0 "$qemu_pid"
+        sleep 5
+    done
+    # 2 is "finished, with warnings"
+    guest 'cloud-init status --wait' || [ $? = 2 ]
+}
+
+# The setup blueprints, on a system of their own: the checks below need one without Docker or Caddy.
+if [ "$expect" = supported ]; then
+    echo "== docker-host, caddy and node run on the server itself, with no SSH login open, and SSH stays open"
+    qemu-img create -q -f qcow2 -b "$tmp/$image" -F qcow2 "$tmp/setup.qcow2"
+    boot "$tmp/setup.qcow2"
+    scp "${options[@]}" -P "$port" "$here/setup-check.sh" "$here"/../crates/blueprint/blueprints/{docker-host,caddy,node}.toml check@127.0.0.1:
+    # As porthmos-blueprints.service runs them; copied out of /home, which that hides.
+    guest 'sudo mkdir /opt/setup && sudo cp setup-check.sh ./*.toml /opt/setup &&
+        sudo systemd-run -q -p NoNewPrivileges=yes -p ProtectHome=yes -p PrivateTmp=yes -p UMask=0022 bash /opt/setup/setup-check.sh'
+    # The result comes over the serial console: a connection now would be an SSH login.
+    for _ in $(seq 180); do
+        grep -q 'setup-check: ' "$tmp/console.log" && break
+        sleep 5
+    done
+    grep -q 'setup-check: passed' "$tmp/console.log" || { tail -n 150 "$tmp/console.log" >&2; exit 1; }
+    # A new connection, through the firewall that is now on.
+    guest 'sudo ufw status | grep -E "^22/tcp +ALLOW"'
+    kill "$qemu_pid"
+    wait "$qemu_pid" || true
+fi
+
+boot "$tmp/$image"
 guest '. /etc/os-release; echo "$PRETTY_NAME, Linux $(uname -r)"'
 
 cp "$deb" "$tmp/node.deb"

@@ -38,7 +38,8 @@ firewall (ufw), Docker with Compose from the distribution's packages, automatic 
 optional reboot time and key-only SSH. It connects as root or as
 a user with passwordless sudo.
 
-- Incoming connections are denied except the SSH port of the open connection and sshd's configured ports.
+- Incoming connections are denied except the ports sshd (or `ssh.socket`) listens on, those of open SSH
+  connections and sshd's configured ports. No SSH login has to be open.
 - Published container ports listen on 127.0.0.1. A port published on a public address (`-p 0.0.0.0:80:80`) is
   reachable from outside: Docker's rules are ahead of ufw's.
 - unattended-upgrades installs updates from the security origins only and itself never reboots. The settings are in `/etc/apt/apt.conf.d/52porthmos-security-updates`. The step refuses if the
