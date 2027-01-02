@@ -1,0 +1,20 @@
+[package]
+name = "porthmos-client"
+description = "Talking to a Porthmos Node: connect, hello and long answers page by page"
+version = "0.20.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+porthmos-api.workspace = true
+porthmos-exec.workspace = true
+porthmos-ops.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

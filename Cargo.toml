@@ -4,6 +4,7 @@ members = [
     "crates/api",
     "crates/blueprint",
     "crates/ca",
+    "crates/client",
     "crates/log",
     "crates/manifest",
     "crates/monitor",

@@ -76,8 +76,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --locked -p porthmos-monitor -p porthmos-update -p porthmos-release --all-targets --all-features -- -D warnings
-      - run: cargo test --locked -p porthmos-monitor -p porthmos-update -p porthmos-release --all-features --no-fail-fast
+      - run: cargo clippy --locked -p porthmos-client -p porthmos-monitor -p porthmos-update -p porthmos-release --all-targets --all-features -- -D warnings
+      - run: cargo test --locked -p porthmos-client -p porthmos-monitor -p porthmos-update -p porthmos-release --all-features --no-fail-fast
 
   fixtures:
     # A wire fixture that a tag holds is not changed or removed: add a new API version (crates/api/README.md).
