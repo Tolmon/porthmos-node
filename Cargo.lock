@@ -1398,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "porthmos-module-checks"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "porthmos-api",
@@ -1412,7 +1412,7 @@ dependencies = [
 
 [[package]]
 name = "porthmos-module-discovery"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "porthmos-api",
@@ -1426,7 +1426,7 @@ dependencies = [
 
 [[package]]
 name = "porthmos-module-logs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "nix",
@@ -1442,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "porthmos-module-metrics"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "porthmos-api",
  "serde_json",
@@ -1451,7 +1451,7 @@ dependencies = [
 
 [[package]]
 name = "porthmos-module-notify"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "porthmos-net",
@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "porthmos-module-proxy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "porthmos-error",
  "porthmos-manifest",
@@ -1475,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "porthmos-module-repo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nix",
  "porthmos-manifest",
@@ -1489,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "porthmos-module-scrape"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "porthmos-api",
  "tempfile",
@@ -1510,7 +1510,7 @@ dependencies = [
 
 [[package]]
 name = "porthmos-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tokio",
  "tokio-rustls",
@@ -1518,7 +1518,7 @@ dependencies = [
 
 [[package]]
 name = "porthmos-node"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chacha20poly1305",
