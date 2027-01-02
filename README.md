@@ -201,7 +201,7 @@ version = 2
 - **Plan:** under `blueprints`, each that will run with its version and the title of every step; the commands are those in `crates/blueprint/blueprints`. It runs once: again only when its name or version changes, after it failed, or for another environment. One that leaves the manifest is left as it is.
 - **Failure:** the first step that fails stops the approval. The later blueprints, the apps and the routes of that plan are left alone (`reconcile.not_run`), **nothing is reverted**, and `status` names the failed step and those that changed something (`changed`). It is offered again under `blueprints`; only a new approval runs it. A step's error output is not kept: apply the blueprint from the desktop to see it.
 - **Time:** 15 minutes a command and 30 a blueprint, then its processes are stopped (`blueprint.timeout`). A package installation cut off this way may need `dpkg --configure -a`.
-- **Limits of some:** `docker-host` is written for a login over SSH: its firewall steps need one open, and `ssh-keys-only` refuses when run here. `k3s-agent` and `ssh-ca` need their files in place on the server first.
+- **Limits of some:** `docker-host`'s `ssh-keys-only` refuses when run here unless password login is already off: it cannot see that a key login works. `k3s-agent` and `ssh-ca` need their files in place on the server first.
 
 ### porthmos-blueprints
 
