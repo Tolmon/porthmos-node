@@ -1356,6 +1356,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "porthmos-client"
+version = "0.20.0"
+dependencies = [
+ "async-trait",
+ "porthmos-api",
+ "porthmos-exec",
+ "porthmos-ops",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "porthmos-error"
 version = "0.20.0"
 dependencies = [
