@@ -24,8 +24,19 @@ echo "PasswordAuthentication yes" >/etc/ssh/sshd_config.d/00-0check.conf
 [ ! -e /etc/ssh/sshd_config.d/00-porthmos.conf ] || fail "SSH was changed"
 rm /etc/ssh/sshd_config.d/00-0check.conf
 
+# Release 0.1.0 is signed with the retired key, so until there is a later one the node step can only refuse
+# (PTH-TMAC). Remove this with that release.
+old=
+if curl -fsSL --retry 3 https://github.com/Tolmon/porthmos-node/releases/latest/download/latest.json |
+    grep -q '"version": "0.1.0"'; then old=node; fi
+
 for blueprint in docker-host caddy node; do
     for id in $(ids $blueprint); do
+        if [ "$id" = "$old" ]; then
+            ! command_of node node action || fail "installed a release signed with the retired key"
+            ! command -v porthmos-node >/dev/null || fail "the refused release left the Node"
+            continue
+        fi
         command_of $blueprint "$id" check && continue
         echo "-- apply $blueprint $id"
         command_of $blueprint "$id" action || fail "action of $id"
@@ -37,7 +48,7 @@ done
 echo "== a second run changes nothing"
 for blueprint in docker-host caddy node; do
     for id in $(ids $blueprint); do
-        command_of $blueprint "$id" check || fail "$blueprint $id is not satisfied"
+        [ "$id" = "$old" ] || command_of $blueprint "$id" check || fail "$blueprint $id is not satisfied"
     done
 done
 ufw status | grep -qx "Status: active" || fail "the firewall is off"
