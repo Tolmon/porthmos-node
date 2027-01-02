@@ -3,9 +3,9 @@ Description=Porthmos build socket
 
 [Socket]
 ListenStream=/run/porthmos-build.sock
-# The Node, and nobody else: no group. The service checks the caller again.
-SocketUser=porthmos
-SocketGroup=porthmos
+# Root alone, which is porthmos-deploy: it takes the image from here to Docker. The service checks the caller again.
+SocketUser=root
+SocketGroup=root
 SocketMode=0600
 RemoveOnStop=yes
 

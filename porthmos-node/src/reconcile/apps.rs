@@ -143,7 +143,7 @@ fn next(db: &Connection, later: &BTreeSet<String>) -> Result<Option<Found>, Erro
             let (environment, name) = key.split_once('/').unwrap_or_default();
             Work::Remove { environment: environment.into(), name: name.into() }
         };
-        let free = |key: &&String| !later.contains(&format!("{project}/{key}"));
+        let free = |key: &&String| !later.contains(&format!("{project}/{}/{key}", approved.plan));
         let first = approved.remove.iter().filter(|(_, ports)| ports.iter().any(|port| needed.contains(port)));
         let work = if let Some(key) = first.map(|(key, _)| key).find(free) {
             Some(remove(key))
@@ -358,7 +358,7 @@ pub struct Sockets {
 /// What the loop remembers between two turns.
 #[derive(Default)]
 pub(super) struct Driver {
-    /// Removals the service would not do, until the next start.
+    /// Removals the service would not do, until the next approval or start.
     later: BTreeSet<String>,
 }
 
@@ -374,7 +374,8 @@ impl Driver {
         let Some(Found { project, plan, work }) = found else { return Ok(false) };
         match work {
             Work::Blueprint { entry, name, version } => {
-                let request = blueprints::Request { name, version, plan: plan.clone() };
+                let (project_, plan_) = (project.clone(), plan.clone());
+                let request = blueprints::Request { project: project_, name, version, plan: plan_ };
                 let outcome = match blueprints::ask(&sockets.blueprints, &request).await {
                     Ok(blueprints::Reply::Done(changed)) => Ok(changed),
                     Ok(blueprints::Reply::Failed { code, changed }) => Err((code, changed)),
@@ -440,7 +441,7 @@ impl Driver {
                     })?,
                     Ok(Reply::Error(code)) if code != "deploy.docker_unavailable" => {
                         send(event("deploy.failed", format!("{project} {key} {code}")));
-                        self.later.insert(format!("{project}/{key}"));
+                        self.later.insert(format!("{project}/{plan}/{key}"));
                     }
                     _ => return Err(Failure::Away),
                 }

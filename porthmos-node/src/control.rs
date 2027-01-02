@@ -451,6 +451,11 @@ pub fn command(args: Vec<OsString>) -> Result<String, Error> {
     };
     let (kind, name, set) = match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["status"] => return Ok(status(&mut open(database)?)?.to_string()),
+        // For `approve`, which shows it to root.
+        ["statement", plan] => {
+            let record = reconcile::statement(&mut open(database)?, plan)?;
+            return serde_json::to_string(&record).map_err(failed);
+        }
         ["approve", plan] => {
             let mut db = open(database)?;
             let revision = reconcile::approve(&mut db, &audit(database)?, &operator()?, plan)?;

@@ -34,6 +34,8 @@ cleanup() {
 }
 trap cleanup EXIT
 node() { runuser -u porthmos -- porthmos-node "$@"; }
+# As root does it: shown the plan, and asked.
+approve() { echo yes | porthmos-node approve "$1" >/dev/null; }
 events() { runuser -u "$SUDO_USER" -- python3 "$here/notify-check.py" events; }
 # `await <seconds> <command...>`: until it succeeds.
 await() {
@@ -139,12 +141,12 @@ echo "== a newer commit replaces the plan, and the old id approves nothing"
 routes a.reconcile.test b.reconcile.test
 replaced() { local now; now=$(pending) && [ "$now" != "$first" ]; }
 await 60 replaced
-! node control "$db" approve "$first" 2>/dev/null || fail "a replaced plan was approved"
+! approve "$first" 2>/dev/null || fail "a replaced plan was approved"
 ! served a.reconcile.test || fail "served without approval"
 
 echo "== approved, it is served, and said to be applied once Caddy has it"
 plan=$(pending)
-node control "$db" approve "$plan" >/dev/null
+approve "$plan"
 await 30 said '.approved.state == "applied" and .pending == null and .drifted == false'
 await 10 served a.reconcile.test
 served b.reconcile.test || fail "the second route is not served"
@@ -174,7 +176,7 @@ echo "== routes are taken away by the same approval"
 routes
 await 120 said '.pending.removed | keys? == ["a.reconcile.test", "b.reconcile.test"]'
 served a.reconcile.test || fail "removed without approval"
-node control "$db" approve "$(pending)" >/dev/null
+approve "$(pending)"
 await 30 said '.approved.state == "applied"'
 ! served a.reconcile.test || fail "still served"
 echo "all reconcile checks passed"

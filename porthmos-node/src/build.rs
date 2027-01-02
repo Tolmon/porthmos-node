@@ -1,8 +1,8 @@
 //! `porthmos-build`: builds one image with a rootless Docker, under its own user and its unit's limits.
 //!
-//! systemd starts it for one connection from the Node's user and it ends with that build. So the time limit, a
-//! crash and a stop all take the whole unit with them: Docker, BuildKit and every build step. The cache stays in
-//! the unit's state folder, a Docker data root for each build name.
+//! systemd starts it for one connection, which only root's `porthmos-deploy` makes, and it ends with that build.
+//! So the time limit, a crash and a stop all take the whole unit with them: Docker, BuildKit and every build
+//! step. The cache stays in the unit's state folder, a Docker data root for each build name.
 //!
 //! The answer is one line, then the end of the build's log, then the image as `docker save` writes it; the line says
 //! how long the two are. The image is then removed here: its cache stays.
@@ -70,6 +70,12 @@ pub struct Answer {
     /// The bytes of the image that follow the log.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub image: u64,
+}
+
+/// A code as ours are written; anything else the builder says is not repeated.
+pub(crate) fn code(said: &str) -> String {
+    let ours = said.len() <= 64 && said.bytes().all(|b| b.is_ascii_lowercase() || b == b'_' || b == b'.');
+    if ours && !said.is_empty() { said.into() } else { "build.failed".into() }
 }
 
 fn is_zero(bytes: &u64) -> bool {
@@ -400,8 +406,8 @@ pub async fn run(state: &Path) -> io::Result<()> {
 }
 
 fn setup(state: &Path) -> io::Result<(Builder, AuditLog, u32)> {
-    let user = nix::unistd::User::from_name(deploy::CALLER)?;
-    let caller = user.ok_or_else(|| io::Error::other(format!("there is no user {}", deploy::CALLER)))?.uid.as_raw();
+    // Root, which is porthmos-deploy: an image that went through anyone else could be another one.
+    let caller = 0;
     let syntax = std::env::var("PORTHMOS_BUILD_SYNTAX").map_err(io::Error::other)?;
     let builder =
         Builder { state: state.into(), runtime: folder("XDG_RUNTIME_DIR")?, limits: Limits::from_env()?, syntax };

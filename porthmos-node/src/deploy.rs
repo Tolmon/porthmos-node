@@ -1,8 +1,10 @@
 //! `porthmos-deploy`: it runs as root and changes Docker for exactly one user, the Node's.
 //!
 //! It is asked four things, one line each: run this app (`apply`), take it away (`remove`), say what runs
-//! (`report`), and take an image that was built for an app (`load`), whose archive follows the line. That archive
-//! is rewritten before Docker sees it (`archive`), so that it names nothing but that app's build. An app is a name, an image, ports and environment variables, with the values of those that are
+//! (`report`), and build the image of an app that is to be built (`build`): it asks `porthmos-build` itself, so
+//! the image passes nothing the caller can write, and rewrites the archive before Docker sees it (`archive`), so
+//! that it names nothing but that app's build. An app is a name, an image or a source, ports and environment
+//! variables, with the values of those that are
 //! secret references beside it, and there is no field for anything else: it builds every request to Docker itself. No mount, device, capability, host network,
 //! privileged mode or command can be asked for, and an image that declares a volume is refused. Ports are
 //! published on 127.0.0.1 only. It changes only the containers it made, by their name and label, and removes only
@@ -11,7 +13,8 @@
 //! systemd holds its socket, open to the Node's user only, and the kernel's peer credentials are checked again
 //! here. Every change is written to its own audit log before it is made. No program or shell is ever run.
 //!
-//! Whether an app was approved is the Node's to check: this service cannot know.
+//! It runs, removes and builds only what root has recorded as approved (see `approval`): the Node's word is not
+//! enough.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -34,7 +37,13 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::{archive, build, handler, refusals::Refusals};
+use crate::{
+    approval::Store,
+    archive,
+    build::{self, Answer},
+    handler,
+    refusals::Refusals,
+};
 
 /// Where the service listens.
 pub const SOCKET: &str = "/run/porthmos-deploy.sock";
@@ -74,6 +83,8 @@ const MAX_CONNECTIONS: usize = 4;
 const SEND_TIME: Duration = Duration::from_secs(10);
 const DOCKER_TIME: Duration = Duration::from_secs(60);
 const PULL_TIME: Duration = Duration::from_secs(600);
+/// Longer than the builder's unit lets a build run.
+const BUILD_TIME: Duration = Duration::from_secs(50 * 60);
 /// How long a new container has to keep running.
 pub const SETTLE: Duration = Duration::from_secs(10);
 /// The most of an image's archive.
@@ -103,13 +114,13 @@ pub enum Request {
         name: String,
     },
     Report {},
-    /// `bytes` of `docker save` follow the line.
-    Load {
+    /// Builds the image of an approved app and loads it. Answered as `porthmos-build` answers, with the log and
+    /// no image: it comes from there to here, through nothing the caller can write.
+    Build {
         project: String,
         environment: String,
         name: String,
         build: Build,
-        bytes: u64,
     },
 }
 
@@ -851,11 +862,14 @@ fn status(answer: &[u8]) -> Option<u16> {
 
 struct Service {
     docker: Docker,
+    approvals: Store,
+    /// Where `porthmos-build` listens.
+    builder: PathBuf,
     log: AuditLog,
     refusals: Refusals,
     /// One change at a time. Holds, by app, the name of what was loaded for it and not applied yet.
     changing: Mutex<BTreeMap<String, String>>,
-    /// One archive is read at a time.
+    /// One image is built and loaded at a time.
     loading: Mutex<()>,
 }
 
@@ -868,8 +882,8 @@ impl Service {
                 ("apply", [project, environment, name], Some((app, secrets)))
             }
             Request::Remove { project, environment, name } => ("remove", [project, environment, name], None),
-            // Its archive is still to be read: `load`.
-            Request::Load { .. } => return error("deploy.bad_request"),
+            // Answered with a log: `build`.
+            Request::Build { .. } => return error("deploy.bad_request"),
         };
         let [project, environment, name] = parts;
         // With the values in place, and what it is known by without them.
@@ -886,6 +900,23 @@ impl Service {
                 return error(code);
             }
         };
+        let approved = self.approvals.load(project).and_then(|(record, _)| {
+            let listed = match &request {
+                Request::Apply { app, secrets, .. } => {
+                    record.environment == *environment
+                        && record.apps.get(name).is_some_and(|one| {
+                            let versions = secrets.iter().map(|(key, secret)| (key, &secret.version));
+                            one.app == *app && one.secrets.iter().eq(versions)
+                        })
+                }
+                _ => record.remove.contains(&format!("{environment}/{name}")),
+            };
+            listed.then_some(()).ok_or("approval.not_approved")
+        });
+        if let Err(code) = approved {
+            refuse(&self.refusals, Some(uid), code);
+            return error(code);
+        }
         // What is changed and to what; of the environment only the names.
         let mut payload = json!({ "uid": uid, "operation": operation, "app": id.app });
         if let Some((app, _)) = &app {
@@ -936,67 +967,115 @@ impl Service {
         }
     }
 
-    /// Reads the archive that follows a `load` line, and reads past what is refused: a caller that is still writing
-    /// would otherwise not get to the answer.
-    async fn load(
-        &self, uid: u32, parts: [&str; 3], source: &Build, bytes: u64, input: &mut (impl AsyncRead + Unpin),
-    ) -> Reply {
-        let [project, environment, name] = parts;
-        let mut archive = input.take(bytes.min(IMAGE_BYTES));
-        let reply = self.take(uid, [project, environment, name], source, bytes, &mut archive).await;
-        let _ = timeout(PULL_TIME, tokio::io::copy(&mut archive, &mut tokio::io::sink())).await;
-        reply.map_or_else(error, |()| Reply::Done(true))
-    }
-
-    async fn take(
-        &self, uid: u32, parts: [&str; 3], source: &Build, bytes: u64, input: &mut (impl AsyncRead + Unpin),
-    ) -> Result<(), &'static str> {
+    /// Has `porthmos-build` build an approved app's image and loads it. The log's end comes back whatever came of
+    /// it, and with an error a code.
+    async fn build(&self, uid: u32, parts: [&str; 3], source: &Build) -> (Vec<u8>, Result<(), String>) {
         let [project, environment, name] = parts;
         let checked = Id::new(project, environment, name).and_then(|id| {
-            let known = build::git_source(source).is_some() && (1..=IMAGE_BYTES).contains(&bytes);
-            known.then_some(id).ok_or("deploy.image_refused")
+            build::git_source(source).ok_or("deploy.image_refused")?;
+            let (record, _) = self.approvals.load(project)?;
+            let listed = record.environment == environment
+                && record.apps.get(name).is_some_and(|one| one.app.build.as_ref() == Some(source));
+            listed.then_some(id).ok_or("approval.not_approved")
         });
-        let id = checked.inspect_err(|code| refuse(&self.refusals, Some(uid), code))?;
+        let id = match checked {
+            Ok(id) => id,
+            Err(code) => {
+                refuse(&self.refusals, Some(uid), code);
+                return (Vec::new(), Err(code.into()));
+            }
+        };
         let reference = built(&id.app, source);
         let subject = Subject::new(SubjectKind::System, format!("uid:{uid}"));
         let mut payload =
-            json!({ "uid": uid, "operation": "load", "app": id.app, "image": reference, "build": source });
+            json!({ "uid": uid, "operation": "build", "app": id.app, "image": reference, "build": source });
         let write = |outcome, payload: Value| {
             let written = handler::append(&self.log, &subject, "deploy.request", outcome, payload);
             written.inspect_err(|error| tracing::error!("audit of a change failed: {}", error.code))
         };
-        write(Outcome::Ok, payload.clone()).map_err(|_| "deploy.audit_failed")?;
-        let _one = self.loading.lock().await;
-        let folder = self.docker.pulled.with_file_name("load");
-        let done = async {
-            // Also what a stop in the middle of one left.
-            let _ = std::fs::remove_dir_all(&folder);
-            std::fs::create_dir(&folder).map_err(unavailable)?;
-            // Once beside Docker here, and again in Docker's own folder, which is taken to be on the same disk.
-            if free_bytes(&folder)? < 2 * bytes + SPARE_BYTES {
-                return Err("deploy.disk_low");
-            }
-            let image = archive::unpack(input, &folder).await?;
-            image.fits(&reference, free_bytes(&folder)?)?;
-            let mut held = self.changing.lock().await;
-            let loaded = self.docker.load(&image, &reference).await;
-            if let Ok(image_id) = &loaded {
-                held.insert(id.app.clone(), reference.clone());
-                // What was built cannot be seen before it is approved; which it was is written down.
-                let mut payload = payload.clone();
-                payload["id"] = json!(image_id);
-                let _ = write(Outcome::Ok, payload);
-            }
-            self.prune(&held).await;
-            loaded.map(drop)
+        if write(Outcome::Ok, payload.clone()).is_err() {
+            return (Vec::new(), Err("deploy.audit_failed".into()));
         }
-        .await;
-        let _ = std::fs::remove_dir_all(&folder);
-        if let Err(code) = done {
+        let _one = self.loading.lock().await;
+        let (log, answer) = match self.ask_builder([project, environment, name], source).await {
+            Ok(built) => built,
+            Err(code) => return (Vec::new(), Err(code.into())),
+        };
+        let done = match answer {
+            Ok((bytes, mut stream)) => {
+                let mut archive = (&mut stream).take(bytes);
+                let folder = self.docker.pulled.with_file_name("load");
+                let loaded = self.load(&id, &reference, bytes, &folder, &mut archive, |image_id| {
+                    // What was built cannot be seen before it is approved; which it was is written down.
+                    let mut payload = payload.clone();
+                    payload["id"] = json!(image_id);
+                    let _ = write(Outcome::Ok, payload);
+                });
+                let loaded = loaded.await;
+                let _ = std::fs::remove_dir_all(&folder);
+                loaded.map_err(String::from)
+            }
+            Err(code) => Err(code),
+        };
+        if let Err(code) = &done {
             payload["code"] = json!(code);
             let _ = write(Outcome::Failed, payload);
         }
-        done
+        (log, done)
+    }
+
+    /// The log's end, and the image's size and the stream it follows on, or the builder's code.
+    async fn ask_builder(
+        &self, parts: [&str; 3], source: &Build,
+    ) -> Result<(Vec<u8>, Result<(u64, BufReader<UnixStream>), String>), &'static str> {
+        let [project, environment, name] = parts.map(String::from);
+        let request = build::Request::Build { project, environment, name, build: source.clone() };
+        let mut line = serde_json::to_vec(&request).map_err(unavailable)?;
+        line.push(b'\n');
+        let mut stream = UnixStream::connect(&self.builder).await.map_err(|_| "build.unavailable")?;
+        stream.write_all(&line).await.map_err(|_| "build.unavailable")?;
+        let mut stream = BufReader::new(stream);
+        line.clear();
+        let mut log = Vec::new();
+        let answer = timeout(BUILD_TIME, async {
+            (&mut stream).take(4096).read_until(b'\n', &mut line).await.ok()?;
+            let answer: Answer = serde_json::from_slice(&line).ok()?;
+            (answer.log <= build::LOG_BYTES).then_some(())?;
+            (&mut stream).take(answer.log).read_to_end(&mut log).await.ok()?;
+            Some(answer)
+        })
+        .await;
+        // The builder was there and did not say what came of it: its unit ended it. Not asked again by itself.
+        let Ok(Some(answer)) = answer else { return Err("build.lost") };
+        let image = match answer.error {
+            Some(said) => Err(build::code(&said)),
+            None if !(1..=IMAGE_BYTES).contains(&answer.image) => Err("build.failed".into()),
+            None => Ok((answer.image, stream)),
+        };
+        Ok((log, image))
+    }
+
+    async fn load(
+        &self, id: &Id, reference: &str, bytes: u64, folder: &Path, input: &mut (impl AsyncRead + Unpin),
+        loaded_as: impl FnOnce(&str),
+    ) -> Result<(), &'static str> {
+        // Also what a stop in the middle of one left.
+        let _ = std::fs::remove_dir_all(folder);
+        std::fs::create_dir(folder).map_err(unavailable)?;
+        // Once beside Docker here, and again in Docker's own folder, which is taken to be on the same disk.
+        if free_bytes(folder)? < 2 * bytes + SPARE_BYTES {
+            return Err("deploy.disk_low");
+        }
+        let image = archive::unpack(input, folder).await?;
+        image.fits(reference, free_bytes(folder)?)?;
+        let mut held = self.changing.lock().await;
+        let loaded = self.docker.load(&image, reference).await;
+        if let Ok(image_id) = &loaded {
+            held.insert(id.app.clone(), reference.into());
+            loaded_as(image_id);
+        }
+        self.prune(&held).await;
+        loaded.map(drop)
     }
 }
 
@@ -1020,9 +1099,12 @@ fn refuse(log: &Refusals, uid: Option<u32>, code: &str) {
 }
 
 /// Answers `caller` over `docker`, and refuses everyone else.
-pub async fn serve<T>(listener: UnixListener, caller: u32, docker: Docker, log: AuditLog) -> T {
+pub async fn serve<T>(
+    listener: UnixListener, caller: u32, docker: Docker, builder: PathBuf, log: AuditLog, approvals: Store,
+) -> T {
     let refusals = Refusals::new(log.clone());
-    let service = Arc::new(Service { docker, log, refusals, changing: Mutex::default(), loading: Mutex::new(()) });
+    let (changing, loading) = (Mutex::default(), Mutex::new(()));
+    let service = Arc::new(Service { docker, approvals, builder, log, refusals, changing, loading });
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let stream = match listener.accept().await {
@@ -1063,8 +1145,14 @@ async fn converse(stream: UnixStream, uid: u32, service: &Service) {
     // `take` leaves a longer line without its end. Serde's words are not kept: they can repeat a value.
     let request = serde_json::from_slice::<Request>(&line).ok().filter(|_| line.last() == Some(&b'\n'));
     let reply = match request {
-        Some(Request::Load { project, environment, name, build, bytes }) => {
-            service.load(uid, [&project, &environment, &name], &build, bytes, &mut stream).await
+        Some(Request::Build { project, environment, name, build }) => {
+            let (log, done) = service.build(uid, [&project, &environment, &name], &build).await;
+            let answer = Answer { error: done.err(), log: log.len() as u64, image: 0 };
+            let Ok(mut line) = serde_json::to_vec(&answer) else { return };
+            line.push(b'\n');
+            line.extend_from_slice(&log);
+            let _ = timeout(SEND_TIME, stream.write_all(&line)).await;
+            return;
         }
         Some(request) => service.answer(uid, request).await,
         None => {
@@ -1090,30 +1178,18 @@ pub async fn run(audit: &Path) -> io::Result<std::convert::Infallible> {
     if let Err(code) = docker.recover_all().await {
         tracing::warn!("cannot look for a change that was cut off: {code}");
     }
-    serve(UnixListener::from_std(listener)?, caller, docker, log).await
+    let builder = build::SOCKET.into();
+    serve(UnixListener::from_std(listener)?, caller, docker, builder, log, Store::default()).await
 }
 
 /// One request on a connection of its own. `deploy.unavailable` when the service cannot be had, in which case
 /// nothing says whether it was done.
 pub async fn ask(socket: &Path, request: &Request) -> Result<Reply, &'static str> {
-    send(socket, request, &mut tokio::io::empty()).await
-}
-
-/// `ask` with what follows the line, which only `load` has: exactly as many bytes as it says.
-pub async fn send(
-    socket: &Path, request: &Request, body: &mut (impl AsyncRead + Unpin),
-) -> Result<Reply, &'static str> {
     let exchange = async {
         let mut stream = BufReader::new(UnixStream::connect(socket).await?);
         let mut line = serde_json::to_vec(request)?;
         line.push(b'\n');
         stream.write_all(&line).await?;
-        // A refusal may come before all of it is taken: the answer says why.
-        if let Err(why) = tokio::io::copy(body, &mut stream).await {
-            tracing::warn!("porthmos-deploy did not take all that was sent: {why}");
-        }
-        // A body that came up short ends here, not at the service's time limit.
-        let _ = stream.shutdown().await;
         line.clear();
         (&mut stream).take(ANSWER_BYTES as u64).read_until(b'\n', &mut line).await?;
         Ok::<Reply, io::Error>(serde_json::from_slice(&line)?)

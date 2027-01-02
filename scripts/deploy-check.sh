@@ -35,6 +35,8 @@ cleanup() {
 }
 trap cleanup EXIT
 node() { runuser -u porthmos -- porthmos-node "$@"; }
+# As root does it: shown the plan, and asked.
+approve() { echo yes | porthmos-node approve "$1" >/dev/null; }
 await() {
     local left=$1
     shift
@@ -77,6 +79,24 @@ END
 }
 [ -z "$(ask root '{"operation":"report"}')" ] || fail "answered root"
 
+echo "== without root's record nothing is run, and the Node's user cannot make one"
+approvals=/var/lib/porthmos-approvals
+rm -rf $approvals
+for line in "{\"operation\":\"apply\",\"project\":\"blog\",\"environment\":\"dev\",\"name\":\"web\",\"app\":{\"image\":\"$hub/nginx:1.27-alpine\"}}" \
+    '{"operation":"remove","project":"blog","environment":"dev","name":"web"}'; do
+    [ "$(ask porthmos "$line")" = '{"error":"approval.missing"}' ] || fail "unapproved: $line"
+done
+! runuser -u porthmos -- mkdir $approvals 2>/dev/null || fail "the Node's user made the folder"
+! runuser -u porthmos -- porthmos-node approve "$(printf 'a%.0s' {1..64})" 2>/dev/null || fail "the Node's user approved"
+[ -z "$(docker ps -aq --filter label=porthmos.app)" ] || fail "ran without a record"
+# `allow <name> <app>`: the record root's approval of it would leave, for what is asked of the service by hand here.
+allow() {
+    install -d -m 700 $approvals
+    jq -n --arg name "$1" --argjson app "$2" '{project: "blog", environment: "dev", plan: ("a" * 64),
+        blueprints: {}, apps: {($name): {app: $app}}, remove: ["dev/\($name)"]}' |
+        (umask 077; cat >$approvals/blog.json)
+}
+
 echo "== anything but an app description is refused, and nothing is made"
 apply() { echo "{\"operation\":\"apply\",\"project\":\"blog\",\"environment\":\"dev\",\"name\":\"web\",\"app\":$1}"; }
 refused() {
@@ -90,8 +110,24 @@ refused "$(apply '{"image":"nginx","command":["sh"]}')" bad_request
 refused "$(apply '{"image":"localhost:5000/a"}')" image_refused
 refused "$(apply '{"image":"nginx","ports":[{"host":80,"container":80}]}')" port_refused
 refused 'GET /containers/json HTTP/1.0' bad_request
+allow web "{\"image\":\"$hub/redis:7-alpine\"}"
 refused "$(apply "{\"image\":\"$hub/redis:7-alpine\"}")" image_volumes
+allow web "{\"image\":\"$hub/nginx:no-such-tag\"}"
 refused "$(apply "{\"image\":\"$hub/nginx:no-such-tag\"}")" pull_failed
+[ -z "$(docker ps -aq --filter label=porthmos.app)" ] || fail "something was made"
+good="{\"image\":\"$hub/nginx:1.27-alpine\"}"
+allow web "$good"
+[ "$(ask porthmos "$(apply "{\"image\":\"$hub/httpd:2.4\"}")")" = '{"error":"approval.not_approved"}' ] || fail "another image"
+! runuser -u porthmos -- cat $approvals/blog.json 2>/dev/null || fail "the Node's user reads the record"
+for open in "chown porthmos $approvals/blog.json" "chmod 620 $approvals/blog.json" "chmod 755 $approvals" "chown porthmos $approvals"; do
+    allow web "$good"
+    $open
+    [ "$(ask porthmos "$(apply "$good")")" = '{"error":"approval.untrusted"}' ] || fail "trusted after $open"
+    chown root $approvals $approvals/blog.json
+    chmod 600 $approvals/blog.json
+    chmod 700 $approvals
+done
+rm $approvals/blog.json
 [ -z "$(docker ps -aq --filter label=porthmos.app)" ] || fail "something was made"
 # `had <image>`
 had() { docker image inspect "$1" >/dev/null 2>&1; }
@@ -149,8 +185,24 @@ sleep 8
 [ -z "$(docker ps -aq --filter label=porthmos.app)" ] || fail "ran without approval"
 await 30 pending
 
-echo "== approved, it runs, shut in as said, and is served on loopback only"
+echo "== approved by the Node alone, as a compromised one would, it still does not run"
 node control "$db" approve "$(pending)" >/dev/null
+await 120 said '.approved.apps.web.error == "approval.missing"'
+[ -z "$(docker ps -aq --filter label=porthmos.app)" ] || fail "ran on the Node's word"
+await 60 pending
+
+echo "== what the repository or the Node puts in a plan cannot hide from root"
+app $hub/nginx:1.27-alpine 'x\\u001b[2K\\r\\u007f\\u009b\\u202e'
+planned
+echo no | porthmos-node approve "$(pending)" >"$tmp/shown" 2>&1 && fail "approved on no"
+! LC_ALL=C grep -q '[^ -~]' "$tmp/shown" || fail "control characters reach the terminal"
+grep -qF '\u001b[2K\r\u007f\u009b\u202e' "$tmp/shown" || fail "not shown: $(cat "$tmp/shown")"
+[ ! -e $approvals/blog.json ] || fail "recorded without a yes"
+app $hub/nginx:1.27-alpine one
+planned
+
+echo "== approved, it runs, shut in as said, and is served on loopback only"
+approve "$(pending)"
 await 300 said '.approved.state == "applied" and .approved.apps.web.state == "applied"'
 served() { grep -q nginx <<<"$(curl -fsS -m 5 http://127.0.0.1:9402/)"; }
 await 30 served
@@ -171,14 +223,14 @@ secret hush-one
 app $hub/nginx:1.27-alpine 'one"\nTOKEN = "secret://blog/dev/token'
 planned
 said '.pending.warnings | any(contains("TOKEN is secret://blog/dev/token version "))'
-node control "$db" approve "$(pending)" >/dev/null
+approve "$(pending)"
 await 300 said '.approved.state == "applied"'
 token hush-one || fail "no secret"
 # A new value of the same commit is a new plan, and runs only once approved.
 secret hush-two
 await 60 said '.pending.apps_changed.web != null'
 token hush-one || fail "replaced without approval"
-node control "$db" approve "$(pending)" >/dev/null
+approve "$(pending)"
 await 300 said '.approved.state == "applied"'
 token hush-two || fail "not rotated"
 {
@@ -194,7 +246,7 @@ said '.approved.apps.web.app.env == ["GREETING", "TOKEN"]'
 echo "== a changed value replaces it; an image that does not stay up brings the old one back"
 app $hub/nginx:1.27-alpine two
 planned
-node control "$db" approve "$(pending)" >/dev/null
+approve "$(pending)"
 await 300 said '.approved.state == "applied"'
 greeting two || fail "not replaced"
 await 30 served
@@ -202,7 +254,7 @@ id=$(docker inspect -f '{{.Id}}' $web)
 # Its command is a shell with no terminal, which ends at once.
 app $hub/alpine:3 three
 planned
-node control "$db" approve "$(pending)" >/dev/null
+approve "$(pending)"
 await 300 said '.approved.apps.web.state == "failed" and .approved.apps.web.error == "deploy.start_failed"'
 [ "$(docker inspect -f '{{.Id}} {{.State.Running}} {{.Name}}' $web)" = "$id true /$web" ] || fail "the old one is not back"
 [ "$(docker ps -aq --filter label=porthmos.app | wc -l)" = 1 ] || fail "something was left"
@@ -215,25 +267,26 @@ grep -q '"app":"blog/dev/web","state":"running"' <<<"$(ask porthmos '{"operation
 app $hub/nginx:1.27-alpine two
 planned
 said '.pending.apps_changed.web != null'
-node control "$db" approve "$(pending)" >/dev/null
+approve "$(pending)"
 await 300 said '.approved.apps.web.state == "applied"'
 docker rm -f $web >/dev/null
 await 60 said '.approved.apps.web.error == "deploy.missing"'
 
 echo "== a container made by hand is left alone"
 docker run -d --name porthmos-blog.dev.hand $hub/nginx:1.27-alpine >/dev/null
+allow hand "{\"image\":\"$hub/nginx:1.27-alpine\"}"
 refused "$(apply "{\"image\":\"$hub/nginx:1.27-alpine\"}" | sed 's/"web"/"hand"/')" name_taken
 [ "$(docker inspect -f '{{.State.Running}}' porthmos-blog.dev.hand)" = true ] || fail "touched"
 
 echo "== gone from the manifest, it is removed once approved"
 await 60 pending
-node control "$db" approve "$(pending)" >/dev/null
+approve "$(pending)"
 await 300 said '.approved.apps.web.state == "applied"'
 commit env/dev.toml ''
 planned
 said '.pending.apps_removed == ["web"]'
 docker inspect $web >/dev/null || fail "removed without approval"
-node control "$db" approve "$(pending)" >/dev/null
+approve "$(pending)"
 gone() { ! docker inspect $web; }
 await 60 gone
 
@@ -242,6 +295,7 @@ extra=porthmos-blog.dev.extra
 # `extra <image>`: applies it as an app of its own; `gone_extra` takes it away.
 extra() {
     local answer
+    allow extra "{\"image\":\"$1\",\"ports\":[{\"host\":9403,\"container\":80}]}"
     answer=$(ask porthmos "$(apply "{\"image\":\"$1\",\"ports\":[{\"host\":9403,\"container\":80}]}" | sed 's/"web"/"extra"/')")
     [ "$answer" = '{"done":true}' ] || fail "$1: $answer $(docker logs $extra 2>&1 | tail -n 20)"
 }
